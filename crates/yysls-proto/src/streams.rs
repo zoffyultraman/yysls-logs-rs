@@ -425,7 +425,8 @@ impl ProtoDecoderWorker {
         if depth > 30 {
             return;
         }
-        let name = msg.descriptor().name();
+        let desc = msg.descriptor();
+        let name = desc.name();
         if name == "AoiGuid" {
             for field in ["leave", "remove"] {
                 if let Some(val) = msg.get_field_by_name(field) {
@@ -571,7 +572,8 @@ impl ProtoDecoderWorker {
     }
 
     fn extract_encounter_and_identity(&mut self, msg: &DynamicMessage, out: &mut DecodedRpcOutput) {
-        let typ = msg.descriptor().name();
+        let desc = msg.descriptor();
+        let typ = desc.name();
         let initial = typ == "AreaCreateEntityMsg";
 
         // Collect flattened (path, value, oper, eid) from props if present
