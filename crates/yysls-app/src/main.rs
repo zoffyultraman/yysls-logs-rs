@@ -156,7 +156,7 @@ fn main() {
                         dps_view_win.update(cx, |v, _| v.set_overlay_handle(h.clone()));
                         *main_handle_win.borrow_mut() = Some(h);
                     }
-                    cx.new(|cx| Root::new(dps_view_win.into(), window, cx))
+                    cx.new(|cx| Root::new(dps_view_win, window, cx))
                 },
             )
             .detach();
@@ -194,7 +194,7 @@ fn main() {
                         *buff_handle_win.borrow_mut() = Some(h);
                     }
                     *buff_view_win.borrow_mut() = Some(view.clone());
-                    cx.new(|cx| Root::new(view.into(), window, cx))
+                    cx.new(|cx| Root::new(view, window, cx))
                 },
             )
             .detach();
@@ -225,7 +225,7 @@ fn main() {
                         h.show_no_activate();
                         *boss_handle_win.borrow_mut() = Some(h);
                     }
-                    cx.new(|cx| Root::new(boss_view_win.into(), window, cx))
+                    cx.new(|cx| Root::new(boss_view_win, window, cx))
                 },
             )
             .detach();
@@ -380,7 +380,7 @@ fn open_uploader_window(cx: &mut App, digest_summary: String) {
         },
         move |window, cx| {
             let view = cx.new(|_| UploaderWindowView::new(digest_summary));
-            cx.new(|cx| Root::new(view.into(), window, cx))
+            cx.new(|cx| Root::new(view, window, cx))
         },
     )
     .detach();

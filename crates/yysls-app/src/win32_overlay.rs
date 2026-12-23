@@ -194,7 +194,7 @@ pub fn attach_overlay(
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                    (&corner_pref as *const _).cast(),
+                    std::ptr::from_ref(&corner_pref).cast(),
                     std::mem::size_of_val(&corner_pref) as u32,
                 );
 
@@ -202,7 +202,7 @@ pub fn attach_overlay(
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_NCRENDERING_POLICY as u32,
-                    (&nc_policy as *const _).cast(),
+                    std::ptr::from_ref(&nc_policy).cast(),
                     std::mem::size_of_val(&nc_policy) as u32,
                 );
             }
