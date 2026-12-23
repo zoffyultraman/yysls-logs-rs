@@ -3,6 +3,7 @@ use async_channel::Sender;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::path::Path;
+use std::sync::Arc;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -74,7 +75,7 @@ impl TrayAndHotkeys {
         };
 
         let tx_menu = tx.clone();
-        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
             let cmd = if ev.id == ids.toggle_main {
                 Some(AppCommand::ToggleMainVisible)
             } else if ev.id == ids.lock_main {
@@ -101,7 +102,7 @@ impl TrayAndHotkeys {
             if let Some(cmd) = cmd {
                 let _ = tx_menu.send_blocking(cmd);
             }
-        }));
+        })));
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))

@@ -14,11 +14,13 @@ use crate::views::uploader_window::UploaderWindowView;
 use crate::win32_overlay::{OverlayRole, SingleInstanceGuard, Win32OverlayHandle, attach_overlay};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, QuitMode, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
-    WindowOptions, point, px, size,
+    App, Bounds, Entity, QuitMode, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowKind, WindowOptions, point, px, size,
 };
 use gpui_component::Root;
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use yysls_config::{MonitorBuffCatalog, resolve_resources_dir, verify_core_digests};
 use yysls_types::{ClickThroughMode, OverlayTheme};
@@ -110,11 +112,13 @@ fn main() {
             gpui_component::init(cx);
 
             let initial_mode = ClickThroughMode::HitTestTransparent;
-            let mut main_handle: Option<Win32OverlayHandle> = None;
-            let mut buff_handle: Option<Win32OverlayHandle> = None;
-            let mut boss_handle: Option<Win32OverlayHandle> = None;
+            let main_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
+            let buff_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
+            let boss_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
+            let buff_view_cell: Rc<RefCell<Option<Entity<BuffOverlayView>>>> =
+                Rc::new(RefCell::new(None));
 
-            // 1. Open Main DPS Overlay (730x380, transparent, frameless, topmost)
+            // 1. Create DPS & Boss HP view entities
             let dps_view = cx.new(|_| {
                 DpsOverlayView::new(
                     theme.clone(),
@@ -124,115 +128,112 @@ fn main() {
                     cmd_tx.clone(),
                 )
             });
-            let dps_view_for_win = dps_view.clone();
-            let _dps_win = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            point(px(80.0), px(100.0)),
-                            size(px(730.0), px(340.0)),
-                        ))),
-                        titlebar: None,
-                        focus: true,
-                        show: true,
-                        kind: WindowKind::Normal,
-                        is_movable: true,
-                        is_resizable: true,
-                        is_minimizable: false,
-                        window_background: WindowBackgroundAppearance::Transparent,
-                        window_decorations: Some(WindowDecorations::Client),
-                        window_min_size: Some(size(px(460.0), px(180.0))),
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        if let Some(h) = attach_overlay(window, OverlayRole::MainDps, initial_mode)
-                        {
-                            dps_view_for_win.update(cx, |v, _| v.set_overlay_handle(h.clone()));
-                            main_handle = Some(h);
-                        }
-                        cx.new(|cx| Root::new(dps_view_for_win.into(), window, cx))
-                    },
-                )
-                .expect("open main DPS overlay window");
-
-            // 2. Open Buff Monitor Overlay (no shadow, skip taskbar, no focus steal, IME search)
-            let buff_catalog_clone = Arc::clone(&buff_catalog);
-            let theme_buff = theme.clone();
-            let mut buff_view_opt = None;
-            let _buff_win = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            point(px(830.0), px(100.0)),
-                            size(px(360.0), px(280.0)),
-                        ))),
-                        titlebar: None,
-                        focus: false,
-                        show: true,
-                        kind: WindowKind::Normal,
-                        is_movable: true,
-                        is_resizable: false,
-                        is_minimizable: false,
-                        window_background: WindowBackgroundAppearance::Transparent,
-                        window_decorations: Some(WindowDecorations::Client),
-                        window_min_size: Some(size(px(220.0), px(100.0))),
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        let view = cx.new(|cx| {
-                            BuffOverlayView::new(window, cx, buff_catalog_clone, theme_buff)
-                        });
-                        if let Some(h) =
-                            attach_overlay(window, OverlayRole::BuffMonitor, initial_mode)
-                        {
-                            view.update(cx, |v, _| v.set_overlay_handle(h.clone()));
-                            h.show_no_activate();
-                            buff_handle = Some(h);
-                        }
-                        buff_view_opt = Some(view.clone());
-                        cx.new(|cx| Root::new(view.into(), window, cx))
-                    },
-                )
-                .expect("open buff monitor overlay window");
-            let buff_view = buff_view_opt.expect("buff view created");
-
-            // 3. Open Boss HP & Qi Overlay (fixed 54px height, horizontal resize, Choulingke split)
             let boss_view = cx.new(|_| BossHpOverlayView::new(theme.clone()));
-            let boss_view_for_win = boss_view.clone();
-            let _boss_win = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            point(px(320.0), px(28.0)),
-                            size(px(640.0), px(54.0)),
-                        ))),
-                        titlebar: None,
-                        focus: false,
-                        show: true,
-                        kind: WindowKind::Normal,
-                        is_movable: true,
-                        is_resizable: true,
-                        is_minimizable: false,
-                        window_background: WindowBackgroundAppearance::Transparent,
-                        window_decorations: Some(WindowDecorations::Client),
-                        window_min_size: Some(size(px(240.0), px(54.0))),
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        if let Some(h) = attach_overlay(window, OverlayRole::BossHp, initial_mode) {
-                            boss_view_for_win.update(cx, |v, _| v.set_overlay_handle(h.clone()));
-                            h.show_no_activate();
-                            boss_handle = Some(h);
-                        }
-                        cx.new(|cx| Root::new(boss_view_for_win.into(), window, cx))
-                    },
-                )
-                .expect("open boss HP overlay window");
 
-            // 4. System Tray & Global Hotkeys (must initialize on UI thread)
+            // 2. Open all 3 transparent overlay windows (gpui 0.3 open_window returns Task<Result<_>>)
+            let dps_view_win = dps_view.clone();
+            let main_handle_win = Rc::clone(&main_handle);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(80.0), px(100.0)),
+                        size(px(730.0), px(340.0)),
+                    ))),
+                    titlebar: None,
+                    focus: true,
+                    show: true,
+                    kind: WindowKind::Normal,
+                    is_movable: true,
+                    is_resizable: true,
+                    is_minimizable: false,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_decorations: Some(WindowDecorations::Client),
+                    window_min_size: Some(size(px(460.0), px(180.0))),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    if let Some(h) = attach_overlay(window, OverlayRole::MainDps, initial_mode) {
+                        dps_view_win.update(cx, |v, _| v.set_overlay_handle(h.clone()));
+                        *main_handle_win.borrow_mut() = Some(h);
+                    }
+                    cx.new(|cx| Root::new(dps_view_win.into(), window, cx))
+                },
+            )
+            .detach();
+
+            let buff_catalog_win = Arc::clone(&buff_catalog);
+            let theme_buff = theme.clone();
+            let buff_handle_win = Rc::clone(&buff_handle);
+            let buff_view_win = Rc::clone(&buff_view_cell);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(830.0), px(100.0)),
+                        size(px(360.0), px(280.0)),
+                    ))),
+                    titlebar: None,
+                    focus: false,
+                    show: true,
+                    kind: WindowKind::Normal,
+                    is_movable: true,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_decorations: Some(WindowDecorations::Client),
+                    window_min_size: Some(size(px(220.0), px(100.0))),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        BuffOverlayView::new(window, cx, buff_catalog_win, theme_buff)
+                    });
+                    if let Some(h) = attach_overlay(window, OverlayRole::BuffMonitor, initial_mode)
+                    {
+                        view.update(cx, |v, _| v.set_overlay_handle(h.clone()));
+                        h.show_no_activate();
+                        *buff_handle_win.borrow_mut() = Some(h);
+                    }
+                    *buff_view_win.borrow_mut() = Some(view.clone());
+                    cx.new(|cx| Root::new(view.into(), window, cx))
+                },
+            )
+            .detach();
+
+            let boss_view_win = boss_view.clone();
+            let boss_handle_win = Rc::clone(&boss_handle);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(320.0), px(28.0)),
+                        size(px(640.0), px(54.0)),
+                    ))),
+                    titlebar: None,
+                    focus: false,
+                    show: true,
+                    kind: WindowKind::Normal,
+                    is_movable: true,
+                    is_resizable: true,
+                    is_minimizable: false,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_decorations: Some(WindowDecorations::Client),
+                    window_min_size: Some(size(px(240.0), px(54.0))),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    if let Some(h) = attach_overlay(window, OverlayRole::BossHp, initial_mode) {
+                        boss_view_win.update(cx, |v, _| v.set_overlay_handle(h.clone()));
+                        h.show_no_activate();
+                        *boss_handle_win.borrow_mut() = Some(h);
+                    }
+                    cx.new(|cx| Root::new(boss_view_win.into(), window, cx))
+                },
+            )
+            .detach();
+
+            // 3. System Tray & Global Hotkeys (must initialize on UI thread)
             let tray = TrayAndHotkeys::init(resources_dir.as_deref(), cmd_tx.clone());
 
-            // 5. Event-driven command loop (zero idle polling)
+            // 4. Event-driven command loop (zero idle polling)
             let digest_for_uploader = digest_summary.clone();
             cx.spawn(async move |cx| {
                 let _keep_tray_alive = tray;
@@ -245,7 +246,7 @@ fn main() {
                     log_line(&format!("Command received: {cmd:?}"));
                     match cmd {
                         AppCommand::ToggleMainVisible => {
-                            if let Some(h) = &main_handle {
+                            if let Some(h) = main_handle.borrow().as_ref() {
                                 if h.is_visible() {
                                     h.hide();
                                 } else {
@@ -255,7 +256,7 @@ fn main() {
                         }
                         AppCommand::ToggleMainLock => {
                             main_locked = !main_locked;
-                            if let Some(h) = &main_handle {
+                            if let Some(h) = main_handle.borrow().as_ref() {
                                 h.set_click_through(main_locked, click_mode);
                             }
                             if let Some(item) = &_keep_tray_alive.lock_main_item {
@@ -266,7 +267,7 @@ fn main() {
                             });
                         }
                         AppCommand::ToggleBuffVisible => {
-                            if let Some(h) = &buff_handle {
+                            if let Some(h) = buff_handle.borrow().as_ref() {
                                 if h.is_visible() {
                                     h.hide();
                                 } else {
@@ -276,18 +277,21 @@ fn main() {
                         }
                         AppCommand::ToggleBuffLock => {
                             buff_locked = !buff_locked;
-                            if let Some(h) = &buff_handle {
+                            if let Some(h) = buff_handle.borrow().as_ref() {
                                 h.set_click_through(buff_locked, click_mode);
                             }
                             if let Some(item) = &_keep_tray_alive.lock_buff_item {
                                 item.set_checked(buff_locked);
                             }
-                            cx.update(|cx| {
-                                buff_view.update(cx, |v, cx| v.set_locked(buff_locked, cx));
-                            });
+                            let buff_view_opt = buff_view_cell.borrow().clone();
+                            if let Some(bv) = buff_view_opt {
+                                cx.update(|cx| {
+                                    bv.update(cx, |v, cx| v.set_locked(buff_locked, cx));
+                                });
+                            }
                         }
                         AppCommand::ToggleBossHpVisible => {
-                            if let Some(h) = &boss_handle {
+                            if let Some(h) = boss_handle.borrow().as_ref() {
                                 if h.is_visible() {
                                     h.hide();
                                 } else {
@@ -297,7 +301,7 @@ fn main() {
                         }
                         AppCommand::ToggleBossHpLock => {
                             boss_locked = !boss_locked;
-                            if let Some(h) = &boss_handle {
+                            if let Some(h) = boss_handle.borrow().as_ref() {
                                 h.set_click_through(boss_locked, click_mode);
                             }
                             if let Some(item) = &_keep_tray_alive.lock_boss_item {
@@ -309,13 +313,13 @@ fn main() {
                         }
                         AppCommand::ToggleClickThroughMode => {
                             click_mode = click_mode.toggle();
-                            if let Some(h) = &main_handle {
+                            if let Some(h) = main_handle.borrow().as_ref() {
                                 h.set_click_through(main_locked, click_mode);
                             }
-                            if let Some(h) = &buff_handle {
+                            if let Some(h) = buff_handle.borrow().as_ref() {
                                 h.set_click_through(buff_locked, click_mode);
                             }
-                            if let Some(h) = &boss_handle {
+                            if let Some(h) = boss_handle.borrow().as_ref() {
                                 h.set_click_through(boss_locked, click_mode);
                             }
                             cx.update(|cx| {
@@ -324,9 +328,12 @@ fn main() {
                         }
                         AppCommand::ReloadTheme => {
                             let reloaded = OverlayTheme::load_from_path(&theme_path);
+                            let buff_view_opt = buff_view_cell.borrow().clone();
                             cx.update(|cx| {
                                 dps_view.update(cx, |v, cx| v.set_theme(reloaded.clone(), cx));
-                                buff_view.update(cx, |v, cx| v.set_theme(reloaded.clone(), cx));
+                                if let Some(bv) = buff_view_opt {
+                                    bv.update(cx, |v, cx| v.set_theme(reloaded.clone(), cx));
+                                }
                                 boss_view.update(cx, |v, cx| v.set_theme(reloaded, cx));
                             });
                         }
@@ -337,10 +344,10 @@ fn main() {
                             });
                         }
                         AppCommand::Quit => {
-                            if let Some(h) = &buff_handle {
+                            if let Some(h) = buff_handle.borrow().as_ref() {
                                 h.set_quitting();
                             }
-                            if let Some(h) = &boss_handle {
+                            if let Some(h) = boss_handle.borrow().as_ref() {
                                 h.set_quitting();
                             }
                             cx.update(|cx| cx.quit());
@@ -364,18 +371,19 @@ fn run_uploader_only(digest_summary: String) {
 
 fn open_uploader_window(cx: &mut App, digest_summary: String) {
     let bounds = Bounds::centered(None, size(px(860.0), px(520.0)), cx);
-    let _ = cx.open_window(
+    cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             focus: true,
             show: true,
             ..Default::default()
         },
-        |window, cx| {
+        move |window, cx| {
             let view = cx.new(|_| UploaderWindowView::new(digest_summary));
             cx.new(|cx| Root::new(view.into(), window, cx))
         },
-    );
+    )
+    .detach();
 }
 
 fn resolve_theme_path() -> PathBuf {

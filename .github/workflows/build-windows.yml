@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
 
 jobs:
   build-windows:
@@ -31,11 +31,33 @@ jobs:
 
       - name: Run workspace unit & config SHA-256 integrity tests
         shell: pwsh
-        run: cargo test --workspace --target x86_64-pc-windows-msvc
+        run: |
+          $output = & cargo test --workspace --target x86_64-pc-windows-msvc --message-format=short 2>&1
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $errs = $output | Where-Object { $_ -match '(^error|error\[E|:\d+:\d+: error:|FAILED|panicked at)' } | Select-Object -First 25
+            foreach ($line in $errs) {
+              $safe = ($line.ToString() -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
+              Write-Host "::error::$safe"
+            }
+            exit $code
+          }
 
       - name: Build release binaries
         shell: pwsh
-        run: cargo build --release --workspace --target x86_64-pc-windows-msvc
+        run: |
+          $output = & cargo build --release --workspace --target x86_64-pc-windows-msvc --message-format=short 2>&1
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $errs = $output | Where-Object { $_ -match '(^error|error\[E|:\d+:\d+: error:)' } | Select-Object -First 25
+            foreach ($line in $errs) {
+              $safe = ($line.ToString() -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
+              Write-Host "::error::$safe"
+            }
+            exit $code
+          }
 
       - name: Assemble portable Windows x64 zip
         shell: pwsh
