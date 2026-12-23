@@ -222,6 +222,15 @@ fn load_tray_icon(resources_dir: Option<&Path>) -> Icon {
             }
         }
     }
+    const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../../resources/assets/collector.png");
+    if let Ok(img) = image::load_from_memory(EMBEDDED_ICON_PNG) {
+        let rgba = img
+            .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        if let Ok(icon) = Icon::from_rgba(rgba.into_raw(), 32, 32) {
+            return icon;
+        }
+    }
     let mut pixels = Vec::with_capacity(16 * 16 * 4);
     for _ in 0..(16 * 16) {
         pixels.extend_from_slice(&[0x52, 0xc4, 0xb8, 0xff]);

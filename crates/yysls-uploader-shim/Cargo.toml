@@ -7,3 +7,6 @@ license.workspace = true
 [[bin]]
 name = "yylogs-uploader"
 path = "src/main.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

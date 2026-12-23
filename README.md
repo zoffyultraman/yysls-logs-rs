@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="resources/assets/collector.png" width="128" alt="燕云 Logs Logo" />
+</p>
+
 # 燕云 Logs (`yysls-logs-rs`)
 
 基于 **Rust + GPUI** 从零重写的《燕云十六声》原生 Windows x64 实时战斗日志采集器、三悬浮窗覆层、本地预解析与官网上传工具，旨在 1:1 替代原版 Electron + Node + CPython + Wireshark/tshark + PowerShell 架构（~716 MB → ~13 MB 便携包，零外部运行时依赖）。
