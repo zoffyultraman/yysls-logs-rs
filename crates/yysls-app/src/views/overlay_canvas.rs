@@ -2664,35 +2664,10 @@ impl OverlayCanvasView {
                                             .w(gpui::relative((real_pct / 100.0).clamp(0.0, 1.0)))
                                             .bg(rgb(self.theme.boss_hp_real_rgb())),
                                     )
-                                    // Golden-yellow Boss shield bar overlaid cleanly on top of the red HP bar
+                                    // Golden-yellow Boss shield bar shrinking symmetrically from both sides toward center
                                     .when_some(real_shield_disp.as_ref(), |d, (spct, _)| {
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .bottom_0()
-                                                .left_0()
-                                                .w(gpui::relative((*spct / 100.0).clamp(0.0, 1.0)))
-                                                .bg(rgba(0xD493_12B8))
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .top_0()
-                                                        .left_0()
-                                                        .right_0()
-                                                        .h(px(2.0))
-                                                        .bg(rgba(0xFDE0_47F0)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .top_0()
-                                                        .bottom_0()
-                                                        .right_0()
-                                                        .w(px(2.0))
-                                                        .bg(rgba(0xFEF0_8AFF)),
-                                                ),
-                                        )
+                                        let (left, w) = calc_centered_shield_span(*spct, 0.0, 1.0);
+                                        d.child(render_centered_shield_bar(left, w))
                                     })
                                     // Boss name anchored cleanly on the left when wide enough
                                     .when(show_left_name, |d| {
@@ -2850,64 +2825,12 @@ impl OverlayCanvasView {
                                             .bg(rgb(self.theme.boss_hp_fake_rgb())),
                                     )
                                     .when_some(real_shield_disp.as_ref(), |d, (spct, _)| {
-                                        let sw = ((*spct / 100.0) * 0.5).clamp(0.0, 0.5);
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .bottom_0()
-                                                .left(gpui::relative(0.5 - sw))
-                                                .w(gpui::relative(sw))
-                                                .bg(rgba(0xD493_12B8))
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .top_0()
-                                                        .left_0()
-                                                        .right_0()
-                                                        .h(px(2.0))
-                                                        .bg(rgba(0xFDE0_47F0)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .top_0()
-                                                        .bottom_0()
-                                                        .left_0()
-                                                        .w(px(2.0))
-                                                        .bg(rgba(0xFEF0_8AFF)),
-                                                ),
-                                        )
+                                        let (left, w) = calc_centered_shield_span(*spct, 0.0, 0.5);
+                                        d.child(render_centered_shield_bar(left, w))
                                     })
                                     .when_some(fake_shield_disp.as_ref(), |d, (spct, _)| {
-                                        let sw = ((*spct / 100.0) * 0.5).clamp(0.0, 0.5);
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .bottom_0()
-                                                .left(gpui::relative(0.5))
-                                                .w(gpui::relative(sw))
-                                                .bg(rgba(0xD493_12B8))
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .top_0()
-                                                        .left_0()
-                                                        .right_0()
-                                                        .h(px(2.0))
-                                                        .bg(rgba(0xFDE0_47F0)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .top_0()
-                                                        .bottom_0()
-                                                        .right_0()
-                                                        .w(px(2.0))
-                                                        .bg(rgba(0xFEF0_8AFF)),
-                                                ),
-                                        )
+                                        let (left, w) = calc_centered_shield_span(*spct, 0.5, 0.5);
+                                        d.child(render_centered_shield_bar(left, w))
                                     })
                                     .child(
                                         div()
@@ -3385,6 +3308,52 @@ fn calc_shield_display(cur: Option<f64>, max: Option<f64>) -> Option<(f32, Strin
     Some((pct, exact))
 }
 
+/// Computes `(left, width)` in relative `[0.0, 1.0]` coordinates so the golden shield bar
+/// shrinks symmetrically from BOTH edges toward the center of `[span_start, span_start + span_width]`.
+fn calc_centered_shield_span(pct: f32, span_start: f32, span_width: f32) -> (f32, f32) {
+    let ratio = (pct / 100.0).clamp(0.0, 1.0);
+    let w = (ratio * span_width).clamp(0.0, span_width);
+    let left = span_start + (span_width - w) * 0.5;
+    (left, w)
+}
+
+fn render_centered_shield_bar(left: f32, w: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(gpui::relative(left))
+        .w(gpui::relative(w))
+        .bg(rgba(0xD493_12B8))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(2.0))
+                .bg(rgba(0xFDE0_47F0)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(2.0))
+                .bg(rgba(0xFEF0_8AFF)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(2.0))
+                .bg(rgba(0xFEF0_8AFF)),
+        )
+}
+
 fn format_split_hp_text(
     side: &str,
     hp_pct: f32,
@@ -3650,5 +3619,15 @@ mod tests {
             format_split_hp_text("真", 100.0, Some(62_331_505.0), Some(62_331_505.0), None),
             "真 100.0% (62,331,505 / 62,331,505)"
         );
+
+        // Shield shrinks symmetrically from both ends toward center
+        let (l_full, w_full) = calc_centered_shield_span(100.0, 0.0, 1.0);
+        assert!((l_full - 0.0).abs() < 1e-6 && (w_full - 1.0).abs() < 1e-6);
+        let (l_60, w_60) = calc_centered_shield_span(60.0, 0.0, 1.0);
+        assert!((l_60 - 0.2).abs() < 1e-6 && (w_60 - 0.6).abs() < 1e-6);
+        let (l_split_r, w_split_r) = calc_centered_shield_span(60.0, 0.0, 0.5);
+        assert!((l_split_r - 0.1).abs() < 1e-6 && (w_split_r - 0.3).abs() < 1e-6);
+        let (l_split_f, w_split_f) = calc_centered_shield_span(60.0, 0.5, 0.5);
+        assert!((l_split_f - 0.6).abs() < 1e-6 && (w_split_f - 0.3).abs() < 1e-6);
     }
 }
