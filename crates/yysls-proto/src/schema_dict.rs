@@ -60,14 +60,25 @@ impl SchemaDictionary {
         let cfg: SchemaProfilesFile = serde_json::from_str(&raw)?;
 
         let profile_id = match (game_data_sha256, client_sha256) {
-            (Some(gd), Some(cli)) => cfg
-                .by_game_data_sha256
-                .get(gd)
-                .and_then(|m| m.get(cli))
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("unknown (gameData={gd}, client={cli}) schema profile pair")
-                })?,
+            (Some(gd), Some(cli)) => {
+                if let Some(exact) = cfg.by_game_data_sha256.get(gd).and_then(|m| m.get(cli)) {
+                    exact.clone()
+                } else if let Some(gd_map) = cfg.by_game_data_sha256.get(gd) {
+                    // When a hotfixed `yysls.exe` shares the exact same HD `MANIFEST` SHA-256
+                    // and all known clients for that `MANIFEST` agree on a single schema profile,
+                    // safely reuse that unique `MANIFEST`-matched schema dictionary.
+                    let unique: std::collections::BTreeSet<&String> = gd_map.values().collect();
+                    if unique.len() == 1 {
+                        (*unique.iter().next().unwrap()).clone()
+                    } else {
+                        bail!("unknown (gameData={gd}, client={cli}) schema profile pair");
+                    }
+                } else if let Some(cli_exact) = cfg.by_client_sha256.get(cli) {
+                    cli_exact.clone()
+                } else {
+                    bail!("unknown (gameData={gd}, client={cli}) schema profile pair");
+                }
+            }
             (_, Some(cli)) => cfg
                 .by_client_sha256
                 .get(cli)
@@ -83,23 +94,34 @@ impl SchemaDictionary {
         let dict_path = resources_dir.join(&meta.file);
         let bytes = std::fs::read(&dict_path)
             .with_context(|| format!("failed to read schema dictionary {}", dict_path.display()))?;
-        let actual_sha = hex::encode(Sha256::digest(&bytes));
-        if actual_sha != meta.sha256 {
+        Self::from_bytes(profile_id, meta.count, &meta.sha256, &bytes)
+    }
+
+    /// Construct a verified `SchemaDictionary` from raw JSON bytes (e.g., from disk or an
+    /// Ed25519-verified remote `decoder-profiles` envelope).
+    pub fn from_bytes(
+        profile_id: String,
+        preset_count: usize,
+        expected_sha256: &str,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        let actual_sha = hex::encode(Sha256::digest(bytes));
+        if actual_sha != expected_sha256 {
             bail!(
-                "schema dictionary SHA-256 mismatch for {}: expected {}, got {}",
-                meta.file,
-                meta.sha256,
-                actual_sha
+                "schema dictionary SHA-256 mismatch for {profile_id}: expected {expected_sha256}, got {actual_sha}"
             );
         }
 
-        let parsed: IndexNamesFile = serde_json::from_slice(&bytes)?;
+        let parsed: IndexNamesFile = serde_json::from_slice(bytes)?;
         let row_count = parsed.rows.len();
         let mut by_index = FxHashMap::default();
         let mut by_name = FxHashMap::default();
         for row in parsed.rows {
-            if (row.index as usize) >= meta.count {
-                bail!("schema index {} out of bounds (count={})", row.index, meta.count);
+            if (row.index as usize) >= preset_count {
+                bail!(
+                    "schema index {} out of bounds (count={preset_count})",
+                    row.index
+                );
             }
             if by_index.insert(row.index, row.name.clone()).is_some() {
                 bail!("duplicate property schema index {}", row.index);
@@ -113,7 +135,7 @@ impl SchemaDictionary {
 
         Ok(Self {
             profile_id,
-            preset_count: meta.count,
+            preset_count,
             sha256: actual_sha,
             by_index,
             by_name,

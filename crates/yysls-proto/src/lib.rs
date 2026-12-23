@@ -221,5 +221,16 @@ mod tests {
         assert_eq!(dict.preset_count, 10012);
         assert!(dict.index_of("is_in_boss_battle").is_some());
         assert!(dict.index_of("nickname").is_some());
+
+        // Hotfixed client binary sharing unchanged HD MANIFEST (`34ee586c...`)
+        // automatically selects the unique MANIFEST-matched 10487-field schema!
+        let hotfix_dict = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+        assert_eq!(hotfix_dict.profile_id, "cn-20261212-34ee58-preset10487");
+        assert_eq!(hotfix_dict.preset_count, 10487);
     }
 }

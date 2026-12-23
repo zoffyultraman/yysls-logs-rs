@@ -17,6 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use yysls_memory::auto_adapt::{
+    AutoAdaptOutcome, auto_adapt_process_win32, load_cached_adapted_profile,
+    remove_cached_adapted_profile, save_cached_adapted_profile,
+};
 use yysls_memory::candidates::{
     CandidateSelector, ConnectionCandidate, RoutingHint, build_candidates, still_bound,
 };
@@ -584,49 +588,129 @@ fn run_capture_service_loop(
             },
         };
 
-        // Resolve profile (local catalog -> Ed25519 remote profile resolver)
+        // Resolve profile:
+        // 1. Built-in `config/client-build.json`
+        // 2. Ed25519-signed remote `decoder-profiles`
+        // 3. Cached local auto-adapted profile (`local-adapted-profiles/<sha>.json`)
+        // 4. Live read-only auto-adaptation (strictly `.data` Lua proof + RC4 S-box validation)
+        let mut used_local_adapted = false;
+        let mut remote_dict: Option<SchemaDictionary> = None;
         let profile: ClientBuildProfile = if let Some(p) = catalog.get(&image_sha256) {
             p.clone()
-        } else if let Some(ref mut res) = resolver {
-            match res.resolve(&image_sha256) {
-                Ok(Some(verified)) => verified.profile,
-                Ok(None) => {
-                    let label = catalog.label(&image_sha256).unwrap_or("");
-                    emit_status(
-                        tx,
-                        CaptureStatusKind::WaitingProfileAdaptation,
-                        "等待版本适配",
-                        format!("{label} 客户端 SHA-256: {image_sha256}"),
-                        Some(game.pid),
-                        None,
-                        None,
-                    );
-                    if sleep_interruptible(stop, Duration::from_secs(15)) {
-                        break;
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    emit_status(
-                        tx,
-                        CaptureStatusKind::WaitingProfileAdaptation,
-                        "远程解码配置校验失败",
-                        e.to_string(),
-                        Some(game.pid),
-                        None,
-                        None,
-                    );
-                    if sleep_interruptible(stop, Duration::from_secs(15)) {
-                        break;
-                    }
-                    continue;
-                }
-            }
         } else {
-            if sleep_interruptible(stop, Duration::from_secs(15)) {
-                break;
+            let remote_verified = resolver
+                .as_mut()
+                .and_then(|res| res.resolve(&image_sha256).ok().flatten());
+            if let Some(verified) = remote_verified {
+                remote_dict = SchemaDictionary::from_bytes(
+                    verified.schema.id.clone(),
+                    verified.schema.count,
+                    &verified.schema.sha256,
+                    &verified.dictionary_bytes,
+                )
+                .ok();
+                verified.profile
+            } else if let Some(cached) = load_cached_adapted_profile(data_dir, &image_sha256) {
+                used_local_adapted = true;
+                cached
+            } else {
+                emit_status(
+                    tx,
+                    CaptureStatusKind::Initializing,
+                    "正在自动适配新版客户端",
+                    format!(
+                        "官网尚未发布 {} 签名配置，正在只读探测 Lua 根节点与 RC4 结构…",
+                        &image_sha256[..image_sha256.len().min(12)]
+                    ),
+                    Some(game.pid),
+                    None,
+                    None,
+                );
+                match auto_adapt_process_win32(
+                    game.pid,
+                    game.image_base,
+                    &game.module_path,
+                    &image_sha256,
+                ) {
+                    Ok(AutoAdaptOutcome::Adapted(prof)) => {
+                        let _ = save_cached_adapted_profile(data_dir, &prof);
+                        used_local_adapted = true;
+                        let rht_desc = prof
+                            .rpc_handler_type
+                            .as_ref()
+                            .map(|r| format!("{}={}", r.registered_rva, r.expected))
+                            .unwrap_or_else(|| "default(19)".to_string());
+                        emit_status(
+                            tx,
+                            CaptureStatusKind::Initializing,
+                            "自动适配完成",
+                            format!(
+                                "已适配 {} (lua={}, wrap={}, rc4={}, rpc={})",
+                                &image_sha256[..image_sha256.len().min(8)],
+                                prof.state_offsets.lua_root_rva,
+                                prof.state_offsets.wrapper_vtable_rva,
+                                prof.state_offsets.rc4_vtable_rva,
+                                rht_desc,
+                            ),
+                            Some(game.pid),
+                            None,
+                            None,
+                        );
+                        prof
+                    }
+                    Ok(AutoAdaptOutcome::WaitingCharacter { lua_root_rva }) => {
+                        emit_status(
+                            tx,
+                            CaptureStatusKind::WaitingCharacter,
+                            "等待进入角色",
+                            format!(
+                                "已自动定位新版客户端 Lua 根节点 (0x{lua_root_rva:x})，进入角色后将自动完成版本适配。"
+                            ),
+                            Some(game.pid),
+                            None,
+                            None,
+                        );
+                        if sleep_interruptible(stop, Duration::from_secs(4)) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(AutoAdaptOutcome::NotReady(msg)) => {
+                        emit_status(
+                            tx,
+                            CaptureStatusKind::WaitingCharacter,
+                            "等待游戏加载完成",
+                            msg,
+                            Some(game.pid),
+                            None,
+                            None,
+                        );
+                        if sleep_interruptible(stop, Duration::from_secs(5)) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        let label = catalog.label(&image_sha256).unwrap_or("");
+                        emit_status(
+                            tx,
+                            CaptureStatusKind::WaitingProfileAdaptation,
+                            "等待版本适配",
+                            format!(
+                                "{label} 客户端 {} 自动适配未通过：{e}",
+                                &image_sha256[..image_sha256.len().min(12)]
+                            ),
+                            Some(game.pid),
+                            None,
+                            None,
+                        );
+                        if sleep_interruptible(stop, Duration::from_secs(15)) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
             }
-            continue;
         };
 
         let game_data = read_game_data_profile(&game.module_path);
@@ -650,6 +734,9 @@ fn run_capture_service_loop(
                 continue;
             }
             Err(e) => {
+                if used_local_adapted && matches!(e, StateReadFailure::StructureMismatch(_)) {
+                    remove_cached_adapted_profile(data_dir, &image_sha256);
+                }
                 emit_status(
                     tx,
                     CaptureStatusKind::Recovering,
@@ -754,6 +841,7 @@ fn run_capture_service_loop(
             &image_sha256,
             &game_data,
             &profile,
+            remote_dict,
             &selected.candidate,
             resources_dir,
             &schema,
@@ -855,6 +943,7 @@ fn run_single_candidate_session(
     image_sha256: &str,
     game_data: &GameDataProfile,
     profile: &ClientBuildProfile,
+    remote_dict: Option<SchemaDictionary>,
     candidate: &ConnectionCandidate,
     resources_dir: &Path,
     schema: &GateClientSchema,
@@ -943,55 +1032,62 @@ fn run_single_candidate_session(
         bail!("初始化期间游戏已退出");
     }
 
-    // Phase D: Align RC4 keystream & build live decoder worker
-    let dict = SchemaDictionary::load_for_build(
-        resources_dir,
-        Some(image_sha256),
-        game_data.manifest_sha256.as_deref(),
-    )
-    .or_else(|_| SchemaDictionary::load_for_build(resources_dir, None, None))?;
+    // Phase D: Load matching property schema dictionary (never silently downgrade to legacy-10012!)
+    let dict = match remote_dict {
+        Some(d) => d,
+        None => SchemaDictionary::load_for_build(
+            resources_dir,
+            Some(image_sha256),
+            game_data.manifest_sha256.as_deref(),
+        )?,
+    };
     let schema_preset = dict.preset_count;
+    let schema_profile_id = dict.profile_id.clone();
     let live_schema = GateClientSchema::load_from_resources(resources_dir)?;
     let resource_rules = yysls_domain::policy::DomainContext::load(resources_dir)
         .map(|d| d.resource_change_rules())
         .unwrap_or_default();
     let mut decoder = ProtoDecoderWorker::new(live_schema, dict, resource_rules);
 
-    let session_id = format!(
-        "{:016x}",
-        Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
-    );
-    let _ = tx.send_blocking(CaptureServiceEvent::SessionStarted(LiveSessionMetadata {
-        session_id,
-        pid: game.pid,
-        client_build_sha256: image_sha256.to_string(),
-        game_data: game_data.clone(),
-        transport: candidate.transport(),
-        capture_interface: candidate.interface().to_string(),
-        schema_preset,
-    }));
-    emit_status(
-        tx,
-        CaptureStatusKind::LiveReady,
-        "采集已就绪",
-        format!(
-            "{:?} · {} · schema preset {}",
-            candidate.transport(),
-            candidate.interface(),
-            schema_preset
-        ),
-        Some(game.pid),
-        Some(candidate.transport()),
-        Some(candidate.interface().to_string()),
-    );
+    let announce_live = || {
+        let session_id = format!(
+            "{:016x}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
+        );
+        let _ = tx.send_blocking(CaptureServiceEvent::SessionStarted(LiveSessionMetadata {
+            session_id,
+            pid: game.pid,
+            client_build_sha256: image_sha256.to_string(),
+            game_data: game_data.clone(),
+            transport: candidate.transport(),
+            capture_interface: candidate.interface().to_string(),
+            schema_preset,
+        }));
+        emit_status(
+            tx,
+            CaptureStatusKind::LiveReady,
+            "采集已就绪",
+            format!(
+                "{:?} · {} · {} ({})",
+                candidate.transport(),
+                candidate.interface(),
+                schema_profile_id,
+                schema_preset
+            ),
+            Some(game.pid),
+            Some(candidate.transport()),
+            Some(candidate.interface().to_string()),
+        );
+    };
 
     let mut ordinal: u64 = 0;
     let mut last_health_check = Instant::now();
 
-    // Phase E: Seamless live streaming loop on the EXACT SAME `LiveCaptureHandle`!
+    // Phase E: Align RC4 + proto2 FIRST, then announce SessionStarted / LiveReady!
     match candidate {
         ConnectionCandidate::Tcp { .. } => {
             let mut handoff = align_tcp_init_buffer(&init_tcp, &snapshot, schema)?;
+            announce_live();
             let mut queue: VecDeque<CaptureEvent> = VecDeque::new();
             while let Ok(ev) = rx.try_recv() {
                 queue.push_back(ev);
@@ -1093,6 +1189,7 @@ fn run_single_candidate_session(
         } => {
             let mut handoff =
                 align_kcp_init_buffer(&init_udp, *envelope, *remote, &snapshot, schema)?;
+            announce_live();
             while !stop.load(Ordering::Relaxed) {
                 match rx.try_recv() {
                     Ok(CaptureEvent::Packet(ParsedL4Packet::Udp(u))) => {

@@ -1,3 +1,4 @@
+pub mod auto_adapt;
 pub mod candidates;
 pub mod decoder_profiles;
 pub mod discover;
@@ -470,5 +471,154 @@ mod tests {
             pppoe: false,
         };
         assert!(kcp.bpf_filter().unwrap().contains("udp[8:4] = 0 and udp[12:4] = 0x6fde0a14 and udp[16:2] = 9999"));
+    }
+
+    #[test]
+    fn auto_adapt_discovers_shifted_rvas_and_verifies_with_lua_state_reader() {
+        use crate::auto_adapt::{
+            AutoAdaptOutcome, PeSection, PeSectionLayout, auto_adapt_from_reader,
+        };
+
+        let mut mem = SyntheticMemory::new();
+        let base: u64 = 0x1_4000_0000;
+        let seed: u32 = 0x55AA_1234;
+
+        let layout = PeSectionLayout {
+            image_size: 0x0900_0000,
+            rdata: PeSection {
+                va: 0x0561_9000,
+                vsize: 0x0080_0000,
+            },
+            data: PeSection {
+                va: 0x07AA_3000,
+                vsize: 0x00D0_0000,
+            },
+        };
+
+        // Place luaRootRva shifted by +0x24000 from historical hint (0xC90EF8) inside `.data`
+        let lua_root_rva = layout.data.va + 0x00CB_4EF8;
+        let wrapper_vt_rva = layout.rdata.va + 0x0024_0000;
+        let rc4_vt_rva = layout.rdata.va + 0x0023_C140;
+        let reg_type_rva = layout.rdata.va + 0x005E_F200;
+
+        // Populate `.rdata` page containing rpcHandlerType anchor (21 + dispatch_rpc...getpeername...enable_compressor)
+        let rdata_page_rva = reg_type_rva & !0xFFF;
+        let mut rdata_page = vec![0u8; 4096 + 64];
+        let anchor_off = (reg_type_rva - rdata_page_rva) as usize;
+        rdata_page[anchor_off..anchor_off + 4].copy_from_slice(&21u32.to_le_bytes());
+        let sig_str = b"dispatch_rpc\0\0\0\0getpeername\0\0\0\0\0enable_compressor";
+        rdata_page[anchor_off + 4..anchor_off + 4 + sig_str.len()].copy_from_slice(sig_str);
+        mem.put(base + rdata_page_rva, rdata_page);
+
+        // Populate `.data` page containing luaRoot static object (vtable in .rdata + lua_State* at +8)
+        let data_page_rva = lua_root_rva & !0xFFF;
+        let mut data_page = vec![0u8; 4096];
+        let root_off = (lua_root_rva - data_page_rva) as usize;
+        data_page[root_off..root_off + 8].copy_from_slice(&(base + layout.rdata.va + 0x100).to_le_bytes());
+        data_page[root_off + 8..root_off + 16].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        mem.put(base + data_page_rva, data_page);
+
+        let mut lstate = vec![0u8; 64];
+        lstate[32..40].copy_from_slice(&0x2_0001_0000u64.to_le_bytes());
+        mem.put(0x2_0000_0000, lstate);
+
+        let mut gstate = vec![0u8; 112];
+        gstate[64..72].copy_from_slice(&0x2_0002_0000u64.to_le_bytes());
+        gstate[72] = 0x45;
+        gstate[96..100].copy_from_slice(&seed.to_le_bytes());
+        mem.put(0x2_0001_0000, gstate);
+
+        let mut reg = vec![0u8; 40];
+        reg[8] = 5;
+        reg[20..24].copy_from_slice(&4u32.to_le_bytes());
+        reg[24..32].copy_from_slice(&0x2_0003_0000u64.to_le_bytes());
+        mem.put(0x2_0002_0000, reg);
+
+        let mut gv = vec![0u8; 32];
+        gv[16..24].copy_from_slice(&0x2_0004_0000u64.to_le_bytes());
+        gv[24] = 0x45;
+        mem.put(0x2_0003_0000, gv);
+
+        write_lua_table_single(
+            &mut mem,
+            0x2_0004_0000,
+            0x2_0004_1000,
+            0x2_0004_2000,
+            seed,
+            "G",
+            0x2_0005_0000,
+            0x45,
+        );
+        write_lua_table_single(
+            &mut mem,
+            0x2_0005_0000,
+            0x2_0005_1000,
+            0x2_0005_2000,
+            seed,
+            "net",
+            0x2_0006_0000,
+            0x45,
+        );
+        write_lua_table_single(
+            &mut mem,
+            0x2_0006_0000,
+            0x2_0006_1000,
+            0x2_0006_2000,
+            seed,
+            "_asio_gate_client",
+            0x2_0007_0000,
+            0x4c,
+        );
+
+        let mut asio = vec![0u8; 80];
+        asio[8] = 12;
+        asio[48..56].copy_from_slice(&32u64.to_le_bytes());
+        asio[64..66].copy_from_slice(&21u16.to_le_bytes());
+        asio[72..80].copy_from_slice(&0x2_0008_0000u64.to_le_bytes());
+        mem.put(0x2_0007_0000, asio);
+
+        let mut handler = vec![0u8; 32];
+        handler[8..16].copy_from_slice(&0x2_0008_1000u64.to_le_bytes());
+        mem.put(0x2_0008_0000, handler);
+
+        let mut conn_impl = vec![0u8; 144];
+        conn_impl[80..88].copy_from_slice(&0x2_0008_2000u64.to_le_bytes());
+        mem.put(0x2_0008_1000, conn_impl);
+
+        let mut trans = vec![0u8; 48];
+        trans[16..24].copy_from_slice(&0x2_0008_3000u64.to_le_bytes());
+        mem.put(0x2_0008_2000, trans);
+
+        let mut wrapper = vec![0u8; 16];
+        wrapper[0..8].copy_from_slice(&(base + wrapper_vt_rva).to_le_bytes());
+        wrapper[8..16].copy_from_slice(&0x2_0008_4000u64.to_le_bytes());
+        mem.put(0x2_0008_3000, wrapper);
+
+        let expected_rc4 = Rc4State::init_from_key(b"auto-adapt-rc4-proof").unwrap();
+        let mut rc4_raw = vec![0u8; 1040];
+        rc4_raw[0..8].copy_from_slice(&(base + rc4_vt_rva).to_le_bytes());
+        rc4_raw[8..12].copy_from_slice(&(expected_rc4.i as u32).to_le_bytes());
+        rc4_raw[12..16].copy_from_slice(&(expected_rc4.j as u32).to_le_bytes());
+        for (idx, &v) in expected_rc4.s.iter().enumerate() {
+            rc4_raw[16 + idx * 4..20 + idx * 4].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        mem.put(0x2_0008_4000, rc4_raw);
+
+        let sha = "3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319";
+        let outcome = auto_adapt_from_reader(&mut mem, base, sha, &layout).unwrap();
+        let AutoAdaptOutcome::Adapted(profile) = outcome else {
+            panic!("expected AutoAdaptOutcome::Adapted, got {outcome:?}");
+        };
+        assert_eq!(profile.state_offsets.lua_root_rva, format!("0x{lua_root_rva:x}"));
+        assert_eq!(profile.state_offsets.wrapper_vtable_rva, format!("0x{wrapper_vt_rva:x}"));
+        assert_eq!(profile.state_offsets.rc4_vtable_rva, format!("0x{rc4_vt_rva:x}"));
+        let rht = profile.rpc_handler_type.as_ref().expect("rpcHandlerType found");
+        assert_eq!(rht.registered_rva, format!("0x{reg_type_rva:x}"));
+        assert_eq!(rht.expected, 21);
+
+        // Now verify the exact discovered profile succeeds under standard bounded LuaStateReader!
+        let mut reader = LuaStateReader::new(mem, base, &profile);
+        let snap = reader.snapshot_rc4().unwrap();
+        assert_eq!(snap.rc4_state, expected_rc4);
     }
 }

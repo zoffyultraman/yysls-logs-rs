@@ -9,22 +9,22 @@ static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 pub fn init_logging() {
     let path = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("yysls-logs-spike.log")))
-        .unwrap_or_else(|| std::env::temp_dir().join("yysls-logs-spike.log"));
+        .and_then(|p| p.parent().map(|d| d.join("yysls-logs.log")))
+        .unwrap_or_else(|| std::env::temp_dir().join("yysls-logs.log"));
 
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .or_else(|_| {
-            let fallback = std::env::temp_dir().join("yysls-logs-spike.log");
+            let fallback = std::env::temp_dir().join("yysls-logs.log");
             OpenOptions::new().create(true).append(true).open(&fallback)
         })
         .ok();
 
     let _ = LOG_PATH.set(path);
     let _ = LOG_FILE.set(Mutex::new(file));
-    log_line("=== yysls-logs Phase 0 GPUI Spike started ===");
+    log_line("=== yysls-logs (Rust + GPUI) started ===");
 }
 
 pub fn log_line(msg: &str) {

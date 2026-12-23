@@ -369,10 +369,35 @@ fn main() {
                 let mut buff_locked = false;
                 let mut boss_locked = false;
                 let mut click_mode = initial_mode;
+                let mut last_logged_status = String::new();
 
                 while let Ok(msg) = ui_rx.recv().await {
                     match msg {
                         UiLoopMsg::Capture(ev) => {
+                            match &ev {
+                                CaptureServiceEvent::Status(st) => {
+                                    let line = format!("Capture status: {} | {}", st.message, st.detail);
+                                    if line != last_logged_status {
+                                        log_line(&line);
+                                        last_logged_status = line;
+                                    }
+                                }
+                                CaptureServiceEvent::SessionStarted(meta) => {
+                                    log_line(&format!(
+                                        "Capture session started: id={} pid={} build={} transport={:?} iface={} preset={}",
+                                        meta.session_id,
+                                        meta.pid,
+                                        &meta.client_build_sha256[..meta.client_build_sha256.len().min(12)],
+                                        meta.transport,
+                                        meta.capture_interface,
+                                        meta.schema_preset,
+                                    ));
+                                }
+                                CaptureServiceEvent::SessionEnded { reason } => {
+                                    log_line(&format!("Capture session ended: {reason}"));
+                                }
+                                _ => {}
+                            }
                             if let Some(ref mut engine) = live_engine_opt {
                                 engine.handle_capture_event(ev);
                                 countdown_active
