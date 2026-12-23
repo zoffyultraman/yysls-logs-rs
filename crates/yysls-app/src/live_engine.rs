@@ -208,6 +208,7 @@ pub struct LiveOverlayEngine {
     battle_active: bool,
     battle_counter: u64,
     active_battle_ledger: Option<ActiveBattleLedger>,
+    last_finalized_battle: Option<ActiveBattleLedger>,
 
     // Per-fight Qi damage & school display (display-only!)
     actor_qi_damage: FxHashMap<ActorId, f64>,
@@ -270,6 +271,7 @@ impl LiveOverlayEngine {
             battle_active: false,
             battle_counter: 0,
             active_battle_ledger: None,
+            last_finalized_battle: None,
             actor_qi_damage: FxHashMap::default(),
             actor_school_totals: FxHashMap::default(),
             current_fight_has_xueji: false,
@@ -410,6 +412,7 @@ impl LiveOverlayEngine {
         self.boss_qi = BossQiTracker::default();
         self.current_context = None;
         self.battle_active = false;
+        self.last_finalized_battle = None;
         self.current_fight_has_xueji = false;
         self.self_actor_candidates.clear();
 
@@ -624,6 +627,7 @@ impl LiveOverlayEngine {
                         self.archive_current_fight_snapshot(obs_ms);
                         self.combat.archive();
                         self.finalize_active_battle_ledger();
+                        self.last_finalized_battle = None;
                         self.actor_qi_damage.clear();
                         self.actor_school_totals.clear();
                         self.boss_qi = BossQiTracker::default();
@@ -635,8 +639,7 @@ impl LiveOverlayEngine {
                             .as_ref()
                             .map(|m| m.session_id.as_str())
                             .unwrap_or("local");
-                        let key = format!("{:03}", self.battle_counter);
-                        let bid = format!("{sid}-{key}");
+                        let bid = format!("{sid}-{:03}", self.battle_counter);
                         self.current_clock = Some(EncounterClock {
                             session_id: sid.to_string(),
                             npc_no: self.last_stat_npc_no.unwrap_or(0),
@@ -645,7 +648,7 @@ impl LiveOverlayEngine {
                         });
                         self.active_battle_ledger = Some(ActiveBattleLedger {
                             id: bid.clone(),
-                            path_key: key.clone(),
+                            path_key: bid.clone(),
                             npc_no: 0,
                             start_iso: obs_iso.to_string(),
                             start_ms: obs_ms,
@@ -659,10 +662,11 @@ impl LiveOverlayEngine {
                                 &dir.join("battles/index.jsonl"),
                                 &json!({
                                     "id": bid,
-                                    "path": key,
+                                    "path": bid,
                                     "startObservedAt": obs_iso,
                                 }),
                             );
+                            let _ = self.ledger.flush();
                         }
                     } else if !*active && !*initial {
                         if let Some(clk) = self.current_clock.as_mut() {
@@ -783,6 +787,7 @@ impl LiveOverlayEngine {
                         "hurt": hit.hurt,
                         "rawSkillId": hit.raw_skill_id,
                         "rawCalcpointId": hit.raw_calcpoint_id,
+                        "strength": hit.strength,
                         "damageFlags": hit.damage_flags,
                     }),
                 );
@@ -829,6 +834,7 @@ impl LiveOverlayEngine {
                         // Archive the completed/wiped pull BEFORE `combat.ingest` resets it!
                         self.archive_current_fight_snapshot(obs_ms);
                         self.finalize_active_battle_ledger();
+                        self.last_finalized_battle = None;
                         self.actor_qi_damage.clear();
                         self.actor_school_totals.clear();
                         self.boss_qi = BossQiTracker::default();
@@ -878,13 +884,26 @@ impl LiveOverlayEngine {
                         let snap = self.rdps.snapshot();
                         self.last_rdps_snapshot = Some(snap.clone());
 
+                        let enriched_actors: Vec<Value> = live
+                            .actors
+                            .iter()
+                            .map(|a| {
+                                json!({
+                                    "idHash": a.id_hash,
+                                    "name": self.actor_name(a.id_hash),
+                                    "damage": a.damage,
+                                    "heal": a.heal,
+                                    "absorbDmg": a.absorb_dmg,
+                                })
+                            })
+                            .collect();
                         let stat_row = json!({
                             "source": src_json,
                             "observedAt": obs_iso,
                             "transportRecordOrdinal": ordinal,
                             "npcNo": live.npc_no,
                             "timeCostSeconds": live.time_cost_seconds,
-                            "actors": live.actors,
+                            "actors": enriched_actors,
                         });
                         if let Some(ref mut bl) = self.active_battle_ledger {
                             if bl.npc_no == 0 {
@@ -899,11 +918,34 @@ impl LiveOverlayEngine {
                                 let _ = self.ledger.append_json(
                                     &bdir.join("snapshots.jsonl"),
                                     &json!({
-                                        "statistics": { "observedAt": obs_iso },
+                                        "statistics": stat_row,
                                         "attribution": snap,
                                     }),
                                 );
                             }
+                        } else if let Some(mut bl) = self.last_finalized_battle.take() {
+                            // Post-kill settlement StatisticRpc (carrying authoritative
+                            // `timeCostSeconds` & final damage) arrived shortly after
+                            // `BossBattleState(false)` — append & refresh `battle.json`!
+                            if bl.npc_no == 0 || bl.npc_no == live.npc_no {
+                                bl.npc_no = live.npc_no;
+                                bl.last_stats_val = Some(stat_row.clone());
+                                if let Some(ref dir) = cap_dir {
+                                    let bdir = dir.join("battles").join(&bl.path_key);
+                                    let _ = self
+                                        .ledger
+                                        .append_json(&bdir.join("statistics.jsonl"), &stat_row);
+                                    let _ = self.ledger.append_json(
+                                        &bdir.join("snapshots.jsonl"),
+                                        &json!({
+                                            "statistics": stat_row,
+                                            "attribution": snap,
+                                        }),
+                                    );
+                                }
+                                self.write_battle_json(&bl);
+                            }
+                            self.last_finalized_battle = Some(bl);
                         }
                     }
 
@@ -1026,16 +1068,44 @@ impl LiveOverlayEngine {
         );
     }
 
-    fn finalize_active_battle_ledger(&mut self) {
-        let Some(bl) = self.active_battle_ledger.take() else {
+    fn encounter_schools_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        for (&aid, by_school) in &self.actor_school_totals {
+            if let Some((school, _, _)) = by_school
+                .values()
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
+            {
+                map.insert(
+                    aid.to_hex_16(),
+                    json!({
+                        "liupaiName": school.name,
+                        "kungfuIds": [school.id],
+                    }),
+                );
+            }
+        }
+        Value::Object(map)
+    }
+
+    fn write_battle_json(&mut self, bl: &ActiveBattleLedger) {
+        let Some(dir) = self.session_capture_dir.clone() else {
             return;
         };
-        let Some(ref dir) = self.session_capture_dir else {
+        let Some(ref stats) = bl.last_stats_val else {
             return;
         };
-        let Some(stats) = bl.last_stats_val else {
-            return;
-        };
+        let mut attribution_val = self
+            .last_rdps_snapshot
+            .as_ref()
+            .and_then(|s| serde_json::to_value(s).ok())
+            .unwrap_or(Value::Null);
+        let schools_map = self.encounter_schools_json();
+        if let Some(obj) = attribution_val.as_object_mut() {
+            obj.insert(
+                "coverage".to_string(),
+                json!({ "encounterSchools": schools_map }),
+            );
+        }
         let battle_doc = json!({
             "schemaVersion": 1,
             "id": bl.id,
@@ -1050,11 +1120,21 @@ impl LiveOverlayEngine {
                 "identityContext": bl.identity_ctx,
             },
             "statistics": stats,
-            "attribution": self.last_rdps_snapshot,
+            "attribution": attribution_val,
         });
         let bdir = dir.join("battles").join(&bl.path_key);
         let _ = atomic_write_json(&bdir.join("battle.json"), &battle_doc);
         let _ = self.ledger.flush();
+    }
+
+    fn finalize_active_battle_ledger(&mut self) {
+        let Some(bl) = self.active_battle_ledger.take() else {
+            return;
+        };
+        self.write_battle_json(&bl);
+        if bl.end_iso.is_some() {
+            self.last_finalized_battle = Some(bl);
+        }
     }
 
     fn resolve_current_boss(
