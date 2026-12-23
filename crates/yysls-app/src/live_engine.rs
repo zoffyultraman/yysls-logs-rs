@@ -1280,21 +1280,7 @@ impl LiveOverlayEngine {
             }
         }
 
-        rows.sort_by(|a, b| {
-            a.is_mechanic
-                .cmp(&b.is_mechanic)
-                .then_with(|| {
-                    if duration_secs.is_some() {
-                        b.rdps.total_cmp(&a.rdps)
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then_with(|| b.total_damage.total_cmp(&a.total_damage))
-        });
-        for (idx, r) in rows.iter_mut().enumerate() {
-            r.rank = idx + 1;
-        }
+        sort_combatant_rows_by_total_damage(&mut rows);
 
         Some(ArchivedFightSnapshot {
             id: fight.id.clone(),
@@ -1673,4 +1659,63 @@ fn seed_cached_names(data_dir: &Path) -> FxHashMap<ActorId, String> {
         }
     }
     best.into_iter().map(|(k, (_, name))| (k, name)).collect()
+}
+
+/// Sort combatant rows strictly by `total_damage` descending (keeping mechanic rows at the bottom).
+pub fn sort_combatant_rows_by_total_damage(rows: &mut [DpsCombatantRow]) {
+    rows.sort_by(|a, b| {
+        a.is_mechanic
+            .cmp(&b.is_mechanic)
+            .then_with(|| b.total_damage.total_cmp(&a.total_damage))
+            .then_with(|| b.rdps.total_cmp(&a.rdps))
+    });
+    let mut player_rank = 0usize;
+    for r in rows.iter_mut() {
+        if r.is_mechanic {
+            r.rank = 0;
+        } else {
+            player_rank += 1;
+            r.rank = player_rank;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_row(name: &str, total_damage: f64, rdps: f64, is_mechanic: bool) -> DpsCombatantRow {
+        DpsCombatantRow {
+            rank: 0,
+            actor_id: None,
+            name: name.to_string(),
+            school_name: "测试".to_string(),
+            school_rgb: 0xffffff,
+            total_damage,
+            dps: total_damage / 100.0,
+            rdps,
+            rdps_delta: 0.0,
+            qi_total: 0.0,
+            qi_dps: 0.0,
+            is_mechanic,
+            is_self: false,
+        }
+    }
+
+    #[test]
+    fn sorts_combatants_strictly_by_total_damage_descending() {
+        let mut rows = vec![
+            mk_row("机制 · 破核", 50_000_000.0, 500_000.0, true),
+            mk_row("高rDPS辅助", 8_000_000.0, 150_000.0, false),
+            mk_row("最高总伤", 20_000_000.0, 120_000.0, false),
+            mk_row("次高总伤", 14_000_000.0, 110_000.0, false),
+        ];
+        sort_combatant_rows_by_total_damage(&mut rows);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["最高总伤", "次高总伤", "高rDPS辅助", "机制 · 破核"]);
+        assert_eq!(rows[0].rank, 1);
+        assert_eq!(rows[1].rank, 2);
+        assert_eq!(rows[2].rank, 3);
+        assert_eq!(rows[3].rank, 0);
+    }
 }

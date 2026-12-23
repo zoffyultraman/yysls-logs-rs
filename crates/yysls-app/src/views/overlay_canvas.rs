@@ -1192,7 +1192,7 @@ impl OverlayCanvasView {
         };
         let has_duration = active_fight.and_then(|f| f.duration_secs).is_some();
 
-        let rows: Vec<&DpsCombatantRow> = active_fight
+        let mut rows: Vec<&DpsCombatantRow> = active_fight
             .map(|f| {
                 f.rows
                     .iter()
@@ -1201,18 +1201,29 @@ impl OverlayCanvasView {
             })
             .unwrap_or_default();
 
-        let max_val = match tab {
+        match tab {
             DpsTab::Damage => {
-                if has_duration {
-                    rows.iter()
-                        .map(|r| r.rdps.max(r.dps))
-                        .fold(1.0_f64, f64::max)
-                } else {
-                    rows.iter()
-                        .map(|r| r.total_damage)
-                        .fold(1.0_f64, f64::max)
-                }
+                rows.sort_by(|a, b| {
+                    a.is_mechanic
+                        .cmp(&b.is_mechanic)
+                        .then_with(|| b.total_damage.total_cmp(&a.total_damage))
+                        .then_with(|| b.rdps.total_cmp(&a.rdps))
+                });
             }
+            DpsTab::Qi => {
+                rows.sort_by(|a, b| {
+                    b.qi_total
+                        .total_cmp(&a.qi_total)
+                        .then_with(|| b.total_damage.total_cmp(&a.total_damage))
+                });
+            }
+        }
+
+        let max_val = match tab {
+            DpsTab::Damage => rows
+                .iter()
+                .map(|r| r.total_damage)
+                .fold(1.0_f64, f64::max),
             DpsTab::Qi => rows.iter().map(|r| r.qi_total).fold(1.0_f64, f64::max),
         };
 
@@ -1438,12 +1449,12 @@ impl OverlayCanvasView {
                     .when(locked, |hdr| {
                         let right_tag = if history_len > 0 {
                             if tab == DpsTab::Damage {
-                                format!("已存 {history_len} 场 · rDPS")
+                                format!("已存 {history_len} 场 · 总伤")
                             } else {
                                 format!("已存 {history_len} 场 · 真气")
                             }
                         } else if tab == DpsTab::Damage {
-                            "rDPS".to_string()
+                            "总伤".to_string()
                         } else {
                             "真气".to_string()
                         };
@@ -1511,20 +1522,14 @@ impl OverlayCanvasView {
                     })
                     .children(rows.into_iter().enumerate().map(|(row_i, row)| {
                         let ratio = match tab {
-                            DpsTab::Damage => {
-                                let v = if has_duration {
-                                    row.rdps.max(row.dps)
-                                } else {
-                                    row.total_damage
-                                };
-                                (v / max_val).clamp(0.03, 1.0)
-                            }
+                            DpsTab::Damage => (row.total_damage / max_val).clamp(0.03, 1.0),
                             DpsTab::Qi => (row.qi_total / max_val).clamp(0.03, 1.0),
                         };
+                        let display_rank = row_i + 1;
                         let display_name = if row.is_mechanic {
                             row.name.clone()
                         } else if privacy {
-                            format!("侠客 #{}", row.rank)
+                            format!("侠客 #{display_rank}")
                         } else {
                             row.name.clone()
                         };
@@ -1605,7 +1610,7 @@ impl OverlayCanvasView {
                                             .child(if row.is_mechanic {
                                                 "机".to_string()
                                             } else {
-                                                format!("{}", row.rank)
+                                                format!("{display_rank}")
                                             }),
                                     )
                                     .child(
