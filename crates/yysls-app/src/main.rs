@@ -8,12 +8,10 @@ mod win32_overlay;
 
 use crate::live_engine::LiveOverlayEngine;
 use crate::logging::{init_logging, log_line};
-use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys};
-use crate::views::boss_hp_overlay::BossHpOverlayView;
-use crate::views::buff_overlay::BuffOverlayView;
-use crate::views::dps_overlay::DpsOverlayView;
+use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys, WidgetKind};
+use crate::views::overlay_canvas::{OverlayCanvasView, OverlayLayout};
 use crate::views::uploader_window::UploaderWindowView;
-use crate::win32_overlay::{OverlayRole, SingleInstanceGuard, Win32OverlayHandle, attach_overlay};
+use crate::win32_overlay::{SingleInstanceGuard, Win32OverlayHandle, attach_fullscreen_overlay};
 use chrono::Utc;
 use gpui::prelude::*;
 use gpui::{
@@ -226,148 +224,104 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
 
-            let initial_mode = ClickThroughMode::HitTestTransparent;
-            let main_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
-            let buff_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
-            let boss_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
-            let buff_view_cell: Rc<RefCell<Option<Entity<BuffOverlayView>>>> =
+            let screen_bounds = cx
+                .primary_display()
+                .map(|d| d.bounds())
+                .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))));
+            let screen_w = f32::from(screen_bounds.size.width);
+            let screen_h = f32::from(screen_bounds.size.height);
+
+            // Start in Config mode on first launch (no saved layout yet), and directly in
+            // full-screen Combat click-through mode once the user has saved their layout.
+            let (initial_layout, had_saved_layout) =
+                OverlayLayout::load_or_default(&data_dir, screen_w, screen_h);
+            let initial_locked = had_saved_layout;
+            let initial_mode = ClickThroughMode::LayeredTransparent;
+
+            let canvas_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
+            let canvas_view_cell: Rc<RefCell<Option<Entity<OverlayCanvasView>>>> =
                 Rc::new(RefCell::new(None));
 
-            // 1. Create DPS & Boss HP view entities
-            let dps_view = cx.new(|_| {
-                DpsOverlayView::new(
-                    theme.clone(),
-                    initial_mode,
-                    npcap_summary.clone(),
-                    digest_summary.clone(),
-                    cmd_tx.clone(),
-                )
-            });
-            let boss_view = cx.new(|_| {
-                BossHpOverlayView::new(initial_boss_snap, theme.clone(), cmd_tx.clone())
-            });
+            // 1. Open SINGLE full-screen transparent overlay canvas window
+            let canvas_handle_win = Rc::clone(&canvas_handle);
+            let canvas_view_win = Rc::clone(&canvas_view_cell);
+            let data_dir_win = data_dir.clone();
+            let layout_win = initial_layout.clone();
+            let theme_win = theme.clone();
+            let npcap_win = npcap_summary.clone();
+            let digest_win = digest_summary.clone();
+            let buff_cat_win = Arc::clone(&buff_catalog);
+            let cmd_tx_win = cmd_tx.clone();
 
-            // 2. Open all 3 transparent overlay windows
-            let dps_view_win = dps_view.clone();
-            let main_handle_win = Rc::clone(&main_handle);
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(80.0), px(100.0)),
-                        size(px(740.0), px(340.0)),
-                    ))),
+                    window_bounds: Some(WindowBounds::Windowed(screen_bounds)),
                     titlebar: None,
-                    focus: true,
+                    focus: !initial_locked,
                     show: true,
-                    kind: WindowKind::Normal,
-                    is_movable: true,
-                    is_resizable: true,
-                    is_minimizable: false,
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    window_decorations: Some(WindowDecorations::Client),
-                    window_min_size: Some(size(px(460.0), px(180.0))),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    if let Some(h) = attach_overlay(window, OverlayRole::MainDps, initial_mode) {
-                        dps_view_win.update(cx, |v, _| v.set_overlay_handle(h.clone()));
-                        *main_handle_win.borrow_mut() = Some(h);
-                    }
-                    cx.new(|cx| Root::new(dps_view_win, window, cx))
-                },
-            )
-            .detach();
-
-            let buff_catalog_win = Arc::clone(&buff_catalog);
-            let theme_buff = theme.clone();
-            let buff_handle_win = Rc::clone(&buff_handle);
-            let buff_view_win = Rc::clone(&buff_view_cell);
-            let cmd_tx_buff = cmd_tx.clone();
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(840.0), px(100.0)),
-                        size(px(360.0), px(280.0)),
-                    ))),
-                    titlebar: None,
-                    focus: false,
-                    show: true,
-                    kind: WindowKind::Normal,
-                    is_movable: true,
+                    kind: WindowKind::PopUp,
+                    is_movable: false,
                     is_resizable: false,
                     is_minimizable: false,
                     window_background: WindowBackgroundAppearance::Transparent,
                     window_decorations: Some(WindowDecorations::Client),
-                    window_min_size: Some(size(px(220.0), px(100.0))),
                     ..Default::default()
                 },
                 move |window, cx| {
                     let view = cx.new(|cx| {
-                        BuffOverlayView::new(
+                        OverlayCanvasView::new(
                             window,
                             cx,
-                            buff_catalog_win,
+                            data_dir_win,
+                            screen_w,
+                            screen_h,
+                            layout_win,
+                            initial_locked,
+                            initial_mode,
+                            theme_win,
+                            npcap_win,
+                            digest_win,
+                            buff_cat_win,
                             initial_buff_snap,
-                            theme_buff,
-                            cmd_tx_buff,
+                            initial_boss_snap,
+                            cmd_tx_win,
                         )
                     });
-                    if let Some(h) = attach_overlay(window, OverlayRole::BuffMonitor, initial_mode)
+                    if let Some(h) =
+                        attach_fullscreen_overlay(window, initial_locked, initial_mode)
                     {
-                        view.update(cx, |v, _| v.set_overlay_handle(h.clone()));
-                        h.show_no_activate();
-                        *buff_handle_win.borrow_mut() = Some(h);
+                        if initial_locked {
+                            h.show_no_activate();
+                        }
+                        *canvas_handle_win.borrow_mut() = Some(h);
                     }
-                    *buff_view_win.borrow_mut() = Some(view.clone());
+                    *canvas_view_win.borrow_mut() = Some(view.clone());
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )
             .detach();
 
-            let boss_view_win = boss_view.clone();
-            let boss_handle_win = Rc::clone(&boss_handle);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(320.0), px(28.0)),
-                        size(px(640.0), px(54.0)),
-                    ))),
-                    titlebar: None,
-                    focus: false,
-                    show: true,
-                    kind: WindowKind::Normal,
-                    is_movable: true,
-                    is_resizable: true,
-                    is_minimizable: false,
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    window_decorations: Some(WindowDecorations::Client),
-                    window_min_size: Some(size(px(240.0), px(54.0))),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    if let Some(h) = attach_overlay(window, OverlayRole::BossHp, initial_mode) {
-                        boss_view_win.update(cx, |v, _| v.set_overlay_handle(h.clone()));
-                        h.show_no_activate();
-                        *boss_handle_win.borrow_mut() = Some(h);
-                    }
-                    cx.new(|cx| Root::new(boss_view_win, window, cx))
-                },
-            )
-            .detach();
+            // 2. System Tray & Global Hotkeys (`Alt+L`, `Ctrl+Shift+F8/F9/F10`)
+            let tray = TrayAndHotkeys::init(
+                resources_dir.as_deref(),
+                initial_locked,
+                initial_layout.show_dps,
+                initial_layout.show_buff,
+                initial_layout.show_boss_hp,
+                cmd_tx.clone(),
+            );
 
-            // 3. System Tray & Global Hotkeys
-            let tray = TrayAndHotkeys::init(resources_dir.as_deref(), cmd_tx.clone());
-
-            // 4. Unified event-driven UI loop (zero idle polling)
+            // 3. Unified event-driven UI loop (zero idle polling)
             let digest_for_uploader = digest_summary.clone();
             let res_for_uploader = resources_dir.clone();
             let data_for_uploader = data_dir.clone();
             cx.spawn(async move |cx| {
                 let _keep_tray_alive = tray;
                 let mut capture_service = capture_service;
-                let mut main_locked = false;
-                let mut buff_locked = false;
-                let mut boss_locked = false;
+                let mut locked = initial_locked;
+                let mut show_dps = initial_layout.show_dps;
+                let mut show_buff = initial_layout.show_buff;
+                let mut show_boss = initial_layout.show_boss_hp;
                 let mut click_mode = initial_mode;
                 let mut last_logged_status = String::new();
 
@@ -376,7 +330,8 @@ fn main() {
                         UiLoopMsg::Capture(ev) => {
                             match &ev {
                                 CaptureServiceEvent::Status(st) => {
-                                    let line = format!("Capture status: {} | {}", st.message, st.detail);
+                                    let line =
+                                        format!("Capture status: {} | {}", st.message, st.detail);
                                     if line != last_logged_status {
                                         log_line(&line);
                                         last_logged_status = line;
@@ -387,7 +342,8 @@ fn main() {
                                         "Capture session started: id={} pid={} build={} transport={:?} iface={} preset={}",
                                         meta.session_id,
                                         meta.pid,
-                                        &meta.client_build_sha256[..meta.client_build_sha256.len().min(12)],
+                                        &meta.client_build_sha256
+                                            [..meta.client_build_sha256.len().min(12)],
                                         meta.transport,
                                         meta.capture_interface,
                                         meta.schema_preset,
@@ -406,14 +362,18 @@ fn main() {
                                 let dps_snap = engine.snapshot_dps(now);
                                 let buff_snap = engine.snapshot_buffs(now);
                                 let boss_snap = engine.snapshot_boss_hp(now);
-                                let bv_opt = buff_view_cell.borrow().clone();
-                                cx.update(|cx| {
-                                    dps_view.update(cx, |v, cx| v.update_live(dps_snap, cx));
-                                    if let Some(bv) = bv_opt {
-                                        bv.update(cx, |v, cx| v.update_live(buff_snap, cx));
-                                    }
-                                    boss_view.update(cx, |v, cx| v.update_live(boss_snap, cx));
-                                });
+                                if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                    cx.update(|cx| {
+                                        cv.update(cx, |v, cx| {
+                                            v.update_all_live(
+                                                Some(dps_snap),
+                                                buff_snap,
+                                                boss_snap,
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                }
                             }
                         }
                         UiLoopMsg::CountdownTick => {
@@ -423,41 +383,20 @@ fn main() {
                                 let boss_snap = engine.snapshot_boss_hp(now);
                                 countdown_active
                                     .store(engine.has_active_countdowns(), Ordering::Relaxed);
-                                let bv_opt = buff_view_cell.borrow().clone();
-                                cx.update(|cx| {
-                                    if let Some(bv) = bv_opt {
-                                        bv.update(cx, |v, cx| v.update_live(buff_snap, cx));
-                                    }
-                                    boss_view.update(cx, |v, cx| v.update_live(boss_snap, cx));
-                                });
+                                if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                    cx.update(|cx| {
+                                        cv.update(cx, |v, cx| {
+                                            v.update_all_live(None, buff_snap, boss_snap, cx);
+                                        });
+                                    });
+                                }
                             }
                         }
                         UiLoopMsg::Command(cmd) => {
                             log_line(&format!("Command received: {cmd:?}"));
                             match cmd {
-                                AppCommand::ToggleMainVisible => {
-                                    if let Some(h) = main_handle.borrow().as_ref() {
-                                        if h.is_visible() {
-                                            h.hide();
-                                        } else {
-                                            h.show_normal();
-                                        }
-                                    }
-                                }
-                                AppCommand::ToggleMainLock => {
-                                    main_locked = !main_locked;
-                                    if let Some(h) = main_handle.borrow().as_ref() {
-                                        h.set_click_through(main_locked, click_mode);
-                                    }
-                                    if let Some(item) = &_keep_tray_alive.lock_main_item {
-                                        item.set_checked(main_locked);
-                                    }
-                                    cx.update(|cx| {
-                                        dps_view.update(cx, |v, cx| v.set_locked(main_locked, cx));
-                                    });
-                                }
-                                AppCommand::ToggleBuffVisible => {
-                                    if let Some(h) = buff_handle.borrow().as_ref() {
+                                AppCommand::ToggleCanvasVisible => {
+                                    if let Some(h) = canvas_handle.borrow().as_ref() {
                                         if h.is_visible() {
                                             h.hide();
                                         } else {
@@ -465,71 +404,83 @@ fn main() {
                                         }
                                     }
                                 }
-                                AppCommand::ToggleBuffLock => {
-                                    buff_locked = !buff_locked;
-                                    if let Some(h) = buff_handle.borrow().as_ref() {
-                                        h.set_click_through(buff_locked, click_mode);
+                                AppCommand::ToggleLock => {
+                                    locked = !locked;
+                                    if let Some(h) = canvas_handle.borrow().as_ref() {
+                                        h.set_click_through(locked, click_mode);
                                     }
-                                    if let Some(item) = &_keep_tray_alive.lock_buff_item {
-                                        item.set_checked(buff_locked);
+                                    if let Some(item) = &_keep_tray_alive.lock_item {
+                                        item.set_checked(locked);
                                     }
-                                    let buff_view_opt = buff_view_cell.borrow().clone();
-                                    if let Some(bv) = buff_view_opt {
+                                    if let Some(cv) = canvas_view_cell.borrow().clone() {
                                         cx.update(|cx| {
-                                            bv.update(cx, |v, cx| v.set_locked(buff_locked, cx));
+                                            cv.update(cx, |v, cx| v.set_locked(locked, cx));
                                         });
                                     }
                                 }
-                                AppCommand::ToggleBossHpVisible => {
-                                    if let Some(h) = boss_handle.borrow().as_ref() {
-                                        if h.is_visible() {
-                                            h.hide();
-                                        } else {
-                                            h.show_no_activate();
+                                AppCommand::ToggleWidgetVisible(kind) => {
+                                    let (now_visible, item) = match kind {
+                                        WidgetKind::Dps => {
+                                            show_dps = !show_dps;
+                                            (show_dps, &_keep_tray_alive.show_dps_item)
                                         }
+                                        WidgetKind::Buff => {
+                                            show_buff = !show_buff;
+                                            (show_buff, &_keep_tray_alive.show_buff_item)
+                                        }
+                                        WidgetKind::BossHp => {
+                                            show_boss = !show_boss;
+                                            (show_boss, &_keep_tray_alive.show_boss_item)
+                                        }
+                                    };
+                                    if let Some(it) = item {
+                                        it.set_checked(now_visible);
+                                    }
+                                    if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                        cx.update(|cx| {
+                                            cv.update(cx, |v, cx| {
+                                                v.set_widget_visible(kind, now_visible, cx);
+                                            });
+                                        });
                                     }
                                 }
-                                AppCommand::ToggleBossHpLock => {
-                                    boss_locked = !boss_locked;
-                                    if let Some(h) = boss_handle.borrow().as_ref() {
-                                        h.set_click_through(boss_locked, click_mode);
+                                AppCommand::ResetLayout => {
+                                    show_dps = true;
+                                    show_buff = true;
+                                    show_boss = true;
+                                    if let Some(it) = &_keep_tray_alive.show_dps_item {
+                                        it.set_checked(true);
                                     }
-                                    if let Some(item) = &_keep_tray_alive.lock_boss_item {
-                                        item.set_checked(boss_locked);
+                                    if let Some(it) = &_keep_tray_alive.show_buff_item {
+                                        it.set_checked(true);
                                     }
-                                    cx.update(|cx| {
-                                        boss_view.update(cx, |v, cx| v.set_locked(boss_locked, cx));
-                                    });
+                                    if let Some(it) = &_keep_tray_alive.show_boss_item {
+                                        it.set_checked(true);
+                                    }
+                                    if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                        cx.update(|cx| {
+                                            cv.update(cx, |v, cx| v.reset_layout(cx));
+                                        });
+                                    }
                                 }
                                 AppCommand::ToggleClickThroughMode => {
                                     click_mode = click_mode.toggle();
-                                    if let Some(h) = main_handle.borrow().as_ref() {
-                                        h.set_click_through(main_locked, click_mode);
+                                    if let Some(h) = canvas_handle.borrow().as_ref() {
+                                        h.set_click_through(locked, click_mode);
                                     }
-                                    if let Some(h) = buff_handle.borrow().as_ref() {
-                                        h.set_click_through(buff_locked, click_mode);
+                                    if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                        cx.update(|cx| {
+                                            cv.update(cx, |v, cx| v.set_click_mode(click_mode, cx));
+                                        });
                                     }
-                                    if let Some(h) = boss_handle.borrow().as_ref() {
-                                        h.set_click_through(boss_locked, click_mode);
-                                    }
-                                    cx.update(|cx| {
-                                        dps_view
-                                            .update(cx, |v, cx| v.set_click_mode(click_mode, cx));
-                                    });
                                 }
                                 AppCommand::ReloadTheme => {
                                     let reloaded = OverlayTheme::load_from_path(&theme_path);
-                                    let buff_view_opt = buff_view_cell.borrow().clone();
-                                    cx.update(|cx| {
-                                        dps_view
-                                            .update(cx, |v, cx| v.set_theme(reloaded.clone(), cx));
-                                        if let Some(bv) = buff_view_opt {
-                                            bv.update(cx, |v, cx| {
-                                                v.set_theme(reloaded.clone(), cx)
-                                            });
-                                        }
-                                        boss_view.update(cx, |v, cx| v.set_theme(reloaded, cx));
-                                    });
+                                    if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                        cx.update(|cx| {
+                                            cv.update(cx, |v, cx| v.set_theme(reloaded, cx));
+                                        });
+                                    }
                                 }
                                 AppCommand::OpenUploaderWindow => {
                                     let summary = digest_for_uploader.clone();
@@ -542,11 +493,15 @@ fn main() {
                                 AppCommand::PinSelfActor(aid) => {
                                     if let Some(ref mut engine) = live_engine_opt {
                                         engine.pin_self_actor(aid);
-                                        let snap = engine.snapshot_buffs(Utc::now().timestamp_millis());
-                                        let bv_opt = buff_view_cell.borrow().clone();
-                                        if let Some(bv) = bv_opt {
+                                        let now = Utc::now().timestamp_millis();
+                                        let dps = engine.snapshot_dps(now);
+                                        let buff = engine.snapshot_buffs(now);
+                                        let boss = engine.snapshot_boss_hp(now);
+                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
                                             cx.update(|cx| {
-                                                bv.update(cx, |v, cx| v.update_live(snap, cx));
+                                                cv.update(cx, |v, cx| {
+                                                    v.update_all_live(Some(dps), buff, boss, cx);
+                                                });
                                             });
                                         }
                                     }
@@ -554,11 +509,14 @@ fn main() {
                                 AppCommand::AddMonitorTarget { key, target } => {
                                     if let Some(ref mut engine) = live_engine_opt {
                                         engine.add_monitor_target(key, &target);
-                                        let snap = engine.snapshot_buffs(Utc::now().timestamp_millis());
-                                        let bv_opt = buff_view_cell.borrow().clone();
-                                        if let Some(bv) = bv_opt {
+                                        let now = Utc::now().timestamp_millis();
+                                        let buff = engine.snapshot_buffs(now);
+                                        let boss = engine.snapshot_boss_hp(now);
+                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
                                             cx.update(|cx| {
-                                                bv.update(cx, |v, cx| v.update_live(snap, cx));
+                                                cv.update(cx, |v, cx| {
+                                                    v.update_all_live(None, buff, boss, cx);
+                                                });
                                             });
                                         }
                                     }
@@ -566,11 +524,14 @@ fn main() {
                                 AppCommand::RemoveMonitorTarget { key, target } => {
                                     if let Some(ref mut engine) = live_engine_opt {
                                         engine.remove_monitor_target(&key, &target);
-                                        let snap = engine.snapshot_buffs(Utc::now().timestamp_millis());
-                                        let bv_opt = buff_view_cell.borrow().clone();
-                                        if let Some(bv) = bv_opt {
+                                        let now = Utc::now().timestamp_millis();
+                                        let buff = engine.snapshot_buffs(now);
+                                        let boss = engine.snapshot_boss_hp(now);
+                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
                                             cx.update(|cx| {
-                                                bv.update(cx, |v, cx| v.update_live(snap, cx));
+                                                cv.update(cx, |v, cx| {
+                                                    v.update_all_live(None, buff, boss, cx);
+                                                });
                                             });
                                         }
                                     }
@@ -578,28 +539,46 @@ fn main() {
                                 AppCommand::AddBossMarker(pct) => {
                                     if let Some(ref mut engine) = live_engine_opt {
                                         engine.add_boss_marker(pct);
-                                        let snap = engine.snapshot_boss_hp(Utc::now().timestamp_millis());
-                                        cx.update(|cx| {
-                                            boss_view.update(cx, |v, cx| v.update_live(snap, cx));
-                                        });
+                                        let now = Utc::now().timestamp_millis();
+                                        let buff = engine.snapshot_buffs(now);
+                                        let boss = engine.snapshot_boss_hp(now);
+                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                            cx.update(|cx| {
+                                                cv.update(cx, |v, cx| {
+                                                    v.update_all_live(None, buff, boss, cx);
+                                                });
+                                            });
+                                        }
                                     }
                                 }
                                 AppCommand::UpdateBossMarker { id, percent } => {
                                     if let Some(ref mut engine) = live_engine_opt {
                                         engine.update_boss_marker(&id, percent);
-                                        let snap = engine.snapshot_boss_hp(Utc::now().timestamp_millis());
-                                        cx.update(|cx| {
-                                            boss_view.update(cx, |v, cx| v.update_live(snap, cx));
-                                        });
+                                        let now = Utc::now().timestamp_millis();
+                                        let buff = engine.snapshot_buffs(now);
+                                        let boss = engine.snapshot_boss_hp(now);
+                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                            cx.update(|cx| {
+                                                cv.update(cx, |v, cx| {
+                                                    v.update_all_live(None, buff, boss, cx);
+                                                });
+                                            });
+                                        }
                                     }
                                 }
                                 AppCommand::RemoveBossMarker(id) => {
                                     if let Some(ref mut engine) = live_engine_opt {
                                         engine.remove_boss_marker(&id);
-                                        let snap = engine.snapshot_boss_hp(Utc::now().timestamp_millis());
-                                        cx.update(|cx| {
-                                            boss_view.update(cx, |v, cx| v.update_live(snap, cx));
-                                        });
+                                        let now = Utc::now().timestamp_millis();
+                                        let buff = engine.snapshot_buffs(now);
+                                        let boss = engine.snapshot_boss_hp(now);
+                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                            cx.update(|cx| {
+                                                cv.update(cx, |v, cx| {
+                                                    v.update_all_live(None, buff, boss, cx);
+                                                });
+                                            });
+                                        }
                                     }
                                 }
                                 AppCommand::Quit => {
@@ -610,10 +589,7 @@ fn main() {
                                     if let Some(ref mut engine) = live_engine_opt {
                                         engine.flush_and_close();
                                     }
-                                    if let Some(h) = buff_handle.borrow().as_ref() {
-                                        h.set_quitting();
-                                    }
-                                    if let Some(h) = boss_handle.borrow().as_ref() {
+                                    if let Some(h) = canvas_handle.borrow().as_ref() {
                                         h.set_quitting();
                                     }
                                     cx.update(|cx| cx.quit());

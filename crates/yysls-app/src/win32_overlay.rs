@@ -1,34 +1,19 @@
-//! Win32 DirectComposition overlay adapter for GPUI windows.
+//! Win32 DirectComposition full-screen transparent overlay adapter for GPUI.
 //!
-//! Handles topmost Z-order, taskbar exclusion (`WS_EX_TOOLWINDOW`), Windows 11 DWM
-//! shadow/rounded-corner suppression, `SetWindowSubclass`-based dynamic click-through
-//! (`Mode A: WM_NCHITTEST + WS_EX_TRANSPARENT` vs `Mode B: WS_EX_LAYERED | WS_EX_TRANSPARENT`),
-//! fixed-height horizontal resizing for the Boss HP bar, and native drag/resize triggers.
+//! Manages a single full-screen borderless topmost transparent canvas:
+//! - Combat mode (`locked = true`): `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` (+ `WM_NCHITTEST -> HTTRANSPARENT`
+//!   in Mode A, or `WS_EX_LAYERED | WS_EX_TRANSPARENT` in Mode B) — 100% click-through & zero focus theft.
+//! - Config mode (`locked = false`): interactive across all 3 positioned widgets with pure-GPUI drag/resize
+//!   and full Chinese IME input support (zero synchronous Win32 drag re-entrancy!).
 
 use gpui::Window;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use yysls_types::ClickThroughMode;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverlayRole {
-    MainDps,
-    BuffMonitor,
-    BossHp,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HorizontalResizeEdge {
-    Left,
-    Right,
-}
 
 struct SubclassState {
     click_through: AtomicBool,
-    mode: AtomicU8,
-    hide_on_close: AtomicBool,
     quitting: AtomicBool,
-    fixed_height_dip: AtomicI32,
 }
 
 #[derive(Clone)]
@@ -40,7 +25,6 @@ pub struct Win32OverlayHandle {
 impl Win32OverlayHandle {
     pub fn set_click_through(&self, locked: bool, mode: ClickThroughMode) {
         self.state.click_through.store(locked, Ordering::Relaxed);
-        self.state.mode.store(mode as u8, Ordering::Relaxed);
         #[cfg(windows)]
         unsafe {
             apply_click_through_style(self.hwnd(), locked, mode);
@@ -49,35 +33,6 @@ impl Win32OverlayHandle {
 
     pub fn set_quitting(&self) {
         self.state.quitting.store(true, Ordering::Relaxed);
-    }
-
-    pub fn begin_drag(&self) {
-        if self.state.click_through.load(Ordering::Relaxed) {
-            return;
-        }
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MOVE};
-            // Defer drag start onto the Windows message queue so GPUI completely finishes
-            // WM_LBUTTONDOWN and drops all RefCell borrows before the modal move loop starts.
-            let _ = PostMessageW(self.hwnd(), WM_APP_BEGIN_DRAG, (SC_MOVE + 2) as usize, 0);
-        }
-    }
-
-    pub fn begin_horizontal_resize(&self, edge: HorizontalResizeEdge) {
-        if self.state.click_through.load(Ordering::Relaxed) {
-            return;
-        }
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_SIZE};
-            // WMSZ_LEFT = 1, WMSZ_RIGHT = 2
-            let sys_cmd = match edge {
-                HorizontalResizeEdge::Left => (SC_SIZE + 1) as usize,
-                HorizontalResizeEdge::Right => (SC_SIZE + 2) as usize,
-            };
-            let _ = PostMessageW(self.hwnd(), WM_APP_BEGIN_DRAG, sys_cmd, 0);
-        }
     }
 
     pub fn show_no_activate(&self) {
@@ -97,17 +52,6 @@ impl Win32OverlayHandle {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-        }
-    }
-
-    pub fn show_normal(&self) {
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                HWND_TOPMOST, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
-            };
-            ShowWindow(self.hwnd(), SW_SHOW);
-            SetWindowPos(self.hwnd(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         }
     }
 
@@ -137,9 +81,10 @@ impl Win32OverlayHandle {
     }
 }
 
-pub fn attach_overlay(
+/// Attach Win32 full-screen transparent overlay styles and click-through subclass to the canvas window.
+pub fn attach_fullscreen_overlay(
     window: &Window,
-    role: OverlayRole,
+    initial_locked: bool,
     initial_mode: ClickThroughMode,
 ) -> Option<Win32OverlayHandle> {
     #[cfg(windows)]
@@ -151,9 +96,7 @@ pub fn attach_overlay(
         };
         use windows_sys::Win32::UI::Shell::SetWindowSubclass;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
-            WS_EX_TOOLWINDOW,
+            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
         };
 
         let raw_handle = HasWindowHandle::window_handle(window).ok()?;
@@ -163,59 +106,42 @@ pub fn attach_overlay(
         };
         let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
 
-        let hide_on_close = matches!(role, OverlayRole::BuffMonitor | OverlayRole::BossHp);
-        let fixed_height_dip = match role {
-            OverlayRole::BossHp => 54,
-            _ => 0,
-        };
-
         let state = Arc::new(SubclassState {
-            click_through: AtomicBool::new(false),
-            mode: AtomicU8::new(initial_mode as u8),
-            hide_on_close: AtomicBool::new(hide_on_close),
+            click_through: AtomicBool::new(initial_locked),
             quitting: AtomicBool::new(false),
-            fixed_height_dip: AtomicI32::new(fixed_height_dip),
         });
 
         unsafe {
-            // Companion overlays skip taskbar and disable Win11 DWM drop shadows & rounded corners.
-            if matches!(role, OverlayRole::BuffMonitor | OverlayRole::BossHp) {
-                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let new_ex =
-                    (ex | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+            // Skip taskbar and disable Windows 11 DWM shadow / rounded border artifacts.
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            crate::logging::log_line(&format!(
+                "attach_fullscreen_overlay: initial GWL_EXSTYLE=0x{:x}, locked={initial_locked}, mode={initial_mode:?}",
+                ex
+            ));
+            let new_ex = (ex | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
 
-                let corner_pref = DWMWCP_DONOTROUND;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                    std::ptr::from_ref(&corner_pref).cast(),
-                    std::mem::size_of_val(&corner_pref) as u32,
-                );
-
-                let nc_policy = DWMNCRP_DISABLED;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_NCRENDERING_POLICY as u32,
-                    std::ptr::from_ref(&nc_policy).cast(),
-                    std::mem::size_of_val(&nc_policy) as u32,
-                );
-            }
-
-            SetWindowPos(
+            let corner_pref = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
                 hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                std::ptr::from_ref(&corner_pref).cast(),
+                std::mem::size_of_val(&corner_pref) as u32,
             );
+
+            let nc_policy = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY as u32,
+                std::ptr::from_ref(&nc_policy).cast(),
+                std::mem::size_of_val(&nc_policy) as u32,
+            );
+
+            apply_click_through_style(hwnd, initial_locked, initial_mode);
 
             let ref_ptr = Arc::into_raw(Arc::clone(&state)) as usize;
             let ok = SetWindowSubclass(hwnd, Some(overlay_subclass_proc), SUBCLASS_ID, ref_ptr);
             if ok == 0 {
-                // Avoid leaking the Arc if subclass installation failed.
                 let _ = Arc::from_raw(ref_ptr as *const SubclassState);
             }
         }
@@ -225,7 +151,7 @@ pub fn attach_overlay(
 
     #[cfg(not(windows))]
     {
-        let _ = (window, role, initial_mode);
+        let _ = (window, initial_locked, initial_mode);
         None
     }
 }
@@ -234,26 +160,26 @@ pub fn attach_overlay(
 const SUBCLASS_ID: usize = 0x5959_4C53; // "YYLS"
 
 #[cfg(windows)]
-const WM_APP_BEGIN_DRAG: u32 = 0x8042; // WM_APP + 0x42
-
-#[cfg(windows)]
 unsafe fn apply_click_through_style(
     hwnd: windows_sys::Win32::Foundation::HWND,
     locked: bool,
     mode: ClickThroughMode,
 ) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
-        WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
     };
 
     unsafe {
-        let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let clear_mask = (WS_EX_TRANSPARENT | WS_EX_LAYERED) as isize;
+        let orig_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let no_redir = (orig_ex & (WS_EX_NOREDIRECTIONBITMAP as isize)) != 0;
+        let mut ex = orig_ex;
+        let clear_mask = (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE) as isize;
         ex &= !clear_mask;
 
         if locked {
+            ex |= WS_EX_NOACTIVATE as isize;
             match mode {
                 ClickThroughMode::HitTestTransparent => {
                     ex |= WS_EX_TRANSPARENT as isize;
@@ -265,15 +191,16 @@ unsafe fn apply_click_through_style(
         }
 
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        // Guard against invisible non-DirectComposition windows when WS_EX_LAYERED is enabled.
+        if locked && mode == ClickThroughMode::LayeredTransparent && !no_redir {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+        let flags = if locked {
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        } else {
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED
+        };
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
     }
 }
 
@@ -286,62 +213,28 @@ unsafe extern "system" fn overlay_subclass_proc(
     u_id_subclass: usize,
     dw_ref_data: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, ReleaseCapture, VK_LBUTTON,
-    };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetCursorPos, HTTRANSPARENT, MINMAXINFO, SW_HIDE, ShowWindow, WM_CLOSE,
-        WM_GETMINMAXINFO, WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND,
+        HTTRANSPARENT, MA_NOACTIVATE, SW_HIDE, ShowWindow, WM_CLOSE, WM_MOUSEACTIVATE,
+        WM_NCDESTROY, WM_NCHITTEST,
     };
 
     unsafe {
         if dw_ref_data != 0 {
             let state = &*(dw_ref_data as *const SubclassState);
             match u_msg {
-                WM_APP_BEGIN_DRAG => {
-                    if !state.click_through.load(Ordering::Relaxed)
-                        && (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0
-                    {
-                        let _ = ReleaseCapture();
-                        let mut pt = POINT { x: 0, y: 0 };
-                        let _ = GetCursorPos(&mut pt);
-                        let lp = (((pt.y as i16) as u16 as usize) << 16
-                            | ((pt.x as i16) as u16 as usize)) as isize;
-                        return DefWindowProcW(hwnd, WM_SYSCOMMAND, w_param, lp);
-                    }
-                    return 0;
-                }
                 WM_NCHITTEST => {
-                    if state.click_through.load(Ordering::Relaxed)
-                        && ClickThroughMode::from_u8(state.mode.load(Ordering::Relaxed))
-                            == ClickThroughMode::HitTestTransparent
-                    {
+                    if state.click_through.load(Ordering::Relaxed) {
                         return HTTRANSPARENT as isize;
                     }
                 }
-                WM_GETMINMAXINFO => {
-                    let fixed_h = state.fixed_height_dip.load(Ordering::Relaxed);
-                    if fixed_h > 0 && l_param != 0 {
-                        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-                        let scale = dpi / 96.0;
-                        let px_h = (fixed_h as f32 * scale).round() as i32;
-                        let min_w = (240.0 * scale).round() as i32;
-                        let max_w = (2400.0 * scale).round() as i32;
-                        let info = &mut *(l_param as *mut MINMAXINFO);
-                        info.ptMinTrackSize.x = min_w;
-                        info.ptMinTrackSize.y = px_h;
-                        info.ptMaxTrackSize.x = max_w;
-                        info.ptMaxTrackSize.y = px_h;
-                        return 0;
+                WM_MOUSEACTIVATE => {
+                    if state.click_through.load(Ordering::Relaxed) {
+                        return MA_NOACTIVATE as isize;
                     }
                 }
                 WM_CLOSE => {
-                    if state.hide_on_close.load(Ordering::Relaxed)
-                        && !state.quitting.load(Ordering::Relaxed)
-                    {
+                    if !state.quitting.load(Ordering::Relaxed) {
                         ShowWindow(hwnd, SW_HIDE);
                         return 0;
                     }
