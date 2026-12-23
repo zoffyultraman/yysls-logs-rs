@@ -11,8 +11,8 @@
 //! - Palette: 玄黑半透 (`0x0E11168C`) + 淡金 (`0xE8C47CFF`) + 青玉 (`0x52C4B8CC`) + tabular monospace numbers.
 
 use crate::live_engine::{
-    ArchivedFightSnapshot, BossHpUiSnapshot, BuffUiSnapshot, DpsCombatantRow, DpsUiSnapshot,
-    MonitorTargetItem,
+    ArchivedFightSnapshot, BossHpMarker, BossHpUiSnapshot, BuffUiSnapshot, DpsCombatantRow,
+    DpsUiSnapshot, MonitorTargetItem,
 };
 use crate::tray_hotkeys::{AppCommand, WidgetKind};
 use crate::updater::{CURRENT_VERSION, UpdateUiState};
@@ -36,6 +36,144 @@ const MONO_FONT: &str = "Consolas";
 const MIN_SCALE: f32 = 0.75;
 const MAX_SCALE: f32 = 2.00;
 const SCALE_STEP: f32 = 0.10;
+const MARKER_HIT_RADIUS_PX: f32 = 12.0;
+
+/// Native game Boss HP bar height (red HP bar ONLY, excluding the cyan Qi bar below it).
+/// Measured 1:1 on 4K (3840x2160): game red HP bar = 20px physical (0.0093 * screen_h).
+/// Because screen_h is DPI-scaled logical height, 0.0093 * screen_h matches the game's
+/// physical red HP bar height identically across 100% / 125% / 150% Windows DPI scaling.
+pub fn boss_hp_base_track_height(screen_h: f32) -> f32 {
+    (screen_h * 0.0093).clamp(13.5, 28.0)
+}
+
+/// Fixed top zone height above the Boss HP track (holds marker % badges & Qi/exhaustion pill).
+/// Kept strictly identical between Config Mode and Combat Mode so toggling Alt+L shifts
+/// the HP track by 0.0 pixels.
+pub fn boss_hp_top_zone_height(track_h: f32) -> f32 {
+    (track_h * 1.35).clamp(20.0, 28.0)
+}
+
+/// Native game Boss HP bar width (red HP bar ONLY).
+/// Measured 1:1 on 4K (3840x2160): game red HP bar = 1366px physical (0.356 * screen_w),
+/// capped by 0.633 * screen_h so ultrawide monitors still match the game's 16:9 HUD width.
+pub fn boss_hp_default_width(screen_w: f32, screen_h: f32) -> f32 {
+    (screen_w * 0.356).min(screen_h * 0.633).max(300.0)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MarkerRightClickAction {
+    Add(f32),
+    Remove(String),
+}
+
+pub fn marker_rel_x(percent: f32, split: bool, is_real: bool) -> f32 {
+    if split {
+        if is_real {
+            0.5 - percent / 200.0
+        } else {
+            0.5 + percent / 200.0
+        }
+    } else {
+        percent / 100.0
+    }
+}
+
+pub fn percent_from_track_x(
+    click_x: f32,
+    track_left: f32,
+    track_w: f32,
+    split: bool,
+    drag_side: Option<bool>,
+) -> f32 {
+    if track_w <= 1.0 {
+        return 50.0;
+    }
+    let rel = ((click_x - track_left) / track_w).clamp(0.0, 1.0);
+    let raw = match (split, drag_side) {
+        (false, _) => rel * 100.0,
+        (true, Some(true)) => (1.0 - 2.0 * rel) * 100.0,
+        (true, Some(false)) => (2.0 * rel - 1.0) * 100.0,
+        (true, None) => (2.0 * rel - 1.0).abs() * 100.0,
+    };
+    (raw.clamp(0.1, 99.9) * 10.0).round() / 10.0
+}
+
+/// Resolve a right-click directly on the Boss HP track:
+/// - If an existing marker lies within `MARKER_HIT_RADIUS_PX` of `click_x`, remove the nearest one.
+/// - Otherwise add a new marker right at `click_x`.
+pub fn resolve_boss_marker_right_click(
+    click_x: f32,
+    track_left: f32,
+    track_w: f32,
+    split: bool,
+    markers: &[BossHpMarker],
+) -> Option<MarkerRightClickAction> {
+    if track_w <= 1.0 {
+        return None;
+    }
+    let mut nearest: Option<(f32, &str)> = None;
+    for m in markers {
+        let dist = if split {
+            let xr = track_left + marker_rel_x(m.percent, true, true) * track_w;
+            let xf = track_left + marker_rel_x(m.percent, true, false) * track_w;
+            (click_x - xr).abs().min((click_x - xf).abs())
+        } else {
+            let xm = track_left + marker_rel_x(m.percent, false, true) * track_w;
+            (click_x - xm).abs()
+        };
+        if dist <= MARKER_HIT_RADIUS_PX && nearest.is_none_or(|(best, _)| dist < best) {
+            nearest = Some((dist, m.id.as_str()));
+        }
+    }
+    if let Some((_, id)) = nearest {
+        return Some(MarkerRightClickAction::Remove(id.to_string()));
+    }
+    let pct = percent_from_track_x(click_x, track_left, track_w, split, None);
+    Some(MarkerRightClickAction::Add(pct))
+}
+
+/// Place the Qi/exhaustion pill as close to the horizontal center as possible
+/// without overlapping existing marker `%` badges in the top zone.
+pub fn place_qi_pill_left(w_px: f32, pill_w: f32, obstacles: &[(f32, f32)]) -> f32 {
+    let half = (pill_w * 0.5).min(w_px * 0.5);
+    let center = w_px * 0.5;
+    let mut sorted: Vec<(f32, f32)> = obstacles.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut left = 2.0_f32;
+    let mut best_center = center;
+    let mut best_dist = f32::INFINITY;
+    let mut widest_gap = -1.0_f32;
+
+    for (ob_l, ob_r) in sorted
+        .into_iter()
+        .chain(std::iter::once((w_px - 2.0, w_px)))
+    {
+        let right = ob_l - 3.0;
+        let gap = right - left;
+        if gap >= pill_w {
+            let x = center.clamp(left + half, right - half);
+            let dist = (center - x).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best_center = x;
+            }
+        } else if best_dist.is_infinite() && gap > widest_gap {
+            widest_gap = gap;
+            best_center = ((left + right) * 0.5).clamp(half, (w_px - half).max(half));
+        }
+        left = left.max(ob_r + 3.0);
+    }
+    (best_center - half).clamp(0.0, (w_px - pill_w).max(0.0))
+}
+
+fn format_marker_pct(pct: f32) -> String {
+    if (pct - pct.round()).abs() < 0.05 {
+        format!("{}%", pct.round() as i32)
+    } else {
+        format!("{pct:.1}%")
+    }
+}
 
 /// Compute a comfortable initial UI scale based on GPUI logical screen width:
 /// - `<= 1960` (1080p @ 100%): `1.00` (100%)
@@ -141,18 +279,24 @@ fn default_true() -> bool {
 
 impl OverlayLayout {
     /// Safe default percentage layout avoiding game's top-left training UI, bottom-left chat box,
-    /// and bottom-right skill bar, with automatic 1080p/2K/4K initial UI scale.
+    /// and bottom-right skill bar, with automatic 1080p/2K/4K initial UI scale for DPS/Buff
+    /// and 1:1 native game red-HP-bar geometry for Boss HP.
     pub fn default_for_screen(screen_w: f32, screen_h: f32) -> Self {
         let sw = screen_w.max(1280.0);
-        let _sh = screen_h.max(720.0);
+        let sh = screen_h.max(720.0);
         let s = auto_scale_for_screen(sw);
 
         let dps_w_pct = (496.0 * s / sw).clamp(0.20, 0.45);
         let buff_w_pct = (308.0 * s / sw).clamp(0.14, 0.32);
-        let boss_w_pct = (640.0 * s / sw).clamp(0.26, 0.58);
+
+        let boss_track_w = boss_hp_default_width(sw, sh);
+        let boss_w_pct = (boss_track_w / sw).clamp(0.20, 0.75);
+        let boss_track_h = boss_hp_base_track_height(sh);
+        let boss_top_offset = boss_hp_top_zone_height(boss_track_h) + 3.0;
+        let boss_y_pct = (0.0472 - boss_top_offset / sh).clamp(0.005, 0.20);
 
         Self {
-            schema_version: 2,
+            schema_version: 3,
             dps: WidgetLayout {
                 x_pct: 0.015,
                 y_pct: 0.20,
@@ -166,10 +310,10 @@ impl OverlayLayout {
                 scale: s,
             },
             boss_hp: WidgetLayout {
-                x_pct: ((1.0 - boss_w_pct) * 0.5).max(0.05),
-                y_pct: 0.042,
+                x_pct: ((1.0 - boss_w_pct) * 0.5).max(0.02),
+                y_pct: boss_y_pct,
                 w_pct: boss_w_pct,
-                scale: s,
+                scale: 1.0,
             },
             show_dps: true,
             show_buff: true,
@@ -181,8 +325,27 @@ impl OverlayLayout {
         let path = data_dir.join("overlay-layout.json");
         if let Ok(raw) = fs::read(&path) {
             if let Ok(mut parsed) = serde_json::from_slice::<OverlayLayout>(&raw) {
-                if parsed.schema_version == 2 {
+                if parsed.schema_version == 3 {
                     parsed.clamp(screen_w, screen_h);
+                    return (parsed, true);
+                }
+                if parsed.schema_version == 2 {
+                    // Seamless v2 -> v3 migration:
+                    // Keep DPS & Buff positions/scales intact, strip v1.0.0's inner 14*s side grips
+                    // from boss_hp so the red track stays pixel-aligned horizontally, and reset
+                    // boss_hp.scale to 1.0 so track height immediately matches the game's red HP bar 1:1.
+                    let sw = screen_w.max(800.0);
+                    let old_s = parsed.boss_hp.scale.clamp(MIN_SCALE, MAX_SCALE);
+                    let old_x = parsed.boss_hp.x_px(sw);
+                    let old_w = parsed.boss_hp.w_px(sw);
+                    let inner_w = (old_w - 28.0 * old_s).max(260.0);
+                    let inner_x = old_x + 14.0 * old_s;
+                    parsed.boss_hp.x_pct = inner_x / sw;
+                    parsed.boss_hp.w_pct = inner_w / sw;
+                    parsed.boss_hp.scale = 1.0;
+                    parsed.schema_version = 3;
+                    parsed.clamp(screen_w, screen_h);
+                    parsed.save(data_dir);
                     return (parsed, true);
                 }
             }
@@ -191,8 +354,9 @@ impl OverlayLayout {
                     let sw = screen_w.max(800.0);
                     let sh = screen_h.max(600.0);
                     let s = auto_scale_for_screen(sw);
+                    let boss_w = boss_hp_default_width(sw, sh);
                     let mut migrated = Self {
-                        schema_version: 2,
+                        schema_version: 3,
                         dps: WidgetLayout {
                             x_pct: v1.dps.x / sw,
                             y_pct: v1.dps.y / sh,
@@ -206,10 +370,10 @@ impl OverlayLayout {
                             scale: s,
                         },
                         boss_hp: WidgetLayout {
-                            x_pct: v1.boss_hp.x / sw,
+                            x_pct: ((sw - boss_w) * 0.5) / sw,
                             y_pct: v1.boss_hp.y / sh,
-                            w_pct: (v1.boss_hp.w * s).max(580.0 * s) / sw,
-                            scale: s,
+                            w_pct: boss_w / sw,
+                            scale: 1.0,
                         },
                         show_dps: v1.show_dps,
                         show_buff: v1.show_buff,
@@ -257,7 +421,32 @@ impl OverlayLayout {
 
         clamp_widget(&mut self.dps, 380.0, 920.0);
         clamp_widget(&mut self.buff, 230.0, 620.0);
-        clamp_widget(&mut self.boss_hp, 300.0, 1400.0);
+
+        // Boss HP width tracks native screen proportion (not tied to height scale),
+        // so allow spanning cleanly up to 92% of any 1080p/2K/4K/5K screen.
+        self.boss_hp.scale = snap_scale(if self.boss_hp.scale.is_finite() {
+            self.boss_hp.scale
+        } else {
+            1.0
+        });
+        let boss_min_w_pct = (260.0 / sw).clamp(0.10, 0.90);
+        self.boss_hp.w_pct = if self.boss_hp.w_pct.is_finite() {
+            self.boss_hp.w_pct.clamp(boss_min_w_pct, 0.92)
+        } else {
+            (boss_hp_default_width(sw, sh) / sw).clamp(boss_min_w_pct, 0.92)
+        };
+        let max_x_pct = (1.0 - 100.0 / sw).clamp(0.05, 0.95);
+        let max_y_pct = (1.0 - 40.0 / sh).clamp(0.05, 0.95);
+        self.boss_hp.x_pct = if self.boss_hp.x_pct.is_finite() {
+            self.boss_hp.x_pct.clamp(0.0, max_x_pct)
+        } else {
+            ((1.0 - self.boss_hp.w_pct) * 0.5).max(0.02)
+        };
+        self.boss_hp.y_pct = if self.boss_hp.y_pct.is_finite() {
+            self.boss_hp.y_pct.clamp(0.0, max_y_pct)
+        } else {
+            0.03
+        };
     }
 }
 
@@ -301,12 +490,21 @@ struct ActiveDrag {
     orig: WidgetLayout,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveMarkerDrag {
+    id: String,
+    split: bool,
+    is_real: bool,
+    percent: f32,
+}
+
 pub struct OverlayCanvasView {
     data_dir: PathBuf,
     screen_w: f32,
     screen_h: f32,
     layout: OverlayLayout,
     active_drag: Option<ActiveDrag>,
+    active_marker_drag: Option<ActiveMarkerDrag>,
 
     locked: bool,
     npcap_missing: bool,
@@ -375,6 +573,7 @@ impl OverlayCanvasView {
             screen_h: screen_h.max(600.0),
             layout: initial_layout,
             active_drag: None,
+            active_marker_drag: None,
             locked: initial_locked,
             npcap_missing,
             update_state: UpdateUiState::Idle,
@@ -410,6 +609,7 @@ impl OverlayCanvasView {
         self.locked = locked;
         if locked {
             self.active_drag = None;
+            self.active_marker_drag = None;
             self.buff_editing = false;
             self.layout.save(&self.data_dir);
         }
@@ -448,16 +648,37 @@ impl OverlayCanvasView {
             WidgetKind::Dps => self.layout.dps.adjust_scale(delta, sw, 380.0, 920.0),
             WidgetKind::Buff => self.layout.buff.adjust_scale(delta, sw, 230.0, 620.0),
             WidgetKind::BossHp => {
-                let old_w_pct = self.layout.boss_hp.w_pct;
-                self.layout.boss_hp.adjust_scale(delta, sw, 300.0, 1400.0);
-                // Keep Boss HP bar centered around its horizontal midpoint as it scales!
-                let dw = self.layout.boss_hp.w_pct - old_w_pct;
-                self.layout.boss_hp.x_pct -= dw * 0.5;
+                // Fine-tune Boss HP height/font scale WITHOUT disturbing aligned track width/position!
+                self.layout.boss_hp.scale = snap_scale(self.layout.boss_hp.scale + delta);
             }
         }
         self.layout.clamp(self.screen_w, self.screen_h);
         self.layout.save(&self.data_dir);
         cx.notify();
+    }
+
+    fn handle_boss_hp_right_click(&mut self, click_x: f32, split: bool) {
+        if self.locked {
+            return;
+        }
+        let track_left = self.layout.boss_hp.x_px(self.screen_w);
+        let track_w = self.layout.boss_hp.w_px(self.screen_w);
+        if let Some(action) = resolve_boss_marker_right_click(
+            click_x,
+            track_left,
+            track_w,
+            split,
+            &self.boss_live.markers,
+        ) {
+            match action {
+                MarkerRightClickAction::Add(pct) => {
+                    let _ = self.cmd_tx.send_blocking(AppCommand::AddBossMarker(pct));
+                }
+                MarkerRightClickAction::Remove(id) => {
+                    let _ = self.cmd_tx.send_blocking(AppCommand::RemoveBossMarker(id));
+                }
+            }
+        }
     }
 
     pub fn update_all_live(
@@ -503,6 +724,36 @@ impl OverlayCanvasView {
     }
 
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.active_marker_drag.is_some() {
+            if self.locked || ev.pressed_button != Some(MouseButton::Left) {
+                if let Some(done) = self.active_marker_drag.take() {
+                    let _ = self.cmd_tx.send_blocking(AppCommand::UpdateBossMarker {
+                        id: done.id,
+                        percent: done.percent,
+                    });
+                }
+                cx.notify();
+                return;
+            }
+            let track_left = self.layout.boss_hp.x_px(self.screen_w);
+            let track_w = self.layout.boss_hp.w_px(self.screen_w);
+            if let Some(ref mut md) = self.active_marker_drag {
+                let side = if md.split { Some(md.is_real) } else { None };
+                let next_pct = percent_from_track_x(
+                    f32::from(ev.position.x),
+                    track_left,
+                    track_w,
+                    md.split,
+                    side,
+                );
+                if (next_pct - md.percent).abs() > 0.01 {
+                    md.percent = next_pct;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         let Some(drag) = self.active_drag else {
             return;
         };
@@ -540,9 +791,8 @@ impl OverlayCanvasView {
                 self.layout.boss_hp.w_pct = drag.orig.w_pct + dx_pct;
             }
             DragTarget::ResizeBossHpLeft => {
-                let s = drag.orig.scale;
-                let min_pct = ((300.0 * s) / sw).clamp(0.10, 0.90);
-                let max_pct = ((1400.0 * s) / sw).clamp(min_pct, 0.96);
+                let min_pct = (260.0 / sw).clamp(0.10, 0.90);
+                let max_pct = 0.92;
                 let new_w_pct = (drag.orig.w_pct - dx_pct).clamp(min_pct, max_pct);
                 let applied_dx = drag.orig.w_pct - new_w_pct;
                 self.layout.boss_hp.x_pct = drag.orig.x_pct + applied_dx;
@@ -554,8 +804,19 @@ impl OverlayCanvasView {
     }
 
     fn handle_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Some(done) = self.active_marker_drag.take() {
+            let _ = self.cmd_tx.send_blocking(AppCommand::UpdateBossMarker {
+                id: done.id,
+                percent: done.percent,
+            });
+            changed = true;
+        }
         if self.active_drag.take().is_some() {
             self.layout.save(&self.data_dir);
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1896,12 +2157,23 @@ impl OverlayCanvasView {
         }
 
         let wl = self.layout.boss_hp;
-        let s = wl.scale;
-        let sp = |v: f32| px(v * s);
-        let ctl_s = s.clamp(0.9, 1.45);
+        let boss_scale = wl.scale.clamp(MIN_SCALE, MAX_SCALE);
+        let ctl_s = auto_scale_for_screen(self.screen_w).clamp(0.95, 1.30);
         let x_px = wl.x_px(self.screen_w);
         let y_px = wl.y_px(self.screen_h);
         let w_px = wl.w_px(self.screen_w);
+
+        // Match ONLY the game's original red HP bar height (excluding the cyan Qi bar below it).
+        // Both top_zone_h and track_h are 100% invariant between Config Mode and Combat Mode
+        // so switching Alt+L never shifts the bar by a single pixel!
+        let track_h = (boss_hp_base_track_height(self.screen_h) * boss_scale).clamp(11.0, 44.0);
+        let top_zone_h = boss_hp_top_zone_height(track_h);
+        let pct_font = (track_h * 0.70).clamp(9.5, 16.0);
+        let hp_font = (track_h * 0.64).clamp(9.0, 14.5);
+        let name_font = (track_h * 0.65).clamp(9.0, 14.5);
+        let badge_font = (top_zone_h * 0.44).clamp(9.0, 11.5);
+        let badge_h = (top_zone_h * 0.76).clamp(15.0, 21.0);
+        let badge_w = (badge_font * 3.5 + 8.0).clamp(32.0, 50.0);
 
         let split = if self.boss_live.has_live_boss {
             self.boss_live.split_mode
@@ -1912,6 +2184,28 @@ impl OverlayCanvasView {
         let fake_pct = self.boss_live.fake_pct;
         let tx_root = self.cmd_tx.clone();
 
+        // Build rendered marker list (incorporating any live marker badge drag preview)
+        let mut marker_entries: Vec<(String, f32, f32, bool, f32, bool)> = Vec::new();
+        let mut badge_obstacles: Vec<(f32, f32)> = Vec::new();
+        for m in &self.boss_live.markers {
+            let (eff_pct, is_dragging) = match &self.active_marker_drag {
+                Some(md) if md.id == m.id => (md.percent, true),
+                _ => (m.percent, false),
+            };
+            let sides: &[(bool, f32)] = if split {
+                &[(true, real_pct), (false, fake_pct)]
+            } else {
+                &[(true, real_pct)]
+            };
+            for &(is_real, cur_hp_pct) in sides {
+                let pos = marker_rel_x(eff_pct, split, is_real).clamp(0.0, 1.0);
+                let center_x = pos * w_px;
+                let badge_left = (center_x - badge_w * 0.5).clamp(0.0, (w_px - badge_w).max(0.0));
+                badge_obstacles.push((badge_left, badge_left + badge_w));
+                marker_entries.push((m.id.clone(), eff_pct, pos, is_real, cur_hp_pct, is_dragging));
+            }
+        }
+
         // Check if approaching any threshold marker (within <= 5% above marker -> amber alert!)
         let approaching_marker = self.boss_live.has_live_boss
             && self.boss_live.markers.iter().any(|m| {
@@ -1920,6 +2214,8 @@ impl OverlayCanvasView {
                 (d_real > 0.0 && d_real <= 5.0) || (split && d_fake > 0.0 && d_fake <= 5.0)
             });
 
+        let has_qi_data = self.boss_live.qi_weak || self.boss_live.qi_current.is_some();
+        let show_qi_pill = !locked || has_qi_data;
         let qi_pill = if self.boss_live.qi_weak {
             if self.boss_live.qi_extra_secs > 0.05 {
                 format!(
@@ -1934,6 +2230,10 @@ impl OverlayCanvasView {
         } else {
             "真气 --".to_string()
         };
+        let qi_font = (top_zone_h * 0.48).clamp(9.5, 12.0);
+        let qi_pill_w = ((qi_pill.chars().count() as f32 * (qi_font * 0.78)) + 20.0)
+            .clamp(68.0, (w_px * 0.42).max(68.0));
+        let qi_left = place_qi_pill_left(w_px, qi_pill_w, &badge_obstacles);
 
         let exact_hp_text = match (self.boss_live.real_hp, self.boss_live.real_hp_max) {
             (Some(hp), Some(max)) if max > 0.0 => {
@@ -1962,10 +2262,8 @@ impl OverlayCanvasView {
             _ => format!("假 {fake_pct:.1}%"),
         };
 
-        let next_preset = [80.0_f32, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0]
-            .into_iter()
-            .find(|&p| self.boss_live.markers.iter().all(|m| (m.percent - p).abs() > 0.5))
-            .unwrap_or(50.0);
+        let tick_entries = marker_entries.clone();
+        let show_left_name = w_px >= 420.0;
 
         Some(
             div()
@@ -1975,157 +2273,139 @@ impl OverlayCanvasView {
                 .w(px(w_px))
                 .flex()
                 .flex_col()
-                .gap(sp(3.5))
-                .when(!locked, |el| {
-                    el.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.begin_drag(DragTarget::MoveBossHp, ev);
-                        }),
-                    )
-                })
-                // Top Qi Pill + Config-only Marker & Scale Controls
+                // Row 1: Fixed-height Top Zone (Floating marker % badges + collision-avoided Qi pill)
+                // Always exact same height in Config & Combat modes so HP track never jumps vertically!
                 .child(
                     div()
-                        .min_h(sp(24.0))
-                        .px(sp(14.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(sp(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0 * ctl_s))
-                                .when(!locked && !self.boss_live.has_live_boss, |el| {
-                                    el.child(
-                                        hud_pill_scaled(
-                                            if split { "双血条" } else { "单血条" },
-                                            split,
-                                            hud,
-                                            ctl_s,
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.boss_preview_split = Some(!split);
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .when(!locked && self.boss_live.markers.len() < 16, |el| {
-                                    let tx = tx_root.clone();
-                                    el.child(
-                                        hud_pill_scaled(
-                                            format!("+标记 {next_preset:.0}%"),
-                                            false,
-                                            hud,
-                                            ctl_s,
-                                        )
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            let _ = tx.send_blocking(AppCommand::AddBossMarker(
-                                                next_preset,
-                                            ));
-                                        }),
-                                    )
-                                })
-                                .when(!locked, |el| {
-                                    el.child(self.render_scale_controls(WidgetKind::BossHp, s, cx))
-                                }),
-                        )
-                        // Center Qi / Exhaustion Pill
-                        .child(
-                            div()
-                                .px(sp(10.0))
-                                .py(sp(2.0))
-                                .rounded(px(999.0))
-                                .bg(hud.bg_panel_deep)
-                                .border_1()
-                                .border_color(if self.boss_live.qi_weak {
-                                    hud.alert_amber
-                                } else {
-                                    hud.accent_jade
-                                })
-                                .font_family(MONO_FONT)
-                                .text_size(sp(11.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(if self.boss_live.qi_weak {
-                                    hud.alert_amber
-                                } else {
-                                    hud.accent_jade
-                                })
-                                .child(qi_pill),
-                        )
-                        // Config-only Marker Chips (left-click -5%, right-click delete)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0 * ctl_s))
-                                .when(!locked, |el| {
-                                    el.children(self.boss_live.markers.iter().take(5).map(|m| {
-                                        let tx_rm = tx_root.clone();
-                                        let tx_adj = tx_root.clone();
-                                        let id_rm = m.id.clone();
-                                        let id_adj = m.id.clone();
-                                        let next_p = if m.percent > 5.0 {
-                                            m.percent - 5.0
-                                        } else {
-                                            95.0
-                                        };
+                        .relative()
+                        .w_full()
+                        .h(px(top_zone_h))
+                        // Collision-avoided Qi / Exhaustion Pill
+                        .when(show_qi_pill, |zone| {
+                            zone.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(qi_left))
+                                    .w(px(qi_pill_w))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
                                         div()
-                                            .px(px(5.0 * ctl_s))
-                                            .py(px(1.5 * ctl_s))
-                                            .rounded(px(3.0 * ctl_s))
+                                            .px(px(8.0))
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
                                             .bg(hud.bg_panel_deep)
                                             .border_1()
-                                            .border_color(hud.accent_gold)
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(10.0 * ctl_s))
-                                            .text_color(hud.accent_gold)
-                                            .cursor_pointer()
-                                            .child(format!("{:.0}%", m.percent))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = tx_adj.send_blocking(
-                                                    AppCommand::UpdateBossMarker {
-                                                        id: id_adj.clone(),
-                                                        percent: next_p,
-                                                    },
-                                                );
+                                            .border_color(if self.boss_live.qi_weak {
+                                                hud.alert_amber
+                                            } else {
+                                                hud.accent_jade
                                             })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(qi_font))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(if self.boss_live.qi_weak {
+                                                hud.alert_amber
+                                            } else {
+                                                hud.accent_jade
+                                            })
+                                            .child(qi_pill),
+                                    ),
+                            )
+                        })
+                        // Floating Marker % Badges positioned directly above each vertical tick line
+                        .children(marker_entries.into_iter().map(
+                            |(id, pct, pos, is_real, cur_hp_pct, is_dragging)| {
+                                let center_x = pos * w_px;
+                                let badge_left =
+                                    (center_x - badge_w * 0.5).clamp(0.0, (w_px - badge_w).max(0.0));
+                                let delta = if self.boss_live.has_live_boss {
+                                    cur_hp_pct - pct
+                                } else {
+                                    99.0
+                                };
+                                let (bg_col, border_col, text_col) = if is_dragging {
+                                    (hud.accent_gold, rgba(0xFFF0_A8FF), rgba(0x0E11_16FF))
+                                } else if delta <= 0.0 {
+                                    (rgba(0x1218_20CC), rgba(0x94A3_B888), rgba(0xCBD5_E1AA))
+                                } else if delta <= 5.0 {
+                                    (rgba(0x521F_08EB), hud.alert_amber, rgba(0xFFF2_D6FF))
+                                } else {
+                                    (rgba(0x0E11_16E0), hud.accent_gold, hud.accent_gold)
+                                };
+                                let id_drag = id.clone();
+                                let id_rm = id;
+                                let tx_rm = tx_root.clone();
+
+                                div()
+                                    .absolute()
+                                    .bottom(px(1.0))
+                                    .left(px(badge_left))
+                                    .w(px(badge_w))
+                                    .h(px(badge_h))
+                                    .rounded(px(3.0))
+                                    .bg(bg_col)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(badge_font))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(text_col)
+                                    .when(!locked, |b| {
+                                        b.cursor_ew_resize()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.active_marker_drag =
+                                                        Some(ActiveMarkerDrag {
+                                                            id: id_drag.clone(),
+                                                            split,
+                                                            is_real,
+                                                            percent: pct,
+                                                        });
+                                                    cx.notify();
+                                                }),
+                                            )
                                             .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 let _ = tx_rm.send_blocking(
                                                     AppCommand::RemoveBossMarker(id_rm.clone()),
                                                 );
                                             })
-                                    }))
-                                }),
-                        ),
+                                    })
+                                    .child(format_marker_pct(pct))
+                            },
+                        )),
                 )
-                // Main HP Track + Optional Config-mode Left/Right Width Grips
+                // Row 2: Main HP Track (matches game's red HP bar 1:1; side grips sit OUTSIDE
+                // via absolute positioning so width & position never shift by even 1px on Alt+L!)
                 .child(
                     div()
-                        .h(sp(30.0))
+                        .relative()
+                        .mt(px(3.0))
                         .w_full()
-                        .flex()
-                        .items_center()
+                        .h(px(track_h))
+                        // Left width resize grip (overlaid OUTSIDE left edge in Config Mode only)
                         .when(!locked, |row| {
                             row.child(
                                 div()
-                                    .w(sp(14.0))
-                                    .h_full()
+                                    .absolute()
+                                    .top(px(-2.0))
+                                    .bottom(px(-2.0))
+                                    .left(px(-14.0))
+                                    .w(px(14.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_ew_resize()
-                                    .text_size(sp(11.5))
+                                    .text_size(px(11.0 * ctl_s))
                                     .text_color(hud.accent_jade)
                                     .child("⋮")
                                     .on_mouse_down(
@@ -2137,12 +2417,37 @@ impl OverlayCanvasView {
                                     ),
                             )
                         })
+                        // Right width resize grip (overlaid OUTSIDE right edge in Config Mode only)
+                        .when(!locked, |row| {
+                            row.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-2.0))
+                                    .bottom(px(-2.0))
+                                    .right(px(-14.0))
+                                    .w(px(14.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_ew_resize()
+                                    .text_size(px(11.0 * ctl_s))
+                                    .text_color(hud.accent_jade)
+                                    .child("⋮")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.begin_drag(DragTarget::ResizeBossHpRight, ev);
+                                        }),
+                                    ),
+                            )
+                        })
+                        // Inner Red HP Track (100% of w_px x track_h)
                         .child(
                             div()
                                 .relative()
-                                .flex_1()
-                                .h(sp(28.0))
-                                .rounded(sp(4.0))
+                                .size_full()
+                                .rounded(px(2.0))
                                 .overflow_hidden()
                                 .bg(hud.bg_panel_deep)
                                 .border_1()
@@ -2152,6 +2457,25 @@ impl OverlayCanvasView {
                                     hud.accent_jade
                                 } else {
                                     hud.border
+                                })
+                                .when(!locked, |el| {
+                                    el.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.begin_drag(DragTarget::MoveBossHp, ev);
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.handle_boss_hp_right_click(
+                                                f32::from(ev.position.x),
+                                                split,
+                                            );
+                                        }),
+                                    )
                                 })
                                 .when(!split, |el| {
                                     el.child(
@@ -2163,20 +2487,22 @@ impl OverlayCanvasView {
                                             .w(gpui::relative((real_pct / 100.0).clamp(0.0, 1.0)))
                                             .bg(rgb(self.theme.boss_hp_real_rgb())),
                                     )
-                                    // Boss name anchored subtly on the left
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .bottom_0()
-                                            .left(sp(10.0))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(sp(12.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(hud.text_primary)
-                                            .child(self.boss_live.boss_name.clone()),
-                                    )
+                                    // Boss name anchored cleanly on the left when wide enough
+                                    .when(show_left_name, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(px(8.0))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(name_font))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(hud.text_primary)
+                                                .child(self.boss_live.boss_name.clone()),
+                                        )
+                                    })
                                     // Percentage + exact HP value dead-center in the HP bar
                                     .child(
                                         div()
@@ -2185,11 +2511,11 @@ impl OverlayCanvasView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .gap(sp(8.0))
+                                            .gap(px(6.0))
                                             .font_family(MONO_FONT)
                                             .child(
                                                 div()
-                                                    .text_size(sp(13.0))
+                                                    .text_size(px(pct_font))
                                                     .font_weight(gpui::FontWeight::BOLD)
                                                     .text_color(if approaching_marker {
                                                         hud.alert_amber
@@ -2201,7 +2527,7 @@ impl OverlayCanvasView {
                                             .when(!exact_hp_text.is_empty(), |d| {
                                                 d.child(
                                                     div()
-                                                        .text_size(sp(11.5))
+                                                        .text_size(px(hp_font))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(hud.text_primary)
                                                         .child(format!("({exact_hp_text})")),
@@ -2236,7 +2562,7 @@ impl OverlayCanvasView {
                                             .top_0()
                                             .bottom_0()
                                             .left(gpui::relative(0.5))
-                                            .w(sp(2.0))
+                                            .w(px(2.0))
                                             .bg(hud.accent_gold),
                                     )
                                     .child(
@@ -2246,7 +2572,7 @@ impl OverlayCanvasView {
                                             .flex()
                                             .items_center()
                                             .font_family(MONO_FONT)
-                                            .text_size(sp(11.5))
+                                            .text_size(px(hp_font))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(hud.text_primary)
                                             .child(
@@ -2265,67 +2591,93 @@ impl OverlayCanvasView {
                                             ),
                                     )
                                 })
-                                // Threshold Marker Ticks
-                                .children(self.boss_live.markers.iter().flat_map(|m| {
-                                    let positions: Vec<(f32, f32)> = if split {
-                                        vec![
-                                            (0.5 - m.percent / 200.0, real_pct),
-                                            (0.5 + m.percent / 200.0, fake_pct),
-                                        ]
-                                    } else {
-                                        vec![(m.percent / 100.0, real_pct)]
-                                    };
-                                    let id_rm = m.id.clone();
-                                    let tx_rm = tx_root.clone();
-                                    positions.into_iter().map(move |(pos, cur_pct)| {
-                                        let delta = cur_pct - m.percent;
-                                        let color = if delta <= 0.0 {
-                                            rgba(0x6474_8BCC)
+                                // High-contrast vertical threshold marker ticks slicing across the HP bar
+                                .children(tick_entries.into_iter().map(
+                                    |(_, pct, pos, _, cur_hp_pct, is_dragging)| {
+                                        let delta = if self.boss_live.has_live_boss {
+                                            cur_hp_pct - pct
+                                        } else {
+                                            99.0
+                                        };
+                                        let core_color = if is_dragging {
+                                            rgba(0xFFF0_A8FF)
+                                        } else if delta <= 0.0 {
+                                            rgba(0x94A3_B899)
                                         } else if delta <= 5.0 {
                                             hud.alert_amber
                                         } else {
                                             hud.accent_gold
                                         };
-                                        let id_inner = id_rm.clone();
-                                        let tx_inner = tx_rm.clone();
+                                        let tick_left =
+                                            (pos * w_px - 2.0).clamp(0.0, (w_px - 4.0).max(0.0));
                                         div()
                                             .absolute()
                                             .top_0()
                                             .bottom_0()
-                                            .left(gpui::relative(pos.clamp(0.0, 1.0)))
-                                            .w(sp(2.5))
-                                            .bg(color)
-                                            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = tx_inner.send_blocking(
-                                                    AppCommand::RemoveBossMarker(id_inner.clone()),
-                                                );
-                                            })
-                                    })
-                                })),
-                        )
-                        .when(!locked, |row| {
-                            row.child(
+                                            .left(px(tick_left))
+                                            .w(px(4.0))
+                                            .bg(rgba(0x0000_0099))
+                                            .flex()
+                                            .justify_center()
+                                            .child(div().w(px(2.0)).h_full().bg(core_color))
+                                    },
+                                )),
+                        ),
+                )
+                // Row 3: Config-only mini strip BELOW the HP track (disappears completely in Combat
+                // Mode so the game's cyan Qi bar below stays 100% unobstructed and HP track never jumps!)
+                .when(!locked, |el| {
+                    el.child(
+                        div()
+                            .mt(px(5.0))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
                                 div()
-                                    .w(sp(14.0))
-                                    .h_full()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .cursor_ew_resize()
-                                    .text_size(sp(11.5))
-                                    .text_color(hud.accent_jade)
-                                    .child("⋮")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.begin_drag(DragTarget::ResizeBossHpRight, ev);
-                                        }),
-                                    ),
+                                    .gap(px(4.0 * ctl_s))
+                                    .when(!self.boss_live.has_live_boss, |d| {
+                                        d.child(
+                                            hud_pill_scaled(
+                                                if split { "双血条" } else { "单血条" },
+                                                split,
+                                                hud,
+                                                ctl_s,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.boss_preview_split = Some(!split);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .child(self.render_scale_controls(
+                                        WidgetKind::BossHp,
+                                        boss_scale,
+                                        cx,
+                                    )),
                             )
-                        }),
-                ),
+                            .child(
+                                div()
+                                    .px(px(7.0 * ctl_s))
+                                    .py(px(2.0 * ctl_s))
+                                    .rounded(px(4.0 * ctl_s))
+                                    .bg(hud.bg_panel_deep)
+                                    .border_1()
+                                    .border_color(hud.border)
+                                    .text_size(px(10.0 * ctl_s))
+                                    .text_color(hud.text_secondary)
+                                    .child("右键血条：空白处增标记 / 标记处删除 · 拖数字微调"),
+                            ),
+                    )
+                }),
         )
     }
 }
@@ -2528,17 +2880,66 @@ mod tests {
     fn widget_scale_adjusts_width_proportionally_and_clamps() {
         let mut lay = OverlayLayout::default_for_screen(3840.0, 2160.0);
         assert!((lay.dps.scale - 1.50).abs() < 1e-6);
+        // Boss HP starts at 1.00 (1:1 match to game's red HP bar height & width)
+        assert!((lay.boss_hp.scale - 1.00).abs() < 1e-6);
+        assert!((lay.boss_hp.w_px(3840.0) - 1367.0).abs() < 5.0);
         let w_before = lay.dps.w_px(3840.0);
         lay.dps.adjust_scale(0.10, 3840.0, 380.0, 920.0);
         assert!((lay.dps.scale - 1.60).abs() < 1e-6);
         assert!(lay.dps.w_px(3840.0) > w_before);
         // Independent scaling does not affect buff or boss_hp
         assert!((lay.buff.scale - 1.50).abs() < 1e-6);
-        assert!((lay.boss_hp.scale - 1.50).abs() < 1e-6);
+        assert!((lay.boss_hp.scale - 1.00).abs() < 1e-6);
     }
 
     #[test]
-    fn migrates_legacy_v1_pixel_layout_to_v2_percentage_layout() {
+    fn boss_hp_track_matches_native_game_red_bar_only() {
+        // 4K@100% (3840x2160): game red HP bar = 1366x20px (excluding Qi bar)
+        assert!((boss_hp_default_width(3840.0, 2160.0) - 1367.0).abs() < 2.0);
+        assert!((boss_hp_base_track_height(2160.0) - 20.1).abs() < 0.2);
+        // 4K@125% (3072x1728 logical): 16.07 logical * 1.25 DPI = 20.09px physical!
+        assert!((boss_hp_base_track_height(1728.0) * 1.25 - 20.1).abs() < 0.2);
+        // 4K@150% (2560x1440 logical): 13.5 logical * 1.50 DPI = 20.25px physical!
+        assert!((boss_hp_base_track_height(1440.0) * 1.50 - 20.25).abs() < 0.2);
+    }
+
+    #[test]
+    fn right_click_boss_hp_adds_on_empty_and_removes_on_existing_marker() {
+        let markers = vec![
+            BossHpMarker {
+                id: "m_80".to_string(),
+                percent: 80.0,
+            },
+            BossHpMarker {
+                id: "m_30".to_string(),
+                percent: 30.0,
+            },
+        ];
+        // Track spans x = 100..1100 (width = 1000)
+        // Right-click empty spot at 55% (x = 650) -> Add(55.0)
+        assert_eq!(
+            resolve_boss_marker_right_click(650.0, 100.0, 1000.0, false, &markers),
+            Some(MarkerRightClickAction::Add(55.0))
+        );
+        // Right-click near 80% marker (x = 900, click at 907 within 12px) -> Remove("m_80")
+        assert_eq!(
+            resolve_boss_marker_right_click(907.0, 100.0, 1000.0, false, &markers),
+            Some(MarkerRightClickAction::Remove("m_80".to_string()))
+        );
+        // Split mode: 80% sits at real=10% (x=200) and fake=90% (x=1000)
+        assert_eq!(
+            resolve_boss_marker_right_click(204.0, 100.0, 1000.0, true, &markers),
+            Some(MarkerRightClickAction::Remove("m_80".to_string()))
+        );
+        // Split mode empty spot at x = 850 (rel=0.75 -> fake 50%) -> Add(50.0)
+        assert_eq!(
+            resolve_boss_marker_right_click(850.0, 100.0, 1000.0, true, &markers),
+            Some(MarkerRightClickAction::Add(50.0))
+        );
+    }
+
+    #[test]
+    fn migrates_v2_and_legacy_v1_layouts_to_v3() {
         let dir = std::env::temp_dir().join(format!(
             "yysls_layout_mig_{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
@@ -2556,11 +2957,30 @@ mod tests {
         fs::write(dir.join("overlay-layout.json"), legacy.to_string()).unwrap();
         let (loaded, existed) = OverlayLayout::load_or_default(&dir, 3840.0, 2160.0);
         assert!(existed);
-        assert_eq!(loaded.schema_version, 2);
+        assert_eq!(loaded.schema_version, 3);
         assert!((loaded.dps.x_pct - 0.01).abs() < 1e-3);
         assert!((loaded.dps.y_pct - 0.20).abs() < 1e-3);
         assert!((loaded.dps.scale - 1.50).abs() < 1e-6);
+        assert!((loaded.boss_hp.scale - 1.00).abs() < 1e-6);
         assert!(!loaded.show_buff);
+
+        // Also test v2 -> v3 migration preserves DPS/Buff scale and strips inner Boss HP grip pad
+        let v2 = serde_json::json!({
+            "schemaVersion": 2,
+            "dps": { "xPct": 0.02, "yPct": 0.25, "wPct": 0.22, "scale": 1.3 },
+            "buff": { "xPct": 0.80, "yPct": 0.25, "wPct": 0.14, "scale": 1.3 },
+            "bossHp": { "xPct": 0.30, "yPct": 0.05, "wPct": 0.38, "scale": 1.3 },
+            "showDps": true,
+            "showBuff": true,
+            "showBossHp": true
+        });
+        fs::write(dir.join("overlay-layout.json"), v2.to_string()).unwrap();
+        let (migrated, existed2) = OverlayLayout::load_or_default(&dir, 3072.0, 1728.0);
+        assert!(existed2);
+        assert_eq!(migrated.schema_version, 3);
+        assert!((migrated.dps.scale - 1.30).abs() < 1e-6);
+        assert!((migrated.boss_hp.scale - 1.00).abs() < 1e-6);
+        assert!(migrated.boss_hp.w_pct < 0.38);
         let _ = fs::remove_dir_all(&dir);
     }
 }
