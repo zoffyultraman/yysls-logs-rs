@@ -5,7 +5,9 @@
 //! - Combat mode (`locked = true`): 100% mouse click-through, zero frames/toolbars/buttons,
 //!   auto-collapsing DPS capsule when idle, auto-hiding empty Buff & Boss HP panels.
 //! - Config mode (`locked = false`): smooth pure-GPUI drag & width resize for every widget
-//!   (zero Win32 WndProc re-entrancy!), Chinese IME Buff search, persistent `%APPDATA%\YyslsLogs\overlay-layout.json`.
+//!   (zero Win32 WndProc re-entrancy!), independent per-widget UI scaling (`75% ~ 200%`),
+//!   resolution-independent percentage coordinates persisted to `%APPDATA%\YyslsLogs\overlay-layout.json`,
+//!   and Chinese IME Buff search.
 //! - Palette: 玄黑半透 (`0x0E11168C`) + 淡金 (`0xE8C47CFF`) + 青玉 (`0x52C4B8CC`) + tabular monospace numbers.
 
 use crate::live_engine::{
@@ -30,22 +32,100 @@ use yysls_storage::session_store::atomic_write_json;
 use yysls_types::OverlayTheme;
 
 const MONO_FONT: &str = "Consolas";
+const MIN_SCALE: f32 = 0.75;
+const MAX_SCALE: f32 = 2.00;
+const SCALE_STEP: f32 = 0.10;
+
+/// Compute a comfortable initial UI scale based on GPUI logical screen width:
+/// - `<= 1960` (1080p @ 100%): `1.00` (100%)
+/// - `2560` (2K @ 100% or 4K @ 150%): `1.20` (120%)
+/// - `3072` (4K @ 125%): `1.30` (130%)
+/// - `3840` (4K @ 100%): `1.50` (150%)
+pub fn auto_scale_for_screen(screen_w: f32) -> f32 {
+    let raw = if screen_w <= 1960.0 {
+        1.0
+    } else {
+        (screen_w / 1920.0).powf(0.58).clamp(1.0, 1.60)
+    };
+    (raw * 20.0).round() / 20.0
+}
+
+fn snap_scale(s: f32) -> f32 {
+    let clamped = s.clamp(MIN_SCALE, MAX_SCALE);
+    (clamped * 20.0).round() / 20.0
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct WidgetRect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
+pub struct WidgetLayout {
+    #[serde(rename = "xPct")]
+    pub x_pct: f32,
+    #[serde(rename = "yPct")]
+    pub y_pct: f32,
+    #[serde(rename = "wPct")]
+    pub w_pct: f32,
+    pub scale: f32,
+}
+
+impl WidgetLayout {
+    pub fn x_px(&self, screen_w: f32) -> f32 {
+        self.x_pct * screen_w
+    }
+
+    pub fn y_px(&self, screen_h: f32) -> f32 {
+        self.y_pct * screen_h
+    }
+
+    pub fn w_px(&self, screen_w: f32) -> f32 {
+        self.w_pct * screen_w
+    }
+
+    pub fn adjust_scale(&mut self, delta: f32, screen_w: f32, min_base_w: f32, max_base_w: f32) {
+        let old = self.scale.clamp(MIN_SCALE, MAX_SCALE);
+        let next = snap_scale(old + delta);
+        if (next - old).abs() < 0.001 {
+            return;
+        }
+        let ratio = next / old;
+        let sw = screen_w.max(800.0);
+        let next_w_px = (self.w_px(sw) * ratio)
+            .clamp((min_base_w * next).min(sw * 0.92), (max_base_w * next).min(sw * 0.95));
+        self.scale = next;
+        self.w_pct = next_w_px / sw;
+    }
+}
+
+/// Legacy schemaVersion 1 pixel layout for automatic migration to percentage schemaVersion 2.
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct LegacyWidgetRectV1 {
+    x: f32,
+    y: f32,
+    w: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LegacyOverlayLayoutV1 {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    dps: LegacyWidgetRectV1,
+    buff: LegacyWidgetRectV1,
+    #[serde(rename = "bossHp")]
+    boss_hp: LegacyWidgetRectV1,
+    #[serde(rename = "showDps", default = "default_true")]
+    show_dps: bool,
+    #[serde(rename = "showBuff", default = "default_true")]
+    show_buff: bool,
+    #[serde(rename = "showBossHp", default = "default_true")]
+    show_boss_hp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlayLayout {
     #[serde(rename = "schemaVersion")]
     pub schema_version: u32,
-    pub dps: WidgetRect,
-    pub buff: WidgetRect,
+    pub dps: WidgetLayout,
+    pub buff: WidgetLayout,
     #[serde(rename = "bossHp")]
-    pub boss_hp: WidgetRect,
+    pub boss_hp: WidgetLayout,
     #[serde(rename = "showDps", default = "default_true")]
     pub show_dps: bool,
     #[serde(rename = "showBuff", default = "default_true")]
@@ -59,29 +139,36 @@ fn default_true() -> bool {
 }
 
 impl OverlayLayout {
-    /// Safe default positions avoiding game's top-left training UI, bottom-left chat box,
-    /// and bottom-right skill bar.
+    /// Safe default percentage layout avoiding game's top-left training UI, bottom-left chat box,
+    /// and bottom-right skill bar, with automatic 1080p/2K/4K initial UI scale.
     pub fn default_for_screen(screen_w: f32, screen_h: f32) -> Self {
         let sw = screen_w.max(1280.0);
-        let sh = screen_h.max(720.0);
-        let boss_w = 600.0_f32.min(sw - 160.0);
-        let buff_w = 296.0_f32;
+        let _sh = screen_h.max(720.0);
+        let s = auto_scale_for_screen(sw);
+
+        let dps_w_pct = (496.0 * s / sw).clamp(0.20, 0.45);
+        let buff_w_pct = (308.0 * s / sw).clamp(0.14, 0.32);
+        let boss_w_pct = (640.0 * s / sw).clamp(0.26, 0.58);
+
         Self {
-            schema_version: 1,
-            dps: WidgetRect {
-                x: 24.0,
-                y: (sh * 0.20).clamp(150.0, 260.0),
-                w: 468.0,
+            schema_version: 2,
+            dps: WidgetLayout {
+                x_pct: 0.015,
+                y_pct: 0.20,
+                w_pct: dps_w_pct,
+                scale: s,
             },
-            buff: WidgetRect {
-                x: (sw - buff_w - 28.0).max(520.0),
-                y: (sh * 0.20).clamp(150.0, 260.0),
-                w: buff_w,
+            buff: WidgetLayout {
+                x_pct: (1.0 - buff_w_pct - 0.015).max(0.55),
+                y_pct: 0.20,
+                w_pct: buff_w_pct,
+                scale: s,
             },
-            boss_hp: WidgetRect {
-                x: ((sw - boss_w) * 0.5).max(80.0),
-                y: 42.0,
-                w: boss_w,
+            boss_hp: WidgetLayout {
+                x_pct: ((1.0 - boss_w_pct) * 0.5).max(0.05),
+                y_pct: 0.042,
+                w_pct: boss_w_pct,
+                scale: s,
             },
             show_dps: true,
             show_buff: true,
@@ -93,9 +180,43 @@ impl OverlayLayout {
         let path = data_dir.join("overlay-layout.json");
         if let Ok(raw) = fs::read(&path) {
             if let Ok(mut parsed) = serde_json::from_slice::<OverlayLayout>(&raw) {
-                if parsed.schema_version == 1 {
+                if parsed.schema_version == 2 {
                     parsed.clamp(screen_w, screen_h);
                     return (parsed, true);
+                }
+            }
+            if let Ok(v1) = serde_json::from_slice::<LegacyOverlayLayoutV1>(&raw) {
+                if v1.schema_version == 1 {
+                    let sw = screen_w.max(800.0);
+                    let sh = screen_h.max(600.0);
+                    let s = auto_scale_for_screen(sw);
+                    let mut migrated = Self {
+                        schema_version: 2,
+                        dps: WidgetLayout {
+                            x_pct: v1.dps.x / sw,
+                            y_pct: v1.dps.y / sh,
+                            w_pct: (v1.dps.w * s).max(460.0 * s) / sw,
+                            scale: s,
+                        },
+                        buff: WidgetLayout {
+                            x_pct: v1.buff.x / sw,
+                            y_pct: v1.buff.y / sh,
+                            w_pct: (v1.buff.w * s).max(296.0 * s) / sw,
+                            scale: s,
+                        },
+                        boss_hp: WidgetLayout {
+                            x_pct: v1.boss_hp.x / sw,
+                            y_pct: v1.boss_hp.y / sh,
+                            w_pct: (v1.boss_hp.w * s).max(580.0 * s) / sw,
+                            scale: s,
+                        },
+                        show_dps: v1.show_dps,
+                        show_buff: v1.show_buff,
+                        show_boss_hp: v1.show_boss_hp,
+                    };
+                    migrated.clamp(screen_w, screen_h);
+                    migrated.save(data_dir);
+                    return (migrated, true);
                 }
             }
         }
@@ -109,17 +230,33 @@ impl OverlayLayout {
     pub fn clamp(&mut self, screen_w: f32, screen_h: f32) {
         let sw = screen_w.max(800.0);
         let sh = screen_h.max(600.0);
-        self.dps.w = self.dps.w.clamp(360.0, 760.0);
-        self.dps.x = self.dps.x.clamp(0.0, (sw - 120.0).max(0.0));
-        self.dps.y = self.dps.y.clamp(0.0, (sh - 60.0).max(0.0));
 
-        self.buff.w = self.buff.w.clamp(220.0, 520.0);
-        self.buff.x = self.buff.x.clamp(0.0, (sw - 100.0).max(0.0));
-        self.buff.y = self.buff.y.clamp(0.0, (sh - 60.0).max(0.0));
+        let clamp_widget = |w: &mut WidgetLayout, min_base_w: f32, max_base_w: f32| {
+            w.scale = snap_scale(if w.scale.is_finite() { w.scale } else { 1.0 });
+            let min_w_pct = ((min_base_w * w.scale) / sw).clamp(0.10, 0.90);
+            let max_w_pct = ((max_base_w * w.scale) / sw).clamp(min_w_pct, 0.96);
+            w.w_pct = if w.w_pct.is_finite() {
+                w.w_pct.clamp(min_w_pct, max_w_pct)
+            } else {
+                min_w_pct
+            };
+            let max_x_pct = (1.0 - 100.0 / sw).clamp(0.05, 0.95);
+            let max_y_pct = (1.0 - 50.0 / sh).clamp(0.05, 0.95);
+            w.x_pct = if w.x_pct.is_finite() {
+                w.x_pct.clamp(0.0, max_x_pct)
+            } else {
+                0.02
+            };
+            w.y_pct = if w.y_pct.is_finite() {
+                w.y_pct.clamp(0.0, max_y_pct)
+            } else {
+                0.10
+            };
+        };
 
-        self.boss_hp.w = self.boss_hp.w.clamp(280.0, 1400.0);
-        self.boss_hp.x = self.boss_hp.x.clamp(0.0, (sw - 120.0).max(0.0));
-        self.boss_hp.y = self.boss_hp.y.clamp(0.0, (sh - 50.0).max(0.0));
+        clamp_widget(&mut self.dps, 380.0, 920.0);
+        clamp_widget(&mut self.buff, 230.0, 620.0);
+        clamp_widget(&mut self.boss_hp, 300.0, 1400.0);
     }
 }
 
@@ -160,7 +297,7 @@ struct ActiveDrag {
     target: DragTarget,
     start_x: f32,
     start_y: f32,
-    orig: WidgetRect,
+    orig: WidgetLayout,
 }
 
 pub struct OverlayCanvasView {
@@ -232,8 +369,8 @@ impl OverlayCanvasView {
 
         Self {
             data_dir,
-            screen_w,
-            screen_h,
+            screen_w: screen_w.max(800.0),
+            screen_h: screen_h.max(600.0),
             layout: initial_layout,
             active_drag: None,
             locked: initial_locked,
@@ -297,6 +434,24 @@ impl OverlayCanvasView {
         cx.notify();
     }
 
+    fn adjust_widget_scale(&mut self, kind: WidgetKind, delta: f32, cx: &mut Context<Self>) {
+        let sw = self.screen_w;
+        match kind {
+            WidgetKind::Dps => self.layout.dps.adjust_scale(delta, sw, 380.0, 920.0),
+            WidgetKind::Buff => self.layout.buff.adjust_scale(delta, sw, 230.0, 620.0),
+            WidgetKind::BossHp => {
+                let old_w_pct = self.layout.boss_hp.w_pct;
+                self.layout.boss_hp.adjust_scale(delta, sw, 300.0, 1400.0);
+                // Keep Boss HP bar centered around its horizontal midpoint as it scales!
+                let dw = self.layout.boss_hp.w_pct - old_w_pct;
+                self.layout.boss_hp.x_pct -= dw * 0.5;
+            }
+        }
+        self.layout.clamp(self.screen_w, self.screen_h);
+        self.layout.save(&self.data_dir);
+        cx.notify();
+    }
+
     pub fn update_all_live(
         &mut self,
         dps: Option<DpsUiSnapshot>,
@@ -349,38 +504,44 @@ impl OverlayCanvasView {
             cx.notify();
             return;
         }
-        let dx = f32::from(ev.position.x) - drag.start_x;
-        let dy = f32::from(ev.position.y) - drag.start_y;
+        let sw = self.screen_w.max(800.0);
+        let sh = self.screen_h.max(600.0);
+        let dx_pct = (f32::from(ev.position.x) - drag.start_x) / sw;
+        let dy_pct = (f32::from(ev.position.y) - drag.start_y) / sh;
+
         match drag.target {
             DragTarget::MoveDps => {
-                self.layout.dps.x = drag.orig.x + dx;
-                self.layout.dps.y = drag.orig.y + dy;
+                self.layout.dps.x_pct = drag.orig.x_pct + dx_pct;
+                self.layout.dps.y_pct = drag.orig.y_pct + dy_pct;
             }
             DragTarget::ResizeDpsRight => {
-                self.layout.dps.w = drag.orig.w + dx;
+                self.layout.dps.w_pct = drag.orig.w_pct + dx_pct;
             }
             DragTarget::MoveBuff => {
-                self.layout.buff.x = drag.orig.x + dx;
-                self.layout.buff.y = drag.orig.y + dy;
+                self.layout.buff.x_pct = drag.orig.x_pct + dx_pct;
+                self.layout.buff.y_pct = drag.orig.y_pct + dy_pct;
             }
             DragTarget::ResizeBuffRight => {
-                self.layout.buff.w = drag.orig.w + dx;
+                self.layout.buff.w_pct = drag.orig.w_pct + dx_pct;
             }
             DragTarget::MoveBossHp => {
-                self.layout.boss_hp.x = drag.orig.x + dx;
-                self.layout.boss_hp.y = drag.orig.y + dy;
+                self.layout.boss_hp.x_pct = drag.orig.x_pct + dx_pct;
+                self.layout.boss_hp.y_pct = drag.orig.y_pct + dy_pct;
             }
             DragTarget::ResizeBossHpRight => {
-                self.layout.boss_hp.w = drag.orig.w + dx;
+                self.layout.boss_hp.w_pct = drag.orig.w_pct + dx_pct;
             }
             DragTarget::ResizeBossHpLeft => {
-                let new_w = (drag.orig.w - dx).clamp(280.0, 1400.0);
-                let applied_dx = drag.orig.w - new_w;
-                self.layout.boss_hp.x = drag.orig.x + applied_dx;
-                self.layout.boss_hp.w = new_w;
+                let s = drag.orig.scale;
+                let min_pct = ((300.0 * s) / sw).clamp(0.10, 0.90);
+                let max_pct = ((1400.0 * s) / sw).clamp(min_pct, 0.96);
+                let new_w_pct = (drag.orig.w_pct - dx_pct).clamp(min_pct, max_pct);
+                let applied_dx = drag.orig.w_pct - new_w_pct;
+                self.layout.boss_hp.x_pct = drag.orig.x_pct + applied_dx;
+                self.layout.boss_hp.w_pct = new_w_pct;
             }
         }
-        self.layout.clamp(self.screen_w, self.screen_h);
+        self.layout.clamp(sw, sh);
         cx.notify();
     }
 
@@ -411,8 +572,52 @@ impl OverlayCanvasView {
         }
     }
 
+    fn render_scale_controls(
+        &self,
+        kind: WidgetKind,
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let hud = self.hud;
+        let ui_s = scale.clamp(0.9, 1.45);
+        let pct_label = format!("{}%", (scale * 100.0).round() as i32);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.0 * ui_s))
+            .child(
+                hud_pill_scaled("-", false, hud, ui_s).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.adjust_widget_scale(kind, -SCALE_STEP, cx);
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .px(px(3.5 * ui_s))
+                    .font_family(MONO_FONT)
+                    .text_size(px(10.0 * ui_s))
+                    .text_color(hud.accent_gold)
+                    .child(pct_label),
+            )
+            .child(
+                hud_pill_scaled("+", false, hud, ui_s).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.adjust_widget_scale(kind, SCALE_STEP, cx);
+                    }),
+                ),
+            )
+    }
+
     fn render_config_bar(&self, _cx: &mut Context<Self>) -> gpui::Div {
         let hud = self.hud;
+        let s = auto_scale_for_screen(self.screen_w).clamp(1.0, 1.35);
+        let sp = |v: f32| px(v * s);
+
         let tx_lock = self.cmd_tx.clone();
         let tx_reset = self.cmd_tx.clone();
         let tx_npcap = self.cmd_tx.clone();
@@ -424,23 +629,23 @@ impl OverlayCanvasView {
 
         div()
             .absolute()
-            .top(px(6.0))
+            .top(sp(6.0))
             .left_0()
             .right_0()
             .flex()
             .justify_center()
             .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(4.0))
+                    .px(sp(12.0))
+                    .py(sp(4.0))
                     .rounded(px(999.0))
                     .bg(hud.bg_panel_deep)
                     .border_1()
                     .border_color(hud.accent_jade)
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(11.0))
+                    .gap(sp(8.0))
+                    .text_size(sp(11.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -448,19 +653,19 @@ impl OverlayCanvasView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(hud.accent_jade))
+                            .gap(sp(6.0))
+                            .child(div().w(sp(7.0)).h(sp(7.0)).rounded(sp(4.0)).bg(hud.accent_jade))
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(hud.text_primary)
-                                    .child("配置态 · 拖动面板位置 / 拖拽边缘调宽"),
+                                    .child("配置态 · 拖动位置 / 独立缩放 -+ / 拖边缘调宽"),
                             ),
                     )
                     .child(
                         // Fire ToggleLock on mouse_up so GPUI releases Win32 mouse capture cleanly
                         // before switching into WS_EX_LAYERED | WS_EX_TRANSPARENT Combat Mode!
-                        hud_pill("进入战斗态 (Alt+L)", true, hud)
+                        hud_pill_scaled("进入战斗态 (Alt+L)", true, hud, s)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -470,7 +675,7 @@ impl OverlayCanvasView {
                             }),
                     )
                     .child(
-                        hud_pill("DPS", self.layout.show_dps, hud).on_mouse_down(
+                        hud_pill_scaled("DPS", self.layout.show_dps, hud, s).on_mouse_down(
                             MouseButton::Left,
                             move |_, _, cx| {
                                 cx.stop_propagation();
@@ -480,7 +685,7 @@ impl OverlayCanvasView {
                         ),
                     )
                     .child(
-                        hud_pill("Buff", self.layout.show_buff, hud).on_mouse_down(
+                        hud_pill_scaled("Buff", self.layout.show_buff, hud, s).on_mouse_down(
                             MouseButton::Left,
                             move |_, _, cx| {
                                 cx.stop_propagation();
@@ -491,7 +696,7 @@ impl OverlayCanvasView {
                         ),
                     )
                     .child(
-                        hud_pill("血条", self.layout.show_boss_hp, hud).on_mouse_down(
+                        hud_pill_scaled("血条", self.layout.show_boss_hp, hud, s).on_mouse_down(
                             MouseButton::Left,
                             move |_, _, cx| {
                                 cx.stop_propagation();
@@ -501,7 +706,7 @@ impl OverlayCanvasView {
                             },
                         ),
                     )
-                    .child(hud_pill("重置位置", false, hud).on_mouse_down(
+                    .child(hud_pill_scaled("重置布局", false, hud, s).on_mouse_down(
                         MouseButton::Left,
                         move |_, _, cx| {
                             cx.stop_propagation();
@@ -511,11 +716,11 @@ impl OverlayCanvasView {
                     .when(self.npcap_missing, |bar| {
                         bar.child(
                             div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
+                                .px(sp(7.0))
+                                .py(sp(2.0))
+                                .rounded(sp(4.0))
                                 .cursor_pointer()
-                                .text_size(px(10.5))
+                                .text_size(sp(10.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .bg(rgba(0xF59E_0B33))
                                 .border_1()
@@ -528,14 +733,14 @@ impl OverlayCanvasView {
                                 }),
                         )
                     })
-                    .child(hud_pill("上传工作台", false, hud).on_mouse_down(
+                    .child(hud_pill_scaled("上传工作台", false, hud, s).on_mouse_down(
                         MouseButton::Left,
                         move |_, _, cx| {
                             cx.stop_propagation();
                             let _ = tx_up.send_blocking(AppCommand::OpenUploaderWindow);
                         },
                     ))
-                    .child(hud_pill("退出", false, hud).on_mouse_down(
+                    .child(hud_pill_scaled("退出", false, hud, s).on_mouse_down(
                         MouseButton::Left,
                         move |_, _, cx| {
                             cx.stop_propagation();
@@ -551,7 +756,13 @@ impl OverlayCanvasView {
         let tab = self.dps_tab;
         let privacy = self.privacy_mask;
         let demo_mode = self.demo_mode;
-        let rect = self.layout.dps;
+        let wl = self.layout.dps;
+        let s = wl.scale;
+        let sp = |v: f32| px(v * s);
+        let x_px = wl.x_px(self.screen_w);
+        let y_px = wl.y_px(self.screen_h);
+        let w_px = wl.w_px(self.screen_w);
+
         let history_len = self.dps_live.history.len();
         let selected_hist = self.selected_history_idx;
 
@@ -576,28 +787,28 @@ impl OverlayCanvasView {
         if locked && active_fight.is_none() {
             return div()
                 .absolute()
-                .left(px(rect.x))
-                .top(px(rect.y))
-                .px(px(10.0))
-                .py(px(5.0))
+                .left(px(x_px))
+                .top(px(y_px))
+                .px(sp(11.0))
+                .py(sp(5.5))
                 .rounded(px(999.0))
                 .bg(hud.bg_panel_deep)
                 .border_1()
                 .border_color(hud.border)
                 .flex()
                 .items_center()
-                .gap(px(7.0))
-                .child(div().w(px(6.5)).h(px(6.5)).rounded(px(4.0)).bg(dot_color))
+                .gap(sp(7.0))
+                .child(div().w(sp(7.0)).h(sp(7.0)).rounded(sp(4.0)).bg(dot_color))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(sp(11.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(hud.text_primary)
                         .child(format!("燕云 Logs · {}", self.dps_live.status_label)),
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(sp(10.0))
                         .text_color(hud.text_secondary)
                         .child("Alt+L 配置"),
                 );
@@ -617,14 +828,12 @@ impl OverlayCanvasView {
         };
         let duration_text = match active_fight {
             Some(f) => match f.duration_secs {
-                Some(s) => format_duration(s),
+                Some(secs) => format_duration(secs),
                 None => "时长待结算".to_string(),
             },
             None => "--:--".to_string(),
         };
-        let has_duration = active_fight
-            .and_then(|f| f.duration_secs)
-            .is_some();
+        let has_duration = active_fight.and_then(|f| f.duration_secs).is_some();
 
         let rows: Vec<&DpsCombatantRow> = active_fight
             .map(|f| {
@@ -650,12 +859,18 @@ impl OverlayCanvasView {
             DpsTab::Qi => rows.iter().map(|r| r.qi_total).fold(1.0_f64, f64::max),
         };
 
+        let ctl_s = s.clamp(0.9, 1.45);
+        let col_rank_w = sp(24.0);
+        let col_total_w = sp(78.0);
+        let col_rate_w = sp(70.0);
+        let col_rdps_w = sp(78.0);
+
         div()
             .absolute()
-            .left(px(rect.x))
-            .top(px(rect.y))
-            .w(px(rect.w))
-            .rounded(px(6.0))
+            .left(px(x_px))
+            .top(px(y_px))
+            .w(px(w_px))
+            .rounded(sp(6.0))
             .overflow_hidden()
             .bg(hud.bg_panel)
             .border_1()
@@ -674,32 +889,33 @@ impl OverlayCanvasView {
             // Slim Header Bar
             .child(
                 div()
-                    .h(px(28.0))
-                    .px(px(9.0))
+                    .min_h(sp(30.0))
+                    .px(sp(9.0))
+                    .py(sp(3.0))
                     .bg(rgba(0x090C_1199))
                     .border_b_1()
                     .border_color(hud.border)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(sp(6.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(sp(6.0))
                             .when(!locked, |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(10.0))
+                                        .text_size(sp(10.5))
                                         .text_color(hud.accent_jade)
                                         .child("⋮⋮"),
                                 )
                             })
-                            .child(div().w(px(6.5)).h(px(6.5)).rounded(px(4.0)).bg(dot_color))
+                            .child(div().w(sp(7.0)).h(sp(7.0)).rounded(sp(4.0)).bg(dot_color))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(sp(12.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(hud.accent_gold)
                                     .child(header_title),
@@ -707,7 +923,7 @@ impl OverlayCanvasView {
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
-                                    .text_size(px(11.0))
+                                    .text_size(sp(11.5))
                                     .text_color(hud.text_secondary)
                                     .child(duration_text),
                             ),
@@ -718,9 +934,11 @@ impl OverlayCanvasView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(3.0))
+                                .flex_wrap()
+                                .justify_end()
+                                .gap(px(3.0 * ctl_s))
                                 .when(history_len > 0 && !demo_mode, |el| {
-                                    el.child(hud_pill("◀", false, hud).on_mouse_down(
+                                    el.child(hud_pill_scaled("◀", false, hud, ctl_s).on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
@@ -752,70 +970,83 @@ impl OverlayCanvasView {
                                         }),
                                     ))
                                     .when(selected_hist.is_some(), |el| {
-                                        el.child(hud_pill("▶", false, hud).on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(i) = this.selected_history_idx {
-                                                    if i + 1 < this.dps_live.history.len() {
-                                                        this.selected_history_idx = Some(i + 1);
-                                                    } else {
-                                                        this.selected_history_idx = None;
+                                        el.child(
+                                            hud_pill_scaled("▶", false, hud, ctl_s).on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if let Some(i) = this.selected_history_idx {
+                                                        if i + 1 < this.dps_live.history.len() {
+                                                            this.selected_history_idx = Some(i + 1);
+                                                        } else {
+                                                            this.selected_history_idx = None;
+                                                        }
                                                     }
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(hud_pill("回当前", true, hud).on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.selected_history_idx = None;
-                                                cx.notify();
-                                            }),
-                                        ))
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            hud_pill_scaled("回当前", true, hud, ctl_s)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.selected_history_idx = None;
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
                                     })
                                 })
                                 .child(
-                                    hud_pill("伤害", tab == DpsTab::Damage, hud).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.dps_tab = DpsTab::Damage;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    hud_pill("真气", tab == DpsTab::Qi, hud).on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.dps_tab = DpsTab::Qi;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    hud_pill(if privacy { "已脱敏" } else { "脱敏" }, privacy, hud)
+                                    hud_pill_scaled("伤害", tab == DpsTab::Damage, hud, ctl_s)
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.privacy_mask = !this.privacy_mask;
+                                                this.dps_tab = DpsTab::Damage;
                                                 cx.notify();
                                             }),
                                         ),
+                                )
+                                .child(
+                                    hud_pill_scaled("真气", tab == DpsTab::Qi, hud, ctl_s)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.dps_tab = DpsTab::Qi;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    hud_pill_scaled(
+                                        if privacy { "已脱敏" } else { "脱敏" },
+                                        privacy,
+                                        hud,
+                                        ctl_s,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.privacy_mask = !this.privacy_mask;
+                                            cx.notify();
+                                        }),
+                                    ),
                                 )
                                 .when(
                                     self.dps_live.current.is_none()
                                         && self.dps_live.history.is_empty(),
                                     |el| {
                                         el.child(
-                                            hud_pill(
+                                            hud_pill_scaled(
                                                 if demo_mode { "关示例" } else { "示例" },
                                                 demo_mode,
                                                 hud,
+                                                ctl_s,
                                             )
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -828,12 +1059,13 @@ impl OverlayCanvasView {
                                         )
                                     },
                                 )
+                                .child(self.render_scale_controls(WidgetKind::Dps, s, cx))
                                 // Right-edge width resize grip
                                 .child(
                                     div()
-                                        .pl(px(3.0))
+                                        .pl(px(3.0 * ctl_s))
                                         .cursor_ew_resize()
-                                        .text_size(px(11.0))
+                                        .text_size(px(11.5 * ctl_s))
                                         .text_color(hud.accent_jade)
                                         .child("⇔")
                                         .on_mouse_down(
@@ -860,7 +1092,7 @@ impl OverlayCanvasView {
                         };
                         hdr.child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(sp(10.5))
                                 .text_color(hud.text_secondary)
                                 .child(right_tag),
                         )
@@ -869,31 +1101,31 @@ impl OverlayCanvasView {
             // Column Header
             .child(
                 div()
-                    .h(px(20.0))
-                    .px(px(8.0))
+                    .h(sp(22.0))
+                    .px(sp(9.0))
                     .bg(rgba(0x0000_0036))
                     .border_b_1()
                     .border_color(hud.border)
                     .flex()
                     .items_center()
-                    .text_size(px(10.0))
+                    .text_size(sp(10.5))
                     .text_color(hud.text_secondary)
-                    .child(div().w(px(22.0)).child("#"))
+                    .child(div().w(col_rank_w).child("#"))
                     .child(div().flex_1().child("侠客 / 武学"))
                     .child(
                         div()
-                            .w(px(74.0))
+                            .w(col_total_w)
                             .text_right()
                             .child(if tab == DpsTab::Damage { "总伤害" } else { "真气总计" }),
                     )
                     .child(
                         div()
-                            .w(px(66.0))
+                            .w(col_rate_w)
                             .text_right()
                             .child(if tab == DpsTab::Damage { "秒伤" } else { "秒真气" }),
                     )
                     .when(tab == DpsTab::Damage, |el| {
-                        el.child(div().w(px(72.0)).text_right().child("rDPS"))
+                        el.child(div().w(col_rdps_w).text_right().child("rDPS"))
                     }),
             )
             // Rows
@@ -901,21 +1133,21 @@ impl OverlayCanvasView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(1.5))
-                    .p(px(3.0))
+                    .gap(sp(1.5))
+                    .p(sp(3.5))
                     .when(rows.is_empty(), |el| {
-                        el.py(px(16.0))
+                        el.py(sp(16.0))
                             .items_center()
                             .justify_center()
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(sp(12.5))
                                     .text_color(hud.text_secondary)
                                     .child(self.dps_live.status_label.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(sp(10.5))
                                     .text_color(rgba(0x8A95_A6CC))
                                     .child(self.dps_live.status_detail.clone()),
                             )
@@ -968,8 +1200,8 @@ impl OverlayCanvasView {
 
                         div()
                             .relative()
-                            .h(px(26.0))
-                            .rounded(px(3.0))
+                            .h(sp(28.0))
+                            .rounded(sp(3.5))
                             .overflow_hidden()
                             .bg(if row_i % 2 == 1 {
                                 hud.bg_row_alt
@@ -978,7 +1210,7 @@ impl OverlayCanvasView {
                             })
                             .flex()
                             .items_center()
-                            .px(px(6.0))
+                            .px(sp(6.5))
                             // Soft school bar fill (keeps text contrast razor-sharp)
                             .child(
                                 div()
@@ -989,29 +1221,29 @@ impl OverlayCanvasView {
                                     .w(gpui::relative(ratio as f32))
                                     .bg(rgb_alpha(row.school_rgb, 0.28)),
                             )
-                            // Crisp 2.5px left school-color accent strip
+                            // Crisp left school-color accent strip
                             .child(
                                 div()
                                     .absolute()
                                     .top_0()
                                     .bottom_0()
                                     .left_0()
-                                    .w(px(2.5))
+                                    .w(sp(3.0))
                                     .bg(rgb(row.school_rgb)),
                             )
                             .child(
                                 div()
                                     .relative()
                                     .w_full()
-                                    .pl(px(3.0))
+                                    .pl(sp(3.5))
                                     .flex()
                                     .items_center()
-                                    .text_size(px(12.0))
+                                    .text_size(sp(12.5))
                                     .child(
                                         div()
-                                            .w(px(20.0))
+                                            .w(sp(22.0))
                                             .font_family(MONO_FONT)
-                                            .text_size(px(11.0))
+                                            .text_size(sp(11.5))
                                             .text_color(hud.text_secondary)
                                             .child(if row.is_mechanic {
                                                 "机".to_string()
@@ -1024,7 +1256,7 @@ impl OverlayCanvasView {
                                             .flex_1()
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.0))
+                                            .gap(sp(5.5))
                                             .overflow_hidden()
                                             .child(
                                                 div()
@@ -1039,35 +1271,35 @@ impl OverlayCanvasView {
                                             .when(row.is_self && !privacy, |el| {
                                                 el.child(
                                                     div()
-                                                        .px(px(3.5))
-                                                        .rounded(px(2.5))
+                                                        .px(sp(4.0))
+                                                        .rounded(sp(2.5))
                                                         .bg(rgba(0xE8C4_7C33))
-                                                        .text_size(px(9.0))
+                                                        .text_size(sp(9.5))
                                                         .text_color(hud.accent_gold)
                                                         .child("我"),
                                                 )
                                             })
                                             .child(
                                                 div()
-                                                    .text_size(px(10.0))
+                                                    .text_size(sp(10.5))
                                                     .text_color(hud.text_secondary)
                                                     .child(row.school_name.clone()),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .w(px(74.0))
+                                            .w(col_total_w)
                                             .font_family(MONO_FONT)
-                                            .text_size(px(11.5))
+                                            .text_size(sp(12.0))
                                             .text_right()
                                             .text_color(hud.text_secondary)
                                             .child(col_total),
                                     )
                                     .child(
                                         div()
-                                            .w(px(66.0))
+                                            .w(col_rate_w)
                                             .font_family(MONO_FONT)
-                                            .text_size(px(11.5))
+                                            .text_size(sp(12.0))
                                             .text_right()
                                             .text_color(hud.text_secondary)
                                             .child(col_rate),
@@ -1080,9 +1312,9 @@ impl OverlayCanvasView {
                                         };
                                         el.child(
                                             div()
-                                                .w(px(72.0))
+                                                .w(col_rdps_w)
                                                 .font_family(MONO_FONT)
-                                                .text_size(px(12.0))
+                                                .text_size(sp(12.5))
                                                 .text_right()
                                                 .font_weight(gpui::FontWeight::BOLD)
                                                 .text_color(rdps_color)
@@ -1096,15 +1328,15 @@ impl OverlayCanvasView {
             .when(!locked, |el| {
                 el.child(
                     div()
-                        .h(px(20.0))
-                        .px(px(8.0))
+                        .h(sp(22.0))
+                        .px(sp(8.0))
                         .bg(rgba(0x0000_0048))
                         .border_t_1()
                         .border_color(hud.border)
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(9.5))
+                        .text_size(sp(10.0))
                         .text_color(hud.text_secondary)
                         .child(self.npcap_summary.clone())
                         .child(self.digest_summary.clone()),
@@ -1122,7 +1354,14 @@ impl OverlayCanvasView {
             return None;
         }
 
-        let rect = self.layout.buff;
+        let wl = self.layout.buff;
+        let s = wl.scale;
+        let sp = |v: f32| px(v * s);
+        let ctl_s = s.clamp(0.9, 1.45);
+        let x_px = wl.x_px(self.screen_w);
+        let y_px = wl.y_px(self.screen_h);
+        let w_px = wl.w_px(self.screen_w);
+
         let cur_scope = self.buff_scope;
         let tx_root = self.cmd_tx.clone();
         let matches = if editing {
@@ -1138,15 +1377,15 @@ impl OverlayCanvasView {
         Some(
             div()
                 .absolute()
-                .left(px(rect.x))
-                .top(px(rect.y))
-                .w(px(rect.w))
+                .left(px(x_px))
+                .top(px(y_px))
+                .w(px(w_px))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(sp(4.0))
                 .when(!locked, |el| {
-                    el.p(px(6.0))
-                        .rounded(px(6.0))
+                    el.p(sp(6.0))
+                        .rounded(sp(6.0))
                         .bg(hud.bg_panel)
                         .border_1()
                         .border_color(hud.accent_jade)
@@ -1164,13 +1403,15 @@ impl OverlayCanvasView {
                 .when(!locked, |el| {
                     el.child(
                         div()
-                            .h(px(24.0))
-                            .px(px(6.0))
-                            .rounded(px(4.0))
+                            .min_h(sp(26.0))
+                            .px(sp(6.0))
+                            .py(sp(2.0))
+                            .rounded(sp(4.0))
                             .bg(rgba(0xFFFF_FF0C))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(sp(4.0))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -1182,16 +1423,16 @@ impl OverlayCanvasView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(sp(5.0))
                                     .child(
                                         div()
-                                            .text_size(px(10.0))
+                                            .text_size(sp(10.5))
                                             .text_color(hud.accent_jade)
                                             .child("⋮⋮"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(sp(11.5))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(hud.text_primary)
                                             .child(format!(
@@ -1204,12 +1445,13 @@ impl OverlayCanvasView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(4.0 * ctl_s))
                                     .child(
-                                        hud_pill(
-                                            if editing { "完成" } else { "设置 / 检索" },
+                                        hud_pill_scaled(
+                                            if editing { "完成" } else { "设置" },
                                             editing,
                                             hud,
+                                            ctl_s,
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -1220,10 +1462,11 @@ impl OverlayCanvasView {
                                             }),
                                         ),
                                     )
+                                    .child(self.render_scale_controls(WidgetKind::Buff, s, cx))
                                     .child(
                                         div()
                                             .cursor_ew_resize()
-                                            .text_size(px(11.0))
+                                            .text_size(px(11.5 * ctl_s))
                                             .text_color(hud.accent_jade)
                                             .child("⇔")
                                             .on_mouse_down(
@@ -1245,19 +1488,19 @@ impl OverlayCanvasView {
                     let active_id = self.buff_live.active_self_actor;
                     el.child(
                         div()
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
+                            .px(sp(6.0))
+                            .py(sp(4.0))
+                            .rounded(sp(4.0))
                             .bg(rgba(0x3D26_08CC))
                             .border_1()
                             .border_color(hud.alert_amber)
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(sp(4.0))
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(sp(10.5))
                                     .text_color(hud.alert_amber)
                                     .child("锁定本人:"),
                             )
@@ -1265,13 +1508,11 @@ impl OverlayCanvasView {
                                 let is_sel = active_id == Some(cand.actor_id);
                                 let tx = tx_root.clone();
                                 let aid = cand.actor_id;
-                                hud_pill(cand.label.clone(), is_sel, hud).on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, _, cx| {
+                                hud_pill_scaled(cand.label.clone(), is_sel, hud, ctl_s)
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         cx.stop_propagation();
                                         let _ = tx.send_blocking(AppCommand::PinSelfActor(aid));
-                                    },
-                                )
+                                    })
                             })),
                     )
                 })
@@ -1281,14 +1522,14 @@ impl OverlayCanvasView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(sp(4.5))
                             .when(self.buff_live.cards.is_empty() && !locked, |empty| {
                                 empty.child(
                                     div()
-                                        .p(px(10.0))
-                                        .rounded(px(4.0))
+                                        .p(sp(10.0))
+                                        .rounded(sp(4.0))
                                         .bg(rgba(0x080B_1099))
-                                        .text_size(px(11.0))
+                                        .text_size(sp(11.5))
                                         .text_color(hud.text_secondary)
                                         .child("暂无生效中的监控 Buff（战斗态空闲自动隐藏）"),
                                 )
@@ -1324,16 +1565,16 @@ impl OverlayCanvasView {
                                     _ => card.title.clone(),
                                 };
                                 div()
-                                    .h(px(40.0))
-                                    .px(px(9.0))
-                                    .rounded(px(5.0))
+                                    .h(sp(42.0))
+                                    .px(sp(9.5))
+                                    .rounded(sp(5.0))
                                     .bg(hud.bg_panel)
                                     .border_1()
                                     .border_color(border_col)
                                     .flex()
                                     .flex_col()
                                     .justify_center()
-                                    .gap(px(4.0))
+                                    .gap(sp(4.5))
                                     .child(
                                         div()
                                             .flex()
@@ -1343,24 +1584,24 @@ impl OverlayCanvasView {
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(5.0))
+                                                    .gap(sp(5.5))
                                                     .child(
                                                         div()
-                                                            .w(px(3.0))
-                                                            .h(px(14.0))
-                                                            .rounded(px(2.0))
+                                                            .w(sp(3.0))
+                                                            .h(sp(15.0))
+                                                            .rounded(sp(2.0))
                                                             .bg(bar_color),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
+                                                            .text_size(sp(12.5))
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(hud.text_primary)
                                                             .child(title_str),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(10.0))
+                                                            .text_size(sp(10.5))
                                                             .text_color(if card.is_boss {
                                                                 hud.alert_amber
                                                             } else {
@@ -1376,7 +1617,7 @@ impl OverlayCanvasView {
                                             .child(
                                                 div()
                                                     .font_family(MONO_FONT)
-                                                    .text_size(px(13.0))
+                                                    .text_size(sp(13.5))
                                                     .font_weight(gpui::FontWeight::BOLD)
                                                     .text_color(time_color)
                                                     .child(format!("{:.1}s", card.remaining_secs)),
@@ -1384,9 +1625,9 @@ impl OverlayCanvasView {
                                     )
                                     .child(
                                         div()
-                                            .h(px(2.5))
+                                            .h(sp(3.0))
                                             .w_full()
-                                            .rounded(px(2.0))
+                                            .rounded(sp(2.0))
                                             .bg(rgba(0xFFFF_FF18))
                                             .overflow_hidden()
                                             .child(
@@ -1412,7 +1653,7 @@ impl OverlayCanvasView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .gap(sp(5.0))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -1420,12 +1661,13 @@ impl OverlayCanvasView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(sp(5.0))
                                     .child(
-                                        hud_pill(
+                                        hud_pill_scaled(
                                             "自身 Buff",
                                             cur_scope == TargetScope::SelfBuff,
                                             hud,
+                                            ctl_s,
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -1437,10 +1679,11 @@ impl OverlayCanvasView {
                                         ),
                                     )
                                     .child(
-                                        hud_pill(
+                                        hud_pill_scaled(
                                             "Boss Debuff",
                                             cur_scope == TargetScope::BossDebuff,
                                             hud,
+                                            ctl_s,
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -1456,14 +1699,13 @@ impl OverlayCanvasView {
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap(px(4.0))
+                                    .gap(sp(4.0))
                                     .children(quick_groups.into_iter().map(|(k, tgt, label)| {
                                         let tx = tx_root.clone();
                                         let key = k.to_string();
                                         let target = tgt.to_string();
-                                        hud_pill(format!("+ {label}"), false, hud).on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_, _, cx| {
+                                        hud_pill_scaled(format!("+ {label}"), false, hud, ctl_s)
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 let _ = tx.send_blocking(
                                                     AppCommand::AddMonitorTarget {
@@ -1471,8 +1713,7 @@ impl OverlayCanvasView {
                                                         target: target.clone(),
                                                     },
                                                 );
-                                            },
-                                        )
+                                            })
                                     })),
                             )
                             .child(Input::new(&self.buff_search_input))
@@ -1480,20 +1721,20 @@ impl OverlayCanvasView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.5))
+                                    .gap(sp(2.5))
                                     .children(matches.into_iter().map(|(name, id, count)| {
                                         let tx = tx_root.clone();
                                         let scope_str = cur_scope.as_str().to_string();
                                         div()
-                                            .px(px(7.0))
-                                            .py(px(3.5))
-                                            .rounded(px(4.0))
+                                            .px(sp(7.0))
+                                            .py(sp(3.5))
+                                            .rounded(sp(4.0))
                                             .cursor_pointer()
                                             .bg(rgba(0xFFFF_FF0E))
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .text_size(px(11.0))
+                                            .text_size(sp(11.5))
                                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 let _ = tx.send_blocking(
@@ -1509,7 +1750,7 @@ impl OverlayCanvasView {
                                             .child(
                                                 div()
                                                     .font_family(MONO_FONT)
-                                                    .text_size(px(10.0))
+                                                    .text_size(sp(10.5))
                                                     .text_color(hud.text_secondary)
                                                     .child(if count > 1 {
                                                         format!("ID {id} (+{})", count - 1)
@@ -1523,8 +1764,8 @@ impl OverlayCanvasView {
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap(px(4.0))
-                                    .pt(px(4.0))
+                                    .gap(sp(4.0))
+                                    .pt(sp(4.0))
                                     .border_t_1()
                                     .border_color(hud.border)
                                     .children(self.buff_live.selection.iter().map(|item| {
@@ -1532,9 +1773,8 @@ impl OverlayCanvasView {
                                         let key = item.key.clone();
                                         let tgt = item.target.clone();
                                         let label = self.display_label_for_item(item);
-                                        hud_pill(format!("{label} ×"), false, hud).on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_, _, cx| {
+                                        hud_pill_scaled(format!("{label} ×"), false, hud, ctl_s)
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 let _ = tx.send_blocking(
                                                     AppCommand::RemoveMonitorTarget {
@@ -1542,8 +1782,7 @@ impl OverlayCanvasView {
                                                         target: tgt.clone(),
                                                     },
                                                 );
-                                            },
-                                        )
+                                            })
                                     })),
                             ),
                     )
@@ -1560,7 +1799,14 @@ impl OverlayCanvasView {
             return None;
         }
 
-        let rect = self.layout.boss_hp;
+        let wl = self.layout.boss_hp;
+        let s = wl.scale;
+        let sp = |v: f32| px(v * s);
+        let ctl_s = s.clamp(0.9, 1.45);
+        let x_px = wl.x_px(self.screen_w);
+        let y_px = wl.y_px(self.screen_h);
+        let w_px = wl.w_px(self.screen_w);
+
         let split = if self.boss_live.has_live_boss {
             self.boss_live.split_mode
         } else {
@@ -1628,12 +1874,12 @@ impl OverlayCanvasView {
         Some(
             div()
                 .absolute()
-                .left(px(rect.x))
-                .top(px(rect.y))
-                .w(px(rect.w))
+                .left(px(x_px))
+                .top(px(y_px))
+                .w(px(w_px))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(sp(3.5))
                 .when(!locked, |el| {
                     el.on_mouse_down(
                         MouseButton::Left,
@@ -1643,26 +1889,27 @@ impl OverlayCanvasView {
                         }),
                     )
                 })
-                // Top Qi Pill + Config-only Marker Controls
+                // Top Qi Pill + Config-only Marker & Scale Controls
                 .child(
                     div()
-                        .h(px(22.0))
-                        .px(px(14.0))
+                        .min_h(sp(24.0))
+                        .px(sp(14.0))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(sp(6.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(4.0 * ctl_s))
                                 .when(!locked && !self.boss_live.has_live_boss, |el| {
                                     el.child(
-                                        hud_pill(
+                                        hud_pill_scaled(
                                             if split { "双血条" } else { "单血条" },
                                             split,
                                             hud,
+                                            ctl_s,
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -1677,21 +1924,29 @@ impl OverlayCanvasView {
                                 .when(!locked && self.boss_live.markers.len() < 16, |el| {
                                     let tx = tx_root.clone();
                                     el.child(
-                                        hud_pill(format!("+标记 {next_preset:.0}%"), false, hud)
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = tx.send_blocking(
-                                                    AppCommand::AddBossMarker(next_preset),
-                                                );
-                                            }),
+                                        hud_pill_scaled(
+                                            format!("+标记 {next_preset:.0}%"),
+                                            false,
+                                            hud,
+                                            ctl_s,
+                                        )
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = tx.send_blocking(AppCommand::AddBossMarker(
+                                                next_preset,
+                                            ));
+                                        }),
                                     )
+                                })
+                                .when(!locked, |el| {
+                                    el.child(self.render_scale_controls(WidgetKind::BossHp, s, cx))
                                 }),
                         )
                         // Center Qi / Exhaustion Pill
                         .child(
                             div()
-                                .px(px(9.0))
-                                .py(px(1.5))
+                                .px(sp(10.0))
+                                .py(sp(2.0))
                                 .rounded(px(999.0))
                                 .bg(hud.bg_panel_deep)
                                 .border_1()
@@ -1701,7 +1956,7 @@ impl OverlayCanvasView {
                                     hud.accent_jade
                                 })
                                 .font_family(MONO_FONT)
-                                .text_size(px(10.5))
+                                .text_size(sp(11.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if self.boss_live.qi_weak {
                                     hud.alert_amber
@@ -1715,7 +1970,7 @@ impl OverlayCanvasView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(3.0))
+                                .gap(px(3.0 * ctl_s))
                                 .when(!locked, |el| {
                                     el.children(self.boss_live.markers.iter().take(5).map(|m| {
                                         let tx_rm = tx_root.clone();
@@ -1728,14 +1983,14 @@ impl OverlayCanvasView {
                                             95.0
                                         };
                                         div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
+                                            .px(px(5.0 * ctl_s))
+                                            .py(px(1.5 * ctl_s))
+                                            .rounded(px(3.0 * ctl_s))
                                             .bg(hud.bg_panel_deep)
                                             .border_1()
                                             .border_color(hud.accent_gold)
                                             .font_family(MONO_FONT)
-                                            .text_size(px(9.5))
+                                            .text_size(px(10.0 * ctl_s))
                                             .text_color(hud.accent_gold)
                                             .cursor_pointer()
                                             .child(format!("{:.0}%", m.percent))
@@ -1761,20 +2016,20 @@ impl OverlayCanvasView {
                 // Main HP Track + Optional Config-mode Left/Right Width Grips
                 .child(
                     div()
-                        .h(px(28.0))
+                        .h(sp(30.0))
                         .w_full()
                         .flex()
                         .items_center()
                         .when(!locked, |row| {
                             row.child(
                                 div()
-                                    .w(px(14.0))
+                                    .w(sp(14.0))
                                     .h_full()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_ew_resize()
-                                    .text_size(px(11.0))
+                                    .text_size(sp(11.5))
                                     .text_color(hud.accent_jade)
                                     .child("⋮")
                                     .on_mouse_down(
@@ -1790,8 +2045,8 @@ impl OverlayCanvasView {
                             div()
                                 .relative()
                                 .flex_1()
-                                .h(px(26.0))
-                                .rounded(px(4.0))
+                                .h(sp(28.0))
+                                .rounded(sp(4.0))
                                 .overflow_hidden()
                                 .bg(hud.bg_panel_deep)
                                 .border_1()
@@ -1818,10 +2073,10 @@ impl OverlayCanvasView {
                                             .absolute()
                                             .top_0()
                                             .bottom_0()
-                                            .left(px(10.0))
+                                            .left(sp(10.0))
                                             .flex()
                                             .items_center()
-                                            .text_size(px(11.5))
+                                            .text_size(sp(12.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(hud.text_primary)
                                             .child(self.boss_live.boss_name.clone()),
@@ -1834,11 +2089,11 @@ impl OverlayCanvasView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .gap(px(8.0))
+                                            .gap(sp(8.0))
                                             .font_family(MONO_FONT)
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
+                                                    .text_size(sp(13.0))
                                                     .font_weight(gpui::FontWeight::BOLD)
                                                     .text_color(if approaching_marker {
                                                         hud.alert_amber
@@ -1850,7 +2105,7 @@ impl OverlayCanvasView {
                                             .when(!exact_hp_text.is_empty(), |d| {
                                                 d.child(
                                                     div()
-                                                        .text_size(px(11.0))
+                                                        .text_size(sp(11.5))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(hud.text_primary)
                                                         .child(format!("({exact_hp_text})")),
@@ -1885,7 +2140,7 @@ impl OverlayCanvasView {
                                             .top_0()
                                             .bottom_0()
                                             .left(gpui::relative(0.5))
-                                            .w(px(2.0))
+                                            .w(sp(2.0))
                                             .bg(hud.accent_gold),
                                     )
                                     .child(
@@ -1895,7 +2150,7 @@ impl OverlayCanvasView {
                                             .flex()
                                             .items_center()
                                             .font_family(MONO_FONT)
-                                            .text_size(px(11.0))
+                                            .text_size(sp(11.5))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(hud.text_primary)
                                             .child(
@@ -1942,7 +2197,7 @@ impl OverlayCanvasView {
                                             .top_0()
                                             .bottom_0()
                                             .left(gpui::relative(pos.clamp(0.0, 1.0)))
-                                            .w(px(2.5))
+                                            .w(sp(2.5))
                                             .bg(color)
                                             .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                                                 cx.stop_propagation();
@@ -1956,13 +2211,13 @@ impl OverlayCanvasView {
                         .when(!locked, |row| {
                             row.child(
                                 div()
-                                    .w(px(14.0))
+                                    .w(sp(14.0))
                                     .h_full()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_ew_resize()
-                                    .text_size(px(11.0))
+                                    .text_size(sp(11.5))
                                     .text_color(hud.accent_jade)
                                     .child("⋮")
                                     .on_mouse_down(
@@ -2022,13 +2277,19 @@ impl Render for OverlayCanvasView {
     }
 }
 
-fn hud_pill(label: impl Into<String>, active: bool, hud: HudTheme) -> gpui::Div {
+fn hud_pill_scaled(
+    label: impl Into<String>,
+    active: bool,
+    hud: HudTheme,
+    scale: f32,
+) -> gpui::Div {
+    let s = scale.clamp(0.8, 1.8);
     div()
-        .px(px(6.5))
-        .py(px(2.0))
-        .rounded(px(4.0))
+        .px(px(6.5 * s))
+        .py(px(2.0 * s))
+        .rounded(px(4.0 * s))
         .cursor_pointer()
-        .text_size(px(10.5))
+        .text_size(px(10.5 * s))
         .bg(if active {
             rgba(0x52C4_B844)
         } else {
@@ -2086,8 +2347,8 @@ fn format_exact_hp(val: f64) -> String {
 fn sample_demo_fight() -> ArchivedFightSnapshot {
     ArchivedFightSnapshot {
         id: "demo".to_string(),
-        title: "观潮客（普通模式）".to_string(),
-        difficulty_mode: "normal".to_string(),
+        title: "观澜使（挑战竞速）".to_string(),
+        difficulty_mode: "challenge".to_string(),
         duration_secs: Some(165.3),
         rdps_status: "estimated".to_string(),
         rows: vec![
@@ -2152,5 +2413,58 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 is_self: false,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_scale_matches_1080p_2k_and_4k_resolutions() {
+        assert!((auto_scale_for_screen(1920.0) - 1.00).abs() < 1e-6);
+        assert!((auto_scale_for_screen(2560.0) - 1.20).abs() < 1e-6);
+        assert!((auto_scale_for_screen(3072.0) - 1.30).abs() < 1e-6);
+        assert!((auto_scale_for_screen(3840.0) - 1.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn widget_scale_adjusts_width_proportionally_and_clamps() {
+        let mut lay = OverlayLayout::default_for_screen(3840.0, 2160.0);
+        assert!((lay.dps.scale - 1.50).abs() < 1e-6);
+        let w_before = lay.dps.w_px(3840.0);
+        lay.dps.adjust_scale(0.10, 3840.0, 380.0, 920.0);
+        assert!((lay.dps.scale - 1.60).abs() < 1e-6);
+        assert!(lay.dps.w_px(3840.0) > w_before);
+        // Independent scaling does not affect buff or boss_hp
+        assert!((lay.buff.scale - 1.50).abs() < 1e-6);
+        assert!((lay.boss_hp.scale - 1.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn migrates_legacy_v1_pixel_layout_to_v2_percentage_layout() {
+        let dir = std::env::temp_dir().join(format!(
+            "yysls_layout_mig_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let legacy = serde_json::json!({
+            "schemaVersion": 1,
+            "dps": { "x": 38.4, "y": 432.0, "w": 468.0 },
+            "buff": { "x": 3400.0, "y": 432.0, "w": 296.0 },
+            "bossHp": { "x": 1620.0, "y": 90.0, "w": 600.0 },
+            "showDps": true,
+            "showBuff": false,
+            "showBossHp": true
+        });
+        fs::write(dir.join("overlay-layout.json"), legacy.to_string()).unwrap();
+        let (loaded, existed) = OverlayLayout::load_or_default(&dir, 3840.0, 2160.0);
+        assert!(existed);
+        assert_eq!(loaded.schema_version, 2);
+        assert!((loaded.dps.x_pct - 0.01).abs() < 1e-3);
+        assert!((loaded.dps.y_pct - 0.20).abs() < 1e-3);
+        assert!((loaded.dps.scale - 1.50).abs() < 1e-6);
+        assert!(!loaded.show_buff);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
