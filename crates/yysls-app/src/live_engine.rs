@@ -23,7 +23,7 @@ use yysls_proto::streams::{
     BuffEvent, DecodedRpcOutput, EncounterEvent, EncounterIdentityContext, MonitorControlEvent,
 };
 use yysls_storage::session_store::{
-    IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, load_capture_locations,
+    IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, portable_logs_dir,
 };
 use yysls_types::ActorId;
 
@@ -243,6 +243,8 @@ impl LiveOverlayEngine {
         let monitor_selection = read_monitor_selection(&data_dir);
         let custom_boss_names = read_custom_boss_names(&data_dir);
         let live_names = seed_cached_names(&data_dir);
+        // Ensure portable `<exe_dir>\logs` exists right away on startup.
+        let _ = portable_logs_dir();
 
         let rdps = SimpleRdpsStream::new(Arc::clone(&domain), None);
 
@@ -424,13 +426,12 @@ impl LiveOverlayEngine {
         }
         self.identity_cache = Some(cache);
 
-        // Create legacy-compatible session directory under primary capture root
-        let roots = load_capture_locations(&self.data_dir)
-            .unwrap_or_else(|_| vec![self.data_dir.join("sessions")]);
+        // Create session directory inside portable `<exe_dir>\logs\` folder
+        let logs_root = portable_logs_dir();
         let stamp = Utc::now()
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
             .replace([':', '.'], "-");
-        let session_dir = roots[0].join(format!("{stamp}-{}", meta.pid));
+        let session_dir = logs_root.join(format!("{stamp}-{}", meta.pid));
         let capture_dir = session_dir.join("capture");
         if fs::create_dir_all(capture_dir.join("battles")).is_ok() {
             let _ = atomic_write_json(

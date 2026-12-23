@@ -20,7 +20,7 @@ pub const IDENTITY_SOURCES: [&str; 5] = [
     "wire.team.players_base.nickname",
 ];
 
-/// Default legacy data directory (`%APPDATA%\YyslsLogs`).
+/// Default legacy data directory (`%APPDATA%\YyslsLogs`) for shared user configs & identity cache.
 pub fn default_data_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         return PathBuf::from(appdata).join("YyslsLogs");
@@ -28,6 +28,49 @@ pub fn default_data_dir() -> PathBuf {
     std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("YyslsLogs")
+}
+
+/// Default portable combat logs directory right inside the program's directory: `<exe_dir>\logs`.
+/// Automatically created if missing; falls back to `%APPDATA%\YyslsLogs\sessions` only if the
+/// executable folder cannot be resolved or created.
+pub fn portable_logs_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let logs_dir = dir.join("logs");
+            if fs::create_dir_all(&logs_dir).is_ok() {
+                return logs_dir;
+            }
+        }
+    }
+    let fallback = default_data_dir().join("sessions");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
+/// Ordered capture roots:
+/// 1. `<exe_dir>\logs` (primary write & scan root right inside the program directory)
+/// 2. Any legacy/custom roots from `<data_dir>\capture-location.json` and `<data_dir>\sessions`
+///    (deduplicated so older recordings remain discoverable in the Uploader Workbench).
+pub fn resolve_session_roots(data_dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if !out
+            .iter()
+            .any(|existing| existing.to_string_lossy().to_ascii_lowercase() == key)
+        {
+            out.push(p);
+        }
+    };
+
+    push_unique(portable_logs_dir());
+    if let Ok(extra) = load_capture_locations(data_dir) {
+        for root in extra {
+            push_unique(root);
+        }
+    }
+    push_unique(data_dir.join("sessions"));
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -495,5 +538,28 @@ impl LedgerWriter {
 impl Drop for LedgerWriter {
     fn drop(&mut self) {
         let _ = self.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_session_roots_prioritizes_portable_logs_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yysls_roots_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let roots = resolve_session_roots(&tmp);
+        assert!(!roots.is_empty());
+        assert_eq!(roots[0], portable_logs_dir());
+        assert!(roots[0].ends_with("logs"));
+        assert!(roots.iter().any(|r| r == &tmp.join("sessions")));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

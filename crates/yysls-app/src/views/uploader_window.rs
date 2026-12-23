@@ -23,7 +23,9 @@ use yysls_storage::battle_selection::{
     inspect_recovered_statistics_battles,
 };
 use yysls_storage::preparser::{ActivityLeadInsConfig, build_parsed_package_from_reader};
-use yysls_storage::session_store::{DiscoveredSession, load_capture_locations, scan_sessions};
+use yysls_storage::session_store::{
+    DiscoveredSession, portable_logs_dir, resolve_session_roots, scan_sessions,
+};
 use yysls_storage::yylogs_pack::{SourceReader, UploadFormatLimits, create_upload_package};
 use yysls_uploader::cache_cleanup::{
     UploaderSettings, cleanup_after_completed_upload, read_uploader_settings,
@@ -140,8 +142,7 @@ impl UploaderWindowView {
             .ok()
             .map(Arc::new);
         let settings = read_uploader_settings(&data_dir);
-        let roots =
-            load_capture_locations(&data_dir).unwrap_or_else(|_| vec![data_dir.join("sessions")]);
+        let roots = resolve_session_roots(&data_dir);
         let sessions = scan_sessions(&roots);
         let npcap_summary = yysls_capture::probe_npcap().summary_line();
 
@@ -280,8 +281,7 @@ impl UploaderWindowView {
     }
 
     fn refresh_sessions(&mut self) {
-        self.roots = load_capture_locations(&self.data_dir)
-            .unwrap_or_else(|_| vec![self.data_dir.join("sessions")]);
+        self.roots = resolve_session_roots(&self.data_dir);
         self.sessions = scan_sessions(&self.roots);
         self.npcap_summary = yysls_capture::probe_npcap().summary_line();
     }
@@ -412,7 +412,7 @@ impl UploaderWindowView {
 
         let selected: Vec<String> = self.selected_fight_paths.iter().cloned().collect();
         let full_session = selected.len() == self.battles.len();
-        let out_dir = self.data_dir.join("packages");
+        let out_dir = portable_logs_dir().join("packages");
         let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
         let ext = if preparse { "parsed.yylogs" } else { "yylogs" };
         let out_file = out_dir.join(format!("{}-{stamp}.{ext}", sess.name));
@@ -658,7 +658,7 @@ impl Render for UploaderWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let logged_in = self.user.is_some();
         let selected_sess = self.selected_session;
-        let data_dir_open = self.data_dir.to_string_lossy().to_string();
+        let logs_dir_open = portable_logs_dir().to_string_lossy().to_string();
 
         div()
             .size_full()
@@ -715,10 +715,10 @@ impl Render for UploaderWindowView {
                                     cx.notify();
                                 }),
                             ))
-                            .child(action_btn("打开数据目录", false).on_mouse_down(
+                            .child(action_btn("打开 logs 目录", false).on_mouse_down(
                                 MouseButton::Left,
                                 move |_, _, _| {
-                                    let _ = shell_execute_open(&data_dir_open, false);
+                                    let _ = shell_execute_open(&logs_dir_open, false);
                                 },
                             )),
                     ),
@@ -952,7 +952,7 @@ impl Render for UploaderWindowView {
                                                             div()
                                                                 .text_size(px(11.5))
                                                                 .text_color(rgb(0x7c8ea2))
-                                                                .child("尚未在 %APPDATA%\\YyslsLogs\\sessions 发现战斗记录"),
+                                                                .child("尚未在程序目录 logs 文件夹发现战斗记录"),
                                                         )
                                                     })
                                                     .children(
