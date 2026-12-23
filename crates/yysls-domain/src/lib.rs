@@ -194,7 +194,7 @@ mod tests {
                 previous_active: Some(false),
                 state_changed: true,
                 space_hash: space,
-                context: ctx,
+                context: ctx.clone(),
             },
             "2026-12-23T08:00:00.000Z",
             1_000_000,
@@ -341,6 +341,52 @@ mod tests {
 
         let xueji = snap.mechanics.iter().find(|m| m.id == "mechanic:xueji").unwrap();
         assert!(xueji.external_given > 0.0);
+
+        // Regression test: BossBattleState(false) closes the encounter, followed 200ms later by
+        // the server's final settlement StatisticRpc. `has_encounter_for(149)` MUST stay true so
+        // callers do not wipe accumulated rDPS with an empty fallback encounter!
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: false,
+                initial: false,
+                previous_active: Some(true),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-23T08:00:02.000Z",
+            1_002_000,
+        );
+        assert!(!stream.has_active_encounter());
+        assert!(stream.has_encounter_for(149));
+        assert!(!stream.has_encounter_for(77));
+
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 15500.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 10500.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-23T08:00:02.200Z",
+            1_002_200,
+            Some(40),
+        );
+        let post_snap = stream.snapshot();
+        assert_eq!(post_snap.status, "estimated");
+        let post_dps = post_snap.actors.iter().find(|a| a.id == dps).unwrap();
+        let post_healer = post_snap.actors.iter().find(|a| a.id == healer).unwrap();
+        assert!(post_dps.external_gain > 0.0);
+        assert!(post_healer.external_given > 0.0);
     }
 
     #[test]

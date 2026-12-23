@@ -840,7 +840,7 @@ impl LiveOverlayEngine {
                         }
                     } else if total_dmg > 0.0
                         && live.npc_no != 0
-                        && !self.rdps.has_active_encounter()
+                        && !self.rdps.has_encounter_for(live.npc_no)
                     {
                         self.rdps
                             .start_fallback_encounter(live.npc_no, obs_iso, obs_ms);

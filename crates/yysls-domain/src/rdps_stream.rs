@@ -618,6 +618,15 @@ impl SimpleRdpsStream {
         self.current.as_ref().is_some_and(|c| c.end_ms.is_none())
     }
 
+    /// True if an encounter already exists for `npc_no` (including one just closed by
+    /// `BossBattleState(false)` so post-kill final settlement `StatisticRpc` packets merge into
+    /// the real encounter instead of wiping accumulated rDPS with an empty fallback).
+    pub fn has_encounter_for(&self, npc_no: i64) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|c| c.npc_no.is_none() || c.npc_no == Some(npc_no))
+    }
+
     /// Fallback live encounter opener when attached mid-instance (no `BossBattleState` seen yet)
     /// or after a statistic counter reset/regression without an intervening `BossBattleState`.
     pub fn start_fallback_encounter(&mut self, npc_no: i64, observed_at: &str, t_ms: i64) {
