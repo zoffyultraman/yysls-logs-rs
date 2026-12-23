@@ -86,7 +86,7 @@ fn main() {
 
     // Uploader mode NEVER starts capture, memory reading, or overlays!
     if is_uploader {
-        run_uploader_only(digest_summary);
+        run_uploader_only(resources_dir, default_data_dir(), digest_summary);
         return;
     }
 
@@ -360,6 +360,8 @@ fn main() {
 
             // 4. Unified event-driven UI loop (zero idle polling)
             let digest_for_uploader = digest_summary.clone();
+            let res_for_uploader = resources_dir.clone();
+            let data_for_uploader = data_dir.clone();
             cx.spawn(async move |cx| {
                 let _keep_tray_alive = tray;
                 let mut capture_service = capture_service;
@@ -506,8 +508,10 @@ fn main() {
                                 }
                                 AppCommand::OpenUploaderWindow => {
                                     let summary = digest_for_uploader.clone();
+                                    let res = res_for_uploader.clone();
+                                    let data = data_for_uploader.clone();
                                     cx.update(|cx| {
-                                        open_uploader_window(cx, summary);
+                                        open_uploader_window(cx, res, data, summary);
                                     });
                                 }
                                 AppCommand::PinSelfActor(aid) => {
@@ -599,17 +603,26 @@ fn main() {
         });
 }
 
-fn run_uploader_only(digest_summary: String) {
+fn run_uploader_only(
+    resources_dir: Option<PathBuf>,
+    data_dir: PathBuf,
+    digest_summary: String,
+) {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
-            open_uploader_window(cx, digest_summary);
+            open_uploader_window(cx, resources_dir, data_dir, digest_summary);
         });
 }
 
-fn open_uploader_window(cx: &mut App, digest_summary: String) {
-    let bounds = Bounds::centered(None, size(px(860.0), px(520.0)), cx);
+fn open_uploader_window(
+    cx: &mut App,
+    resources_dir: Option<PathBuf>,
+    data_dir: PathBuf,
+    digest_summary: String,
+) {
+    let bounds = Bounds::centered(None, size(px(1060.0), px(680.0)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -618,7 +631,9 @@ fn open_uploader_window(cx: &mut App, digest_summary: String) {
             ..Default::default()
         },
         move |window, cx| {
-            let view = cx.new(|_| UploaderWindowView::new(digest_summary));
+            let view = cx.new(|cx| {
+                UploaderWindowView::new(window, cx, resources_dir, data_dir, digest_summary)
+            });
             cx.new(|cx| Root::new(view, window, cx))
         },
     )
