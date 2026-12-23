@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "legacyReplayProfileId": "legacy-preset10012",
+  "byClientSha256": {
+    "2cff32efe14b24ecbde8916bcccd63559379d3ba50dec4e9ca56faf89fc93f42": "legacy-preset10012",
+    "0bbf657adc2d9f959ec1cd938a108593e973f50e9186192a39e327d40056f7b6": "legacy-preset10012",
+    "4483a00721a7b08a21f3cfb666eb6a8858dacf2e3830956be98c569bac746d1b": "cn-20261021-r64304-preset10207",
+    "fe67929ca09a351709ec6a4f317ebac4f9ca7e541360c05383b18c51ce17aab8": "cn-20261021-r64304-preset10207",
+    "c63a12ed2347dd11cd0cda20b64e8a659506c83f20c91026e318487e842e4443": "cn-20261119-r65588-preset10269",
+    "d0e878ef6e2723386789c501b920489ef1cb0446903503f734458dfe47182df5": "cn-20261126-d0e878ef-preset10269",
+    "a4b249786ca01450dacf0bd1f79caaa8245a761762563b81eb488f1125d9cb57": "cn-20261204-r66597-preset10487",
+    "6dd09ae9028d6609da4911cf499d710a5d7fc5cf81e114cb843ce0962618dd9a": "cn-20261212-34ee58-preset10487",
+    "7f1ebcaa53f54756777c14ac36918d776a9425dc98a470a8bbff85cb24bf59a6": "cn-20261212-34ee58-preset10487",
+    "ad5971ea70b4859387c37eadd0cadc81fcf2dadc75759b925033989d0afb6ca3": "cn-20261212-34ee58-preset10487"
+  },
+  "profiles": {
+    "legacy-preset10012": {
+      "count": 10012,
+      "file": "evidence/p1/encounter-retest/index-names.json",
+      "sha256": "b274d7be7fecfdd1fa94532d818c07ccdba1d56d35f2e6bd9845a41fa9f052d6"
+    },
+    "cn-20261021-r64304-preset10207": {
+      "count": 10207,
+      "file": "config/schema-index-cn-20261021-r64304.json",
+      "sha256": "4d3b124cba0fd07edeebb5b6ba67609721b4d71c16cf3341166c7fb9866b4e5d"
+    },
+    "cn-20261106-preset10269": {
+      "count": 10269,
+      "file": "config/schema-index-cn-20261106-10269.json",
+      "sha256": "64f72ae74a2857adfc02df8a5a69e5fbe99cc4076a225d6d53b5e1f3e825fb7a"
+    },
+    "cn-20261119-r65588-preset10269": {
+      "count": 10269,
+      "file": "config/schema-index-cn-20261119-r65588-10269.json",
+      "sha256": "160a8eeb316db987f874823e5d181c9683ea1334a37a917675490cd5c61426a7"
+    },
+    "cn-20261126-d0e878ef-preset10269": {
+      "count": 10269,
+      "file": "config/schema-index-cn-20261126-d0e878ef-10269.json",
+      "sha256": "181d63556f1e99359abd8bf0611f5e4a2d028c6eecf20ca7ef4a5141b2ea8942"
+    },
+    "cn-20261128-df00f6-preset10487": {
+      "count": 10487,
+      "file": "config/schema-index-cn-20261128-df00f6-10487.json",
+      "sha256": "0d5c046e3b3ac812456a2b2845d7c6e48c25171c216c6f9363bf5727df9478c9"
+    },
+    "cn-20261204-r66597-preset10487": {
+      "count": 10487,
+      "file": "config/schema-index-cn-20261204-r66597-10487.json",
+      "sha256": "a542b359b9d70e4865385e5aa35f4ada02c60d28a5ec79537135e9ded2642f05"
+    },
+    "cn-20261212-34ee58-preset10487": {
+      "count": 10487,
+      "file": "config/schema-index-cn-20261212-34ee58-10487.json",
+      "sha256": "45f7976a63cdf001c1c7b5bf6c6042a236b76b936a6f977f69858d80a8b63c2f"
+    }
+  },
+  "byGameDataSha256": {
+    "94a090d784fc4f1d5dd479ee818d024d3da0c1e6889f89a236da94cdb28f09d9": {
+      "fe67929ca09a351709ec6a4f317ebac4f9ca7e541360c05383b18c51ce17aab8": "cn-20261106-preset10269",
+      "4483a00721a7b08a21f3cfb666eb6a8858dacf2e3830956be98c569bac746d1b": "cn-20261106-preset10269",
+      "c63a12ed2347dd11cd0cda20b64e8a659506c83f20c91026e318487e842e4443": "cn-20261119-r65588-preset10269",
+      "d0e878ef6e2723386789c501b920489ef1cb0446903503f734458dfe47182df5": "cn-20261126-d0e878ef-preset10269"
+    },
+    "df00f6a4d7933baee1b38e6fb72427e2fa583d43999ca0325fd555eb96d70053": {
+      "d0e878ef6e2723386789c501b920489ef1cb0446903503f734458dfe47182df5": "cn-20261128-df00f6-preset10487",
+      "a4b249786ca01450dacf0bd1f79caaa8245a761762563b81eb488f1125d9cb57": "cn-20261204-r66597-preset10487"
+    },
+    "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2": {
+      "6dd09ae9028d6609da4911cf499d710a5d7fc5cf81e114cb843ce0962618dd9a": "cn-20261212-34ee58-preset10487",
+      "a4b249786ca01450dacf0bd1f79caaa8245a761762563b81eb488f1125d9cb57": "cn-20261212-34ee58-preset10487",
+      "7f1ebcaa53f54756777c14ac36918d776a9425dc98a470a8bbff85cb24bf59a6": "cn-20261212-34ee58-preset10487",
+      "ad5971ea70b4859387c37eadd0cadc81fcf2dadc75759b925033989d0afb6ca3": "cn-20261212-34ee58-preset10487"
+    }
+  }
+}

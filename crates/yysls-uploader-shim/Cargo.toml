@@ -1,0 +1,9 @@
+[package]
+name = "yysls-uploader-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yylogs-uploader"
+path = "src/main.rs"

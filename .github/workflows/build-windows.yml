@@ -1,0 +1,64 @@
+name: Build Windows (Rust + GPUI)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Disable Git autocrlf to protect byte-exact JSON hashes
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & config SHA-256 integrity tests
+        shell: pwsh
+        run: cargo test --workspace --target x86_64-pc-windows-msvc
+
+      - name: Build release binaries
+        shell: pwsh
+        run: cargo build --release --workspace --target x86_64-pc-windows-msvc
+
+      - name: Assemble portable Windows x64 zip
+        shell: pwsh
+        run: |
+          $out = "dist/yysls-logs-rs-win-x64"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/yysls-logs.exe" "$out/yysls-logs.exe"
+          Copy-Item "target/x86_64-pc-windows-msvc/release/yylogs-uploader.exe" "$out/yylogs上传器.exe"
+          Copy-Item "resources" "$out/resources" -Recurse -Force
+          Copy-Item "theme.example.json" "$out/theme.json" -Force
+          Copy-Item "README.md" "$out/README.md" -Force
+
+          $mainSize = [math]::Round((Get-Item "$out/yysls-logs.exe").Length / 1MB, 2)
+          $shimSize = [math]::Round((Get-Item "$out/yylogs上传器.exe").Length / 1KB, 1)
+          Write-Host "Built yysls-logs.exe: ${mainSize} MB | yylogs上传器.exe: ${shimSize} KB"
+
+          Compress-Archive -Path "$out/*" -DestinationPath "dist/yysls-logs-rs-win-x64.zip" -Force
+          $zipSize = [math]::Round((Get-Item "dist/yysls-logs-rs-win-x64.zip").Length / 1MB, 2)
+          Write-Host "Packaged dist/yysls-logs-rs-win-x64.zip: ${zipSize} MB"
+
+      - name: Upload portable Windows zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yysls-logs-rs-win-x64
+          path: dist/yysls-logs-rs-win-x64.zip
+          retention-days: 30

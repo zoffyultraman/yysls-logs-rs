@@ -1,0 +1,12 @@
+# Preserve exact byte digests for upstream YyslsLogs config/schema/evidence files (policySha256 & descriptor verification)
+resources/config/** -text
+resources/evidence/** -text
+*.bin binary
+*.ico binary
+*.png binary
+*.json text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf

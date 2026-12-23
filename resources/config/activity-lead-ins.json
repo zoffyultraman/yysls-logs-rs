@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "hitWindowMs": 1000,
+  "rules": [
+    {"id": "modao-heavy", "buffNo": 431000, "sourceSkillId": 20401004, "hitSkillIds": [20401004]},
+    {"id": "modao-heavy-alt", "buffNo": 431000, "sourceSkillId": 20402002, "hitSkillIds": [20402002]},
+    {"id": "sword-heavy", "buffNo": 431000, "sourceSkillId": 20201006, "hitSkillIds": [20201006]},
+    {"id": "hengdao-light", "buffNo": 431000, "sourceSkillId": 20801001, "hitSkillIds": [20801001]},
+    {"id": "drum-light", "buffNo": 431000, "sourceSkillId": 21001001, "hitSkillIds": [21001001]},
+    {"id": "umbrella-heavy", "buffNo": 431000, "sourceSkillId": 20601005, "hitSkillIds": [20601005]},
+    {"id": "spear-heavy", "buffNo": 431000, "sourceSkillId": 20103005, "hitSkillIds": [20103005]}
+  ]
+}

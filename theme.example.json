@@ -1,0 +1,10 @@
+{
+  "font_family": "Microsoft YaHei UI",
+  "dps_bg": "#0d1117cc",
+  "dps_header": "#161b22e6",
+  "dps_row_height": 26.0,
+  "school_bar_alpha": 0.42,
+  "buff_bg": "#11151cd8",
+  "boss_hp_real": "#c93b3b",
+  "boss_hp_fake": "#3b82c9"
+}

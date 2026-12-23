@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1,
+  "baseUrl": "https://yylogs.dreemurr.net/api/decoder-profiles/",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAUNsDIDsZjw6GP/vnmFGZzQVemOorlGUdbCJTc1qYSBI=\n-----END PUBLIC KEY-----\n"
+}

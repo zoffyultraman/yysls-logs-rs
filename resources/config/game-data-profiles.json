@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "yysls-game-data-profiles-20261106-v1",
+  "basis": "Exact SHA-256 of the selected installation's LocalData/Patch/HD/v2/MANIFEST; executable and property schema alone do not distinguish this data update",
+  "legacyWithoutMarker": "preserve-existing-policy",
+  "versionedRuleIds": [
+    "10245461"
+  ],
+  "profiles": {
+    "94a090d784fc4f1d5dd479ee818d024d3da0c1e6889f89a236da94cdb28f09d9": {
+      "id": "cn-hd-20261106",
+      "evidence": "outputs/client-update-040-20261106/tables/buff-rows.json",
+      "ruleOverrides": {
+        "10245461": {
+          "defensePerStack": 0.1
+        }
+      }
+    },
+    "df00f6a4d7933baee1b38e6fb72427e2fa583d43999ca0325fd555eb96d70053": {
+      "id": "cn-hd-20261128",
+      "evidence": "outputs/hd-df00f6-adaptation-20261128/tables/adaptation-proposal.json",
+      "ruleOverrides": {
+        "10245461": {
+          "defensePerStack": 0.1
+        }
+      }
+    },
+    "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2": {
+      "id": "cn-hd-20261212",
+      "evidence": "outputs/collector054-20261212/hd/adaptation-proposal.json",
+      "ruleOverrides": {
+        "10245461": {
+          "defensePerStack": 0.1
+        }
+      }
+    }
+  },
+  "calcpointClasses": {
+    "720021022001": {
+      "preset": 10487,
+      "byManifest": {
+        "df00f6a4d7933baee1b38e6fb72427e2fa583d43999ca0325fd555eb96d70053": 0,
+        "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2": 109
+      }
+    }
+  }
+}

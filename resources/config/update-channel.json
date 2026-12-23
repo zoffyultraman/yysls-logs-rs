@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "manifestUrl": "https://yylogs.dreemurr.net/api/client-updates/manifest.json",
+  "blobsBaseUrl": "https://yylogs.dreemurr.net/api/client-updates/blobs/",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAUNsDIDsZjw6GP/vnmFGZzQVemOorlGUdbCJTc1qYSBI=\n-----END PUBLIC KEY-----\n",
+  "checkIntervalMs": 1800000
+}

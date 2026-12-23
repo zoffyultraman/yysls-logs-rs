@@ -1,0 +1,373 @@
+{
+  "schemaVersion": 1,
+  "legacyPolicy": "Null schemaVersion describes an existing unversioned document; preserve original bytes and hashes. New configuration must declare schemaVersion.",
+  "entries": {
+    "yanyun-logs/config/activity.json": {
+      "domain": "analyzer-activity",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "hitWindowMs": "number",
+        "rules": "array"
+      }
+    },
+    "yanyun-logs/web/mechanic-presentation.json": {
+      "domain": "analyzer-presentation",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "actors": "object",
+        "buffs": "object"
+      }
+    },
+    "yanyun-logs/config/cloud.json": {
+      "domain": "online-service",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "inviteLimit": "number",
+        "inviteDays": "number",
+        "sessionDays": "number",
+        "uploadBytes": "number",
+        "accountBytes": "number",
+        "storageBytes": "number",
+        "reserveDiskBytes": "number",
+        "userUploads": "number",
+        "globalUploads": "number",
+        "uploadHours": "number",
+        "workerTimeoutMs": "number",
+        "workerQueue": "number",
+        "rateWindowMs": "number",
+        "loginAttempts": "number",
+        "registerAttempts": "number",
+        "inviteAttempts": "number",
+        "backupKeep": "number",
+        "expandedUploadBytes": "number",
+        "chunkBytes": "number"
+      }
+    },
+    "config/attribution-baselines.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "activeProfileId": "string",
+        "profiles": "object"
+      }
+    },
+    "config/attack-source-weights.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "basis": "string",
+        "byLiupai": "object"
+      }
+    },
+    "config/client-build.json": {
+      "domain": "client",
+      "schemaVersion": null,
+      "required": {
+        "id": "string",
+        "imageSha256": "string",
+        "stateOffsets": "object",
+        "profiles": "array"
+      }
+    },
+    "config/kungfu-attribute-channels.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "basis": "string",
+        "byLiupai": "object",
+        "byKungfu": "object",
+        "bySkill": "object",
+        "byCalcpoint": "object",
+        "placeholderKungfuIds": "array"
+      }
+    },
+    "config/overlay-schools.json": {
+      "domain": "presentation",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "basis": "string",
+        "schools": "object",
+        "skills": "object"
+      }
+    },
+    "config/personal-buff-baselines.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "rules": "object",
+        "calcpointFields": "array",
+        "calcpoints": "object"
+      }
+    },
+    "config/rd-damage-composition.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "basis": "string",
+        "workbook": "string",
+        "workbookSha256": "string",
+        "byLiupai": "object"
+      }
+    },
+    "config/rdps-simple-v1.json": {
+      "domain": "attribution",
+      "schemaVersion": null,
+      "required": {
+        "id": "string",
+        "enabled": "boolean",
+        "label": "string",
+        "resource": "string",
+        "defenseModel": "string",
+        "defenseDamageGainPerPoint": "number",
+        "timingModel": "string",
+        "unobservedDamagePolicy": "string",
+        "allocationPolicy": "string",
+        "rules": "object",
+        "gapReconstruction": "object",
+        "personalBuffBaseline": "object",
+        "kungfuAttributeChannels": "object",
+        "damageComposition": "object",
+        "attackSourceWeights": "object",
+        "fixedEncounterSchool": "object"
+      }
+    },
+    "config/schema-index-cn-20261021-r64304.json": {
+      "domain": "client",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "count": "number",
+        "clientBuildSha256": "string",
+        "rows": "array"
+      }
+    },
+    "config/schema-profiles.json": {
+      "domain": "client",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "legacyReplayProfileId": "string",
+        "byClientSha256": "object",
+        "profiles": "object"
+      }
+    },
+    "yanyun-logs/config/encounters.json": {
+      "domain": "analysis",
+      "schemaVersion": null,
+      "required": {
+        "encounters": "array"
+      }
+    },
+    "yanyun-logs/config/fight-outcomes.json": {
+      "domain": "analysis",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "confirmations": "array"
+      }
+    },
+    "yanyun-logs/config/sources.json": {
+      "domain": "analysis",
+      "schemaVersion": null,
+      "required": {
+        "extraCaptures": "array"
+      }
+    },
+    "config/distributions.json": {
+      "domain": "platform",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "desktop": "object",
+        "analyzer": "object"
+      }
+    },
+    "config/platform-scripts.json": {
+      "domain": "platform",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "scripts": "object"
+      }
+    },
+    "config/runtime-io.json": {
+      "domain": "storage",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "rawReadChunkBytes": "number",
+        "rawLineLimitBytes": "number",
+        "pumpBudgetMs": "number",
+        "pumpIntervalMs": "number",
+        "maxPendingProto": "number",
+        "ledgerFlushIntervalMs": "number",
+        "ledgerFlushBytes": "number"
+      }
+    },
+    "config/worker-protocol.json": {
+      "domain": "parsing",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "maxBatchJobs": "number",
+        "maxBatchBytes": "number"
+      }
+    },
+    "config/overlay-buffs.json": {
+      "domain": "presentation",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "slots": "array",
+        "buffs": "object"
+      }
+    },
+    "deploy/cloud/cloud-small-server.json": {
+      "domain": "online-service",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "inviteLimit": "number",
+        "inviteDays": "number",
+        "sessionDays": "number",
+        "uploadBytes": "number",
+        "accountBytes": "number",
+        "storageBytes": "number",
+        "reserveDiskBytes": "number",
+        "userUploads": "number",
+        "globalUploads": "number",
+        "uploadHours": "number",
+        "workerTimeoutMs": "number",
+        "workerQueue": "number",
+        "rateWindowMs": "number",
+        "loginAttempts": "number",
+        "registerAttempts": "number",
+        "inviteAttempts": "number",
+        "backupKeep": "number",
+        "expandedUploadBytes": "number",
+        "chunkBytes": "number"
+      }
+    },
+    "package-generator/upload-client.json": {
+      "domain": "desktop-upload",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "origin": "string",
+        "concurrency": "number",
+        "attempts": "number",
+        "requestTimeoutMs": "number",
+        "pollMs": "number"
+      }
+    },
+    "config/game-data-profiles.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "profiles": "object",
+        "versionedRuleIds": "array",
+        "legacyWithoutMarker": "string"
+      }
+    },
+    "yanyun-logs/web/school-presentation.json": {
+      "domain": "analyzer-presentation",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "byName": "object",
+        "kungfuColors": "object"
+      }
+    },
+    "config/encounter-display-names.json": {
+      "domain": "encounter-presentation",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "legacyWithoutMarker": "string",
+        "profiles": "object",
+        "splitHp": "array",
+        "bossQi": "object"
+      }
+    },
+    "config/schema-index-cn-20261106-10269.json": {
+      "domain": "client",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "count": "number",
+        "clientBuildSha256": "string",
+        "rows": "array"
+      }
+    },
+    "config/upload-format.json": {
+      "domain": "upload-format",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "expandedFileBytes": "number",
+        "jsonBytes": "number",
+        "jsonlLineBytes": "number",
+        "expandedPackageBytes": "number",
+        "manifestBytes": "number",
+        "fileCount": "number"
+      }
+    },
+    "config/schema-index-cn-20261128-df00f6-10487.json": {
+      "domain": "client",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "count": "number",
+        "clientBuildSha256": "string",
+        "gameDataSha256": "string",
+        "rows": "array"
+      }
+    },
+    "config/activity-lead-ins.json": {
+      "domain": "analyzer-activity",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "hitWindowMs": "number",
+        "rules": "array"
+      }
+    },
+    "config/update-channel.json": {
+      "domain": "client-update",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "manifestUrl": "string",
+        "blobsBaseUrl": "string",
+        "publicKey": "string",
+        "checkIntervalMs": "number"
+      }
+    },
+    "config/schema-index-cn-20261212-34ee58-10487.json": {
+      "domain": "client",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "count": "number",
+        "clientBuildSha256": "string",
+        "gameDataSha256": "string",
+        "rows": "array"
+      }
+    }
+  }
+}
