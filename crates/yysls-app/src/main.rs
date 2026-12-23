@@ -18,8 +18,9 @@ use crate::updater::{
 use crate::views::overlay_canvas::{OverlayCanvasView, OverlayLayout};
 use crate::views::uploader_window::UploaderWindowView;
 use crate::win32_overlay::{
-    NPCAP_DOWNLOAD_URL, SingleInstanceGuard, Win32OverlayHandle, attach_fullscreen_overlay,
-    open_url_in_browser, prompt_install_npcap_async,
+    CombatHotZone, ForegroundGameCache, NPCAP_DOWNLOAD_URL, SharedCombatHotZone,
+    SingleInstanceGuard, Win32OverlayHandle, attach_fullscreen_overlay, open_url_in_browser,
+    prompt_install_npcap_async,
 };
 use chrono::Utc;
 use gpui::prelude::*;
@@ -273,10 +274,17 @@ fn main() {
             let canvas_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
             let canvas_view_cell: Rc<RefCell<Option<Entity<OverlayCanvasView>>>> =
                 Rc::new(RefCell::new(None));
+            let shared_hotzone: SharedCombatHotZone =
+                Arc::new(std::sync::Mutex::new(CombatHotZone::default()));
+            let shared_handle_for_watch: Arc<std::sync::Mutex<Option<Win32OverlayHandle>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let locked_flag = Arc::new(AtomicBool::new(initial_locked));
 
             // 1. Open SINGLE full-screen transparent overlay canvas window
             let canvas_handle_win = Rc::clone(&canvas_handle);
+            let shared_handle_win = Arc::clone(&shared_handle_for_watch);
             let canvas_view_win = Rc::clone(&canvas_view_cell);
+            let hotzone_win = Arc::clone(&shared_hotzone);
             let data_dir_win = data_dir.clone();
             let layout_win = initial_layout.clone();
             let theme_win = theme.clone();
@@ -316,6 +324,7 @@ fn main() {
                             buff_cat_win,
                             initial_buff_snap,
                             initial_boss_snap,
+                            hotzone_win,
                             cmd_tx_win,
                         )
                     });
@@ -324,6 +333,9 @@ fn main() {
                     {
                         if initial_locked {
                             h.show_no_activate();
+                        }
+                        if let Ok(mut slot) = shared_handle_win.lock() {
+                            *slot = Some(h.clone());
                         }
                         *canvas_handle_win.borrow_mut() = Some(h);
                     }
@@ -334,6 +346,60 @@ fn main() {
                 },
             )
             .detach();
+
+            // Lightweight Combat Mode hot-zone watcher (ONLY unlocks clicks on the small Boss
+            // Title switcher pill & its open dropdown when cursor is visible over yysls.exe).
+            {
+                let hz_watch = Arc::clone(&shared_hotzone);
+                let handle_watch = Arc::clone(&shared_handle_for_watch);
+                let locked_watch = Arc::clone(&locked_flag);
+                let stop_watch = Arc::clone(&shutdown_flag);
+                let cmd_tx_watch = cmd_tx.clone();
+                std::thread::Builder::new()
+                    .name("yysls-hotzone-watch".into())
+                    .spawn(move || {
+                        let mut fg_cache = ForegroundGameCache::default();
+                        let mut last_interactive = false;
+                        let mut close_sent = false;
+                        while !stop_watch.load(Ordering::Relaxed) {
+                            if !locked_watch.load(Ordering::Relaxed) {
+                                last_interactive = false;
+                                close_sent = false;
+                                std::thread::sleep(Duration::from_millis(200));
+                                continue;
+                            }
+                            let hz = hz_watch.lock().map(|g| *g).unwrap_or_default();
+                            if hz.title_rect.is_none() && hz.dropdown_rect.is_none() {
+                                if last_interactive {
+                                    last_interactive = false;
+                                    let _ = cmd_tx_watch
+                                        .send_blocking(AppCommand::SetCombatHotZoneInteractive(false));
+                                }
+                                close_sent = false;
+                                std::thread::sleep(Duration::from_millis(200));
+                                continue;
+                            }
+                            let handle_opt = handle_watch.lock().ok().and_then(|g| g.clone());
+                            if let Some(handle) = handle_opt {
+                                let res = handle.poll_combat_hotzone(&hz, &mut fg_cache);
+                                if res.want_interactive != last_interactive {
+                                    last_interactive = res.want_interactive;
+                                    let _ = cmd_tx_watch.send_blocking(
+                                        AppCommand::SetCombatHotZoneInteractive(last_interactive),
+                                    );
+                                }
+                                if res.close_dropdown && !close_sent {
+                                    close_sent = true;
+                                    let _ = cmd_tx_watch.send_blocking(AppCommand::CloseFightMenu);
+                                } else if hz.dropdown_rect.is_none() {
+                                    close_sent = false;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                    })
+                    .ok();
+            }
 
             // 2. System Tray & Global Hotkeys (`Alt+L`, `Ctrl+Shift+F8/F9/F10`)
             let tray = TrayAndHotkeys::init(
@@ -454,7 +520,9 @@ fn main() {
                             }
                         }
                         UiLoopMsg::Command(cmd) => {
-                            log_line(&format!("Command received: {cmd:?}"));
+                            if !matches!(cmd, AppCommand::SetCombatHotZoneInteractive(_)) {
+                                log_line(&format!("Command received: {cmd:?}"));
+                            }
                             match cmd {
                                 AppCommand::ToggleCanvasVisible => {
                                     if let Some(h) = canvas_handle.borrow().as_ref() {
@@ -467,6 +535,7 @@ fn main() {
                                 }
                                 AppCommand::ToggleLock => {
                                     locked = !locked;
+                                    locked_flag.store(locked, Ordering::Relaxed);
                                     if let Some(h) = canvas_handle.borrow().as_ref() {
                                         h.set_click_through(locked, click_mode);
                                     }
@@ -476,6 +545,20 @@ fn main() {
                                     if let Some(cv) = canvas_view_cell.borrow().clone() {
                                         cx.update(|cx| {
                                             cv.update(cx, |v, cx| v.set_locked(locked, cx));
+                                        });
+                                    }
+                                }
+                                AppCommand::SetCombatHotZoneInteractive(interactive) => {
+                                    if locked {
+                                        if let Some(h) = canvas_handle.borrow().as_ref() {
+                                            h.set_combat_hotzone_interactive(interactive);
+                                        }
+                                    }
+                                }
+                                AppCommand::CloseFightMenu => {
+                                    if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                        cx.update(|cx| {
+                                            cv.update(cx, |v, cx| v.close_fight_menu(cx));
                                         });
                                     }
                                 }

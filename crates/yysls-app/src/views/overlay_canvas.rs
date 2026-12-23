@@ -17,6 +17,7 @@ use crate::live_engine::{
 use crate::tray_hotkeys::{AppCommand, WidgetKind};
 use crate::updater::{CURRENT_VERSION, UpdateUiState};
 use crate::views::{HudTheme, rgb_alpha};
+use crate::win32_overlay::{CombatHotZone, LogicalRect, SharedCombatHotZone};
 use async_channel::Sender;
 use gpui::prelude::*;
 use gpui::{
@@ -173,6 +174,83 @@ fn format_marker_pct(pct: f32) -> String {
     } else {
         format!("{pct:.1}%")
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FightMenuItem {
+    /// `None` = live / latest fight; `Some(i)` = `history[i]`.
+    pub selection: Option<usize>,
+    pub badge: String,
+    pub title: String,
+    pub duration: String,
+    pub is_active: bool,
+}
+
+/// Build a clean, deduplicated newest-first fight list for the DPS header switcher dropdown.
+pub fn build_fight_menu_items(
+    current: Option<&ArchivedFightSnapshot>,
+    history: &[ArchivedFightSnapshot],
+    selected_history_idx: Option<usize>,
+) -> Vec<FightMenuItem> {
+    let mut items = Vec::new();
+    let cur_id = current.map(|c| c.id.as_str());
+    let last_hist_idx = history.len().checked_sub(1);
+    let cur_matches_last_hist = current
+        .zip(last_hist_idx.and_then(|i| history.get(i)))
+        .is_some_and(|(c, h)| c.id == h.id);
+
+    if let Some(cur) = current {
+        let is_active = selected_history_idx.is_none()
+            || (cur_matches_last_hist && selected_history_idx == last_hist_idx);
+        items.push(FightMenuItem {
+            selection: None,
+            badge: if cur_matches_last_hist {
+                "最新".to_string()
+            } else {
+                "当前".to_string()
+            },
+            title: cur.title.clone(),
+            duration: cur
+                .duration_secs
+                .map(format_duration)
+                .unwrap_or_else(|| "时长待结算".to_string()),
+            is_active,
+        });
+    }
+
+    for (idx, f) in history.iter().enumerate().rev() {
+        if cur_id == Some(f.id.as_str()) {
+            continue;
+        }
+        let is_latest_fallback = current.is_none() && last_hist_idx == Some(idx);
+        let is_active =
+            selected_history_idx == Some(idx) || (is_latest_fallback && selected_history_idx.is_none());
+        items.push(FightMenuItem {
+            selection: if is_latest_fallback { None } else { Some(idx) },
+            badge: if is_latest_fallback {
+                "最新".to_string()
+            } else {
+                format!("#{}", idx + 1)
+            },
+            title: f.title.clone(),
+            duration: f
+                .duration_secs
+                .map(format_duration)
+                .unwrap_or_else(|| "时长待结算".to_string()),
+            is_active,
+        });
+    }
+    items
+}
+
+/// Right-click quick-cycle helper: advances to the next fight in the menu (wrapping to newest).
+pub fn next_cycled_fight_selection(items: &[FightMenuItem]) -> Option<usize> {
+    if items.len() <= 1 {
+        return items.first().and_then(|it| it.selection);
+    }
+    let cur_pos = items.iter().position(|it| it.is_active).unwrap_or(0);
+    let next_pos = (cur_pos + 1) % items.len();
+    items[next_pos].selection
 }
 
 /// Compute a comfortable initial UI scale based on GPUI logical screen width:
@@ -520,6 +598,8 @@ pub struct OverlayCanvasView {
     privacy_mask: bool,
     demo_mode: bool,
     selected_history_idx: Option<usize>,
+    fight_menu_open: bool,
+    combat_hotzone: SharedCombatHotZone,
     dps_live: DpsUiSnapshot,
     demo_fight: ArchivedFightSnapshot,
 
@@ -553,6 +633,7 @@ impl OverlayCanvasView {
         buff_catalog: Arc<MonitorBuffCatalog>,
         initial_buff: BuffUiSnapshot,
         initial_boss: BossHpUiSnapshot,
+        combat_hotzone: SharedCombatHotZone,
         cmd_tx: Sender<AppCommand>,
     ) -> Self {
         let buff_search_input = cx.new(|cx| {
@@ -586,6 +667,8 @@ impl OverlayCanvasView {
             privacy_mask: false,
             demo_mode: false,
             selected_history_idx: None,
+            fight_menu_open: false,
+            combat_hotzone,
             dps_live: DpsUiSnapshot {
                 status_label: "等待游戏启动".to_string(),
                 status_detail: "启动《燕云十六声》并进入角色后自动采集".to_string(),
@@ -607,6 +690,7 @@ impl OverlayCanvasView {
 
     pub fn set_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
         self.locked = locked;
+        self.fight_menu_open = false;
         if locked {
             self.active_drag = None;
             self.active_marker_drag = None;
@@ -614,6 +698,13 @@ impl OverlayCanvasView {
             self.layout.save(&self.data_dir);
         }
         cx.notify();
+    }
+
+    pub fn close_fight_menu(&mut self, cx: &mut Context<Self>) {
+        if self.fight_menu_open {
+            self.fight_menu_open = false;
+            cx.notify();
+        }
     }
 
     pub fn set_theme(&mut self, theme: OverlayTheme, cx: &mut Context<Self>) {
@@ -1280,13 +1371,90 @@ impl OverlayCanvasView {
                                         .child("⋮⋮"),
                                 )
                             })
-                            .child(div().w(sp(7.0)).h(sp(7.0)).rounded(sp(4.0)).bg(dot_color))
+                            // Clickable Boss Title Pill (Red-box area):
+                            // Left-click toggles fight history switcher dropdown;
+                            // Right-click quick-cycles through saved pulls!
                             .child(
                                 div()
-                                    .text_size(sp(12.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(hud.accent_gold)
-                                    .child(header_title),
+                                    .px(sp(6.0))
+                                    .py(sp(2.0))
+                                    .rounded(sp(4.0))
+                                    .cursor_pointer()
+                                    .bg(if self.fight_menu_open {
+                                        rgba(0xE8C4_7C28)
+                                    } else {
+                                        rgba(0xFFFF_FF08)
+                                    })
+                                    .border_1()
+                                    .border_color(if self.fight_menu_open {
+                                        hud.accent_gold
+                                    } else {
+                                        rgba(0xFFFF_FF14)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(sp(5.5))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if !this.demo_mode
+                                                && (this.dps_live.current.is_some()
+                                                    || !this.dps_live.history.is_empty())
+                                            {
+                                                this.fight_menu_open = !this.fight_menu_open;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if !this.demo_mode {
+                                                let items = build_fight_menu_items(
+                                                    this.dps_live.current.as_ref(),
+                                                    &this.dps_live.history,
+                                                    this.selected_history_idx,
+                                                );
+                                                if items.len() > 1 {
+                                                    this.selected_history_idx =
+                                                        next_cycled_fight_selection(&items);
+                                                    this.fight_menu_open = false;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        div().w(sp(7.0)).h(sp(7.0)).rounded(sp(4.0)).bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(sp(12.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(hud.accent_gold)
+                                            .child(header_title),
+                                    )
+                                    .when(active_fight.is_some() && !demo_mode, |pill| {
+                                        pill.child(
+                                            div()
+                                                .text_size(sp(10.0))
+                                                .text_color(if self.fight_menu_open {
+                                                    hud.accent_gold
+                                                } else {
+                                                    hud.text_secondary
+                                                })
+                                                .child(if self.fight_menu_open {
+                                                    "▴"
+                                                } else {
+                                                    "▾"
+                                                }),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -2685,12 +2853,214 @@ impl OverlayCanvasView {
                 }),
         )
     }
+    fn compute_combat_hotzone(&self) -> CombatHotZone {
+        if !self.layout.show_dps || self.demo_mode {
+            return CombatHotZone::default();
+        }
+        let has_fight = self.dps_live.current.is_some() || !self.dps_live.history.is_empty();
+        if !has_fight {
+            return CombatHotZone::default();
+        }
+
+        let wl = self.layout.dps;
+        let s = wl.scale;
+        let x_px = wl.x_px(self.screen_w);
+        let y_px = wl.y_px(self.screen_h);
+        let w_px = wl.w_px(self.screen_w);
+        let header_h = 32.0 * s;
+
+        let active_title_len = self
+            .selected_history_idx
+            .and_then(|i| self.dps_live.history.get(i))
+            .or(self.dps_live.current.as_ref())
+            .or_else(|| self.dps_live.history.last())
+            .map(|f| f.title.chars().count())
+            .unwrap_or(6);
+        let est_title_w = ((active_title_len as f32) * (13.0 * s) + 56.0 * s)
+            .clamp((130.0 * s).min(w_px * 0.72), (w_px * 0.74).max(130.0 * s));
+
+        let title_rect = Some(LogicalRect {
+            left: x_px,
+            top: y_px,
+            right: x_px + est_title_w,
+            bottom: y_px + header_h + 2.0 * s,
+        });
+
+        let dropdown_rect = if self.fight_menu_open {
+            let items = build_fight_menu_items(
+                self.dps_live.current.as_ref(),
+                &self.dps_live.history,
+                self.selected_history_idx,
+            );
+            let shown = items.len().clamp(1, 12);
+            let dropdown_w = (w_px * 0.88).clamp((240.0 * s).min(w_px), w_px);
+            let extra_hint = if items.len() <= 1 { 26.0 * s } else { 0.0 };
+            let dropdown_h = (shown as f32) * (31.0 * s) + 16.0 * s + extra_hint;
+            Some(LogicalRect {
+                left: x_px,
+                top: y_px + header_h - 2.0,
+                right: x_px + dropdown_w,
+                bottom: y_px + header_h + dropdown_h + 6.0 * s,
+            })
+        } else {
+            None
+        };
+
+        CombatHotZone {
+            title_rect,
+            dropdown_rect,
+        }
+    }
+
+    fn render_fight_menu_dropdown(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if !self.fight_menu_open || !self.layout.show_dps || self.demo_mode {
+            return None;
+        }
+        let items = build_fight_menu_items(
+            self.dps_live.current.as_ref(),
+            &self.dps_live.history,
+            self.selected_history_idx,
+        );
+        if items.is_empty() {
+            return None;
+        }
+
+        let hud = self.hud;
+        let wl = self.layout.dps;
+        let s = wl.scale;
+        let sp = |v: f32| px(v * s);
+        let x_px = wl.x_px(self.screen_w);
+        let y_px = wl.y_px(self.screen_h);
+        let w_px = wl.w_px(self.screen_w);
+        let dropdown_w = (w_px * 0.88).clamp((240.0 * s).min(w_px), w_px);
+        let single_only = items.len() <= 1;
+
+        Some(
+            div()
+                .absolute()
+                .left(px(x_px))
+                .top(px(y_px + 31.0 * s))
+                .w(px(dropdown_w))
+                .p(sp(5.0))
+                .rounded(sp(6.0))
+                .bg(hud.bg_panel_deep)
+                .border_1()
+                .border_color(hud.accent_gold)
+                .flex()
+                .flex_col()
+                .gap(sp(2.5))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .children(items.into_iter().take(12).map(|item| {
+                    let target_sel = item.selection;
+                    let active = item.is_active;
+                    div()
+                        .h(sp(28.0))
+                        .px(sp(7.0))
+                        .rounded(sp(4.0))
+                        .cursor_pointer()
+                        .bg(if active {
+                            rgba(0xE8C4_7C28)
+                        } else {
+                            rgba(0xFFFF_FF08)
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            hud.accent_gold
+                        } else {
+                            rgba(0xFFFF_FF10)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(sp(6.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.selected_history_idx = target_sel;
+                                this.fight_menu_open = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(sp(6.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .px(sp(4.5))
+                                        .py(sp(1.0))
+                                        .rounded(sp(3.0))
+                                        .bg(if active {
+                                            rgba(0xE8C4_7C38)
+                                        } else {
+                                            rgba(0x52C4_B828)
+                                        })
+                                        .font_family(MONO_FONT)
+                                        .text_size(sp(10.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(if active {
+                                            hud.accent_gold
+                                        } else {
+                                            hud.accent_jade
+                                        })
+                                        .child(item.badge),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(sp(11.5))
+                                        .font_weight(if active {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active {
+                                            hud.accent_gold
+                                        } else {
+                                            hud.text_primary
+                                        })
+                                        .child(item.title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(sp(10.5))
+                                .text_color(hud.text_secondary)
+                                .child(item.duration),
+                        )
+                }))
+                .when(single_only, |menu| {
+                    menu.child(
+                        div()
+                            .px(sp(6.0))
+                            .pt(sp(3.0))
+                            .border_t_1()
+                            .border_color(hud.border)
+                            .text_size(sp(10.0))
+                            .text_color(hud.text_secondary)
+                            .child("重开或团灭后自动归档新场次 · 右键标题可快速切换"),
+                    )
+                }),
+        )
+    }
 }
 
 impl Render for OverlayCanvasView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.locked;
         let font = self.theme.font_family.clone();
+
+        if let Ok(mut hz) = self.combat_hotzone.lock() {
+            *hz = self.compute_combat_hotzone();
+        }
 
         div()
             .relative()
@@ -2700,6 +3070,15 @@ impl Render for OverlayCanvasView {
             // Always 100% transparent canvas background in BOTH Combat & Config modes
             // so the live game remains completely visible behind all 3 panels.
             .bg(gpui::transparent_black())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.fight_menu_open {
+                        this.fight_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.handle_mouse_move(ev, cx);
             }))
@@ -2726,6 +3105,9 @@ impl Render for OverlayCanvasView {
                 } else {
                     el
                 }
+            })
+            .when_some(self.render_fight_menu_dropdown(cx), |el, menu| {
+                el.child(menu)
             })
     }
 }
@@ -2987,5 +3369,36 @@ mod tests {
         assert!((migrated.boss_hp.scale - 1.00).abs() < 1e-6);
         assert!(migrated.boss_hp.w_pct < 0.38);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fight_menu_deduplicates_current_and_cycles_cleanly() {
+        let mk = |id: &str, title: &str, secs: f64| ArchivedFightSnapshot {
+            id: id.to_string(),
+            title: title.to_string(),
+            difficulty_mode: "normal".to_string(),
+            duration_secs: Some(secs),
+            rows: Vec::new(),
+            rdps_status: "estimated".to_string(),
+        };
+        let f1 = mk("f1", "茧中老人（普通模式）", 120.0);
+        let f2 = mk("f2", "枕月（普通模式）", 177.0);
+        let history = vec![f1, f2.clone()];
+
+        // When current matches history.last(), it must NOT duplicate f2
+        let items = build_fight_menu_items(Some(&f2), &history, None);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].badge, "最新");
+        assert_eq!(items[0].selection, None);
+        assert!(items[0].is_active);
+        assert_eq!(items[1].badge, "#1");
+        assert_eq!(items[1].selection, Some(0));
+        assert!(!items[1].is_active);
+
+        // Quick right-click cycle advances from latest (None) -> #1 (Some(0)) -> back to None
+        assert_eq!(next_cycled_fight_selection(&items), Some(0));
+        let items_on_old = build_fight_menu_items(Some(&f2), &history, Some(0));
+        assert!(items_on_old[1].is_active);
+        assert_eq!(next_cycled_fight_selection(&items_on_old), None);
     }
 }

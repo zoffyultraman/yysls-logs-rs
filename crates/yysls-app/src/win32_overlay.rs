@@ -7,12 +7,49 @@
 //!   and full Chinese IME input support (zero synchronous Win32 drag re-entrancy!).
 
 use gpui::Window;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use yysls_types::ClickThroughMode;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LogicalRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl LogicalRect {
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+/// Interactive sub-regions in Combat Mode (specifically the DPS boss title pill & its open
+/// fight-switcher dropdown). Everything outside remains 100% click-through!
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CombatHotZone {
+    pub title_rect: Option<LogicalRect>,
+    pub dropdown_rect: Option<LogicalRect>,
+}
+
+pub type SharedCombatHotZone = Arc<Mutex<CombatHotZone>>;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HotZonePollResult {
+    pub want_interactive: bool,
+    pub close_dropdown: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct ForegroundGameCache {
+    last_hwnd: isize,
+    last_is_game: bool,
+}
 
 struct SubclassState {
     click_through: AtomicBool,
+    no_activate: AtomicBool,
     quitting: AtomicBool,
 }
 
@@ -25,9 +62,103 @@ pub struct Win32OverlayHandle {
 impl Win32OverlayHandle {
     pub fn set_click_through(&self, locked: bool, _mode: ClickThroughMode) {
         self.state.click_through.store(locked, Ordering::Relaxed);
+        self.state.no_activate.store(locked, Ordering::Relaxed);
         #[cfg(windows)]
         unsafe {
-            apply_click_through_style(self.hwnd(), locked);
+            apply_window_ex_style(self.hwnd(), locked, locked, true);
+        }
+    }
+
+    /// Temporarily allow clicking ONLY inside the Combat Mode fight-switcher hot-zone while
+    /// preserving `WS_EX_NOACTIVATE` so the game never loses focus or minimizes.
+    pub fn set_combat_hotzone_interactive(&self, interactive: bool) {
+        let click_through = !interactive;
+        self.state
+            .click_through
+            .store(click_through, Ordering::Relaxed);
+        self.state.no_activate.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        unsafe {
+            apply_window_ex_style(self.hwnd(), click_through, true, false);
+        }
+    }
+
+    /// Read-only poll from a lightweight background monitor thread:
+    /// Only requests temporary interactivity when:
+    /// 1. Overlay is visible
+    /// 2. Windows mouse cursor is visible (`CURSOR_SHOWING != 0`, never during camera-lock combat)
+    /// 3. Foreground window is `yysls.exe` or this overlay (never intercepts clicks in Chrome/Discord/etc.)
+    /// 4. Logical cursor lies strictly inside `title_rect` or open `dropdown_rect`.
+    pub fn poll_combat_hotzone(
+        &self,
+        hotzone: &CombatHotZone,
+        fg_cache: &mut ForegroundGameCache,
+    ) -> HotZonePollResult {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::RECT;
+            use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetWindowRect, IsWindowVisible,
+            };
+
+            let hwnd = self.hwnd();
+            if IsWindowVisible(hwnd) == 0 {
+                return HotZonePollResult {
+                    want_interactive: false,
+                    close_dropdown: hotzone.dropdown_rect.is_some(),
+                };
+            }
+
+            let mut ci: CURSORINFO = std::mem::zeroed();
+            ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 {
+                return HotZonePollResult {
+                    want_interactive: false,
+                    close_dropdown: false,
+                };
+            }
+
+            if !is_game_or_overlay_foreground(hwnd, fg_cache) {
+                return HotZonePollResult {
+                    want_interactive: false,
+                    close_dropdown: hotzone.dropdown_rect.is_some(),
+                };
+            }
+
+            let mut rc: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rc) == 0 {
+                return HotZonePollResult::default();
+            }
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+            let lx = (ci.ptScreenPos.x - rc.left) as f32 / scale;
+            let ly = (ci.ptScreenPos.y - rc.top) as f32 / scale;
+
+            let in_title = hotzone.title_rect.is_some_and(|r| r.contains(lx, ly));
+            let in_drop = hotzone.dropdown_rect.is_some_and(|r| r.contains(lx, ly));
+            if in_title || in_drop {
+                return HotZonePollResult {
+                    want_interactive: true,
+                    close_dropdown: false,
+                };
+            }
+
+            let clicked_outside = hotzone.dropdown_rect.is_some()
+                && (((GetAsyncKeyState(VK_LBUTTON as i32) as u16) & 0x8000) != 0
+                    || ((GetAsyncKeyState(VK_RBUTTON as i32) as u16) & 0x8000) != 0);
+            HotZonePollResult {
+                want_interactive: false,
+                close_dropdown: clicked_outside,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hotzone, fg_cache);
+            HotZonePollResult::default()
         }
     }
 
@@ -107,6 +238,7 @@ pub fn attach_fullscreen_overlay(
 
         let state = Arc::new(SubclassState {
             click_through: AtomicBool::new(initial_locked),
+            no_activate: AtomicBool::new(initial_locked),
             quitting: AtomicBool::new(false),
         });
 
@@ -128,7 +260,7 @@ pub fn attach_fullscreen_overlay(
                 std::mem::size_of_val(&corner_pref) as u32,
             );
 
-            apply_click_through_style(hwnd, initial_locked);
+            apply_window_ex_style(hwnd, initial_locked, initial_locked, true);
 
             let ref_ptr = Arc::into_raw(Arc::clone(&state)) as usize;
             let ok = SetWindowSubclass(hwnd, Some(overlay_subclass_proc), SUBCLASS_ID, ref_ptr);
@@ -151,9 +283,60 @@ pub fn attach_fullscreen_overlay(
 const SUBCLASS_ID: usize = 0x5959_4C53; // "YYLS"
 
 #[cfg(windows)]
-unsafe fn apply_click_through_style(
+unsafe fn is_game_or_overlay_foreground(
+    overlay_hwnd: windows_sys::Win32::Foundation::HWND,
+    cache: &mut ForegroundGameCache,
+) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        if fg == overlay_hwnd {
+            return true;
+        }
+        let fg_raw = fg as isize;
+        if fg_raw == cache.last_hwnd {
+            return cache.last_is_game;
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        let mut is_game = false;
+        if pid != 0 {
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !proc.is_null() {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+                    let full = String::from_utf16_lossy(&buf[..len as usize]);
+                    let file_name = full.rsplit(['\\', '/']).next().unwrap_or("");
+                    is_game = file_name.eq_ignore_ascii_case("yysls.exe")
+                        || file_name.eq_ignore_ascii_case("yysls_be.exe");
+                }
+                CloseHandle(proc);
+            }
+        }
+        cache.last_hwnd = fg_raw;
+        cache.last_is_game = is_game;
+        is_game
+    }
+}
+
+#[cfg(windows)]
+unsafe fn apply_window_ex_style(
     hwnd: windows_sys::Win32::Foundation::HWND,
-    locked: bool,
+    click_through: bool,
+    no_activate: bool,
+    log_change: bool,
 ) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -163,8 +346,8 @@ unsafe fn apply_click_through_style(
     };
 
     unsafe {
-        if locked {
-            // Release any active GPUI mouse capture from clicking Config controls or dragging!
+        if click_through {
+            // Release any active GPUI mouse capture before re-entering full click-through!
             ReleaseCapture();
         }
         let orig_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -173,28 +356,33 @@ unsafe fn apply_click_through_style(
         let clear_mask = (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE) as isize;
         ex &= !clear_mask;
 
-        if locked {
+        if click_through {
             // On Windows 10/11, cross-process click-through REQUIRES BOTH WS_EX_LAYERED and
             // WS_EX_TRANSPARENT; WS_EX_TRANSPARENT alone still blocks clicks to other apps!
-            ex |= (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize;
+            ex |= (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
+        }
+        if no_activate {
+            ex |= WS_EX_NOACTIVATE as isize;
         }
 
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
         // Guard against invisible non-DirectComposition windows when WS_EX_LAYERED is enabled.
-        if locked && !no_redir {
+        if click_through && !no_redir {
             SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         }
-        let flags = if locked {
+        let flags = if no_activate {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
         } else {
             SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED
         };
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
 
-        let final_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        crate::logging::log_line(&format!(
-            "apply_click_through_style: locked={locked}, exstyle=0x{final_ex:x}"
-        ));
+        if log_change {
+            let final_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            crate::logging::log_line(&format!(
+                "apply_click_through_style: click_through={click_through}, no_activate={no_activate}, exstyle=0x{final_ex:x}"
+            ));
+        }
     }
 }
 
@@ -224,7 +412,9 @@ unsafe extern "system" fn overlay_subclass_proc(
                     }
                 }
                 WM_MOUSEACTIVATE => {
-                    if state.click_through.load(Ordering::Relaxed) {
+                    if state.click_through.load(Ordering::Relaxed)
+                        || state.no_activate.load(Ordering::Relaxed)
+                    {
                         return MA_NOACTIVATE as isize;
                     }
                 }

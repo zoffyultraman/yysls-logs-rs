@@ -18,6 +18,8 @@ pub enum WidgetKind {
 pub enum AppCommand {
     ToggleCanvasVisible,
     ToggleLock,
+    SetCombatHotZoneInteractive(bool),
+    CloseFightMenu,
     ToggleWidgetVisible(WidgetKind),
     ResetLayout,
     ReloadTheme,
