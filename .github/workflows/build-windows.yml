@@ -81,6 +81,7 @@ jobs:
           Copy-Item "resources" "$out/resources" -Recurse -Force
           Copy-Item "theme.example.json" "$out/theme.json" -Force
           Copy-Item "README.md" "$out/README.md" -Force
+          Copy-Item "LICENSE" "$out/LICENSE" -Force
 
           $mainSize = [math]::Round((Get-Item "$out/yysls-logs.exe").Length / 1MB, 2)
           $shimSize = [math]::Round((Get-Item "$out/yylogs上传器.exe").Length / 1KB, 1)
