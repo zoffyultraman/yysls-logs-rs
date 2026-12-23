@@ -1,0 +1,234 @@
+//! Live `CombatModel` (encounter splitting, duration priority, Boss Qi exhaustion timer).
+//!
+//! Faithful Rust port of `resources/modules/domain/combat-model.cjs` and `resources/app/boss-qi.cjs`.
+
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use yysls_proto::msgpack_rpc::ActorStatisticRow;
+use yysls_types::ActorId;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncounterClock {
+    pub session_id: String,
+    pub npc_no: i64,
+    pub start_ms: i64,
+    pub end_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveEncounter {
+    pub id: String,
+    pub npc_no: i64,
+    pub actors: FxHashMap<ActorId, ActorStatisticRow>,
+    pub first_observed_ms: i64,
+    pub last_observed_ms: i64,
+    pub authoritative_seconds: Option<f64>,
+    pub finalized: bool,
+    pub estimated_start_ms: Option<i64>,
+    pub clock: Option<EncounterClock>,
+}
+
+impl LiveEncounter {
+    pub fn duration_seconds(&self, now_ms: i64, is_live_healthy: bool) -> (Option<f64>, &'static str) {
+        if let Some(sec) = self.authoritative_seconds {
+            return (Some(sec), "server-end-summary");
+        }
+        let start = self
+            .clock
+            .as_ref()
+            .map(|c| c.start_ms)
+            .or(self.estimated_start_ms);
+        let Some(start_ms) = start else {
+            return (None, "unavailable");
+        };
+        let mut end = self.last_observed_ms;
+        if is_live_healthy && now_ms >= end && now_ms - end <= 3500 {
+            end = now_ms;
+        }
+        if let Some(c_end) = self.clock.as_ref().and_then(|c| c.end_ms) {
+            end = c_end;
+        }
+        let secs = ((end - start_ms).max(0) as f64) / 1000.0;
+        let basis = if self.clock.is_some() {
+            "server-battle-state-received"
+        } else {
+            "local-statistic-start-estimate"
+        };
+        (if secs > 0.0 { Some(secs) } else { None }, basis)
+    }
+}
+
+#[derive(Default)]
+pub struct CombatModel {
+    session: Option<String>,
+    pub current: Option<LiveEncounter>,
+    pub history: Vec<LiveEncounter>,
+    counter: u64,
+    last_zero: Option<(i64, i64)>, // (npc_no, observed_ms)
+}
+
+impl CombatModel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ingest(
+        &mut self,
+        session_id: &str,
+        npc_no: i64,
+        time_cost_seconds: f64,
+        observed_ms: i64,
+        actors: &[ActorStatisticRow],
+        clock: Option<EncounterClock>,
+    ) {
+        if self.session.as_deref() != Some(session_id) {
+            self.archive();
+            self.session = Some(session_id.to_string());
+            self.last_zero = None;
+        }
+
+        let total_damage: f64 = actors.iter().map(|a| a.damage).sum();
+        if let Some(c) = &self.current {
+            let regressed = actors.iter().any(|a| {
+                c.actors
+                    .get(&a.id_hash)
+                    .map(|old| a.damage < old.damage)
+                    .unwrap_or(false)
+            });
+            if c.npc_no != npc_no || regressed {
+                self.archive();
+            }
+        }
+
+        if total_damage <= 0.0 || npc_no == 0 {
+            self.last_zero = if npc_no != 0 {
+                Some((npc_no, observed_ms))
+            } else {
+                None
+            };
+            return;
+        }
+
+        if self.current.is_none() {
+            self.counter += 1;
+            let estimated_start_ms = self.last_zero.and_then(|(z_npc, z_ms)| {
+                let delta = observed_ms - z_ms;
+                (z_npc == npc_no && delta > 0 && delta <= 2500).then_some((z_ms + observed_ms) / 2)
+            });
+            self.last_zero = None;
+            self.current = Some(LiveEncounter {
+                id: format!("{session_id}:{}", self.counter),
+                npc_no,
+                actors: FxHashMap::default(),
+                first_observed_ms: observed_ms,
+                last_observed_ms: observed_ms,
+                authoritative_seconds: None,
+                finalized: false,
+                estimated_start_ms,
+                clock: None,
+            });
+        }
+
+        let fight = self.current.as_mut().unwrap();
+        let any_growth = actors.iter().any(|a| {
+            let prev = fight.actors.get(&a.id_hash).map(|x| x.damage).unwrap_or(0.0);
+            a.damage > prev
+        });
+        if any_growth && fight.finalized {
+            fight.authoritative_seconds = None;
+            fight.finalized = false;
+        }
+        for a in actors {
+            fight.actors.insert(a.id_hash, a.clone());
+        }
+        fight.last_observed_ms = observed_ms;
+
+        if let Some(clk) = clock {
+            if clk.session_id == session_id
+                && clk.npc_no == fight.npc_no
+                && fight.first_observed_ms >= clk.start_ms - 1000
+                && clk
+                    .end_ms
+                    .map(|e| e >= clk.start_ms && fight.first_observed_ms <= e + 2500)
+                    .unwrap_or(true)
+            {
+                fight.clock = Some(clk);
+            }
+        }
+
+        if time_cost_seconds > 0.0 {
+            fight.authoritative_seconds = Some(time_cost_seconds);
+            fight.finalized = true;
+        }
+    }
+
+    pub fn archive(&mut self) {
+        if let Some(cur) = self.current.take() {
+            self.history.push(cur);
+            if self.history.len() > 50 {
+                let excess = self.history.len() - 50;
+                self.history.drain(..excess);
+            }
+        }
+    }
+}
+
+/// Boss Qi exhaustion countdown tracker (`10000ms` base + `200ms/stack` for buff `200172` max 20 / `200173` max 10).
+#[derive(Debug, Clone, Default)]
+pub struct BossQiTracker {
+    pub current_qi: Option<f64>,
+    pub weak: bool,
+    pub weak_started_ms: Option<i64>,
+    pub extension_stacks: u32,
+}
+
+impl BossQiTracker {
+    pub const BASE_WEAK_MS: i64 = 10_000;
+    pub const EXTENSION_MS_PER_STACK: i64 = 200;
+
+    pub fn observe_qi(&mut self, current_qi: Option<f64>, weak: Option<bool>, now_ms: i64) {
+        self.current_qi = current_qi;
+        match weak {
+            Some(true) => {
+                if !self.weak {
+                    self.weak = true;
+                    self.weak_started_ms = Some(now_ms);
+                    self.extension_stacks = 0;
+                }
+            }
+            Some(false) => {
+                self.weak = false;
+                self.weak_started_ms = None;
+                self.extension_stacks = 0;
+            }
+            None => {}
+        }
+    }
+
+    pub fn observe_extension_buff(&mut self, buff_no: u32, stacks: u32) {
+        if !self.weak {
+            return;
+        }
+        let max_stacks = match buff_no {
+            200172 => 20,
+            200173 => 10,
+            _ => return,
+        };
+        self.extension_stacks = stacks.min(max_stacks);
+    }
+
+    pub fn remaining_weak_secs(&self, now_ms: i64) -> Option<(f64, f64)> {
+        if !self.weak {
+            return None;
+        }
+        let start = self.weak_started_ms?;
+        let extra_ms = self.extension_stacks as i64 * Self::EXTENSION_MS_PER_STACK;
+        let rem_ms = (start + Self::BASE_WEAK_MS + extra_ms) - now_ms;
+        if rem_ms <= 0 {
+            return None;
+        }
+        let rem_secs = ((rem_ms as f64) / 100.0).ceil() / 10.0;
+        let extra_secs = (extra_ms as f64) / 1000.0;
+        Some((rem_secs, extra_secs))
+    }
+}

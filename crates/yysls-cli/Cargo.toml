@@ -1,0 +1,17 @@
+[package]
+name = "yysls-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yysls-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+yysls-config = { path = "../yysls-config" }
+yysls-domain = { path = "../yysls-domain" }
+yysls-proto = { path = "../yysls-proto" }
+yysls-storage = { path = "../yysls-storage" }

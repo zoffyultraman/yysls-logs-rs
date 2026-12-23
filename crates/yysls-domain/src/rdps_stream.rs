@@ -1,0 +1,1183 @@
+//! Stateful live & replay `SimpleRdpsStream` orchestrator.
+//!
+//! Faithful Rust port of `resources/modules/domain/combat-attribution.cjs`.
+
+use crate::gap_reconstruction::{
+    FrozenJumpSnapshot, StatHistoryTick, at_or_before, compute_gap_windows, reconstruct_gap_jump,
+};
+use crate::hit_credit::{HitCreditInput, HitCreditResult, ProviderId, simple_hit_credit};
+use crate::personal_baseline::{ActiveEffect, ActorAttributesSnapshot};
+use crate::policy::{DomainContext, LiupaiInfo};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use yysls_proto::msgpack_rpc::{ActorStatisticRow, DamageHitEvent};
+use yysls_proto::streams::{AttributeEvent, BuffEvent, EncounterEvent, EncounterIdentityContext};
+use yysls_types::ActorId;
+
+#[derive(Debug, Clone)]
+struct LiveBuff {
+    effect: ActiveEffect,
+    duration: Option<f64>,
+    raw_start_ts: Option<f64>,
+    expires_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuffInterval {
+    pub key: String,
+    #[serde(rename = "buffNo")]
+    pub buff_no: u32,
+    pub level: i64,
+    #[serde(rename = "buffInstanceHash")]
+    pub buff_instance_hash: String,
+    #[serde(rename = "sourceActorHash")]
+    pub source_actor_hash: Option<ActorId>,
+    #[serde(rename = "targetActorHash")]
+    pub target_actor_hash: ActorId,
+    #[serde(rename = "charge_level")]
+    pub charge_level: i64,
+    #[serde(rename = "resourceChangeSuccess")]
+    pub resource_change_success: Option<bool>,
+    #[serde(rename = "ambiguousStackOwner")]
+    pub ambiguous_stack_owner: bool,
+    #[serde(rename = "startMs")]
+    pub start_ms: i64,
+    #[serde(rename = "endMs")]
+    pub end_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedHit {
+    transport_record_ordinal: Option<u64>,
+    timestamp_ms: i64,
+    source_actor_hash: ActorId,
+    target_actor_hash: ActorId,
+    amount: f64,
+    raw_skill_id: Option<i64>,
+    raw_calcpoint_id: Option<i64>,
+    damage_flags: Option<i64>,
+    effects: Vec<ActiveEffect>,
+    source_attrs: ActorAttributesSnapshot,
+    target_attrs: ActorAttributesSnapshot,
+    target_weak: Option<bool>,
+    schema_preset: Option<usize>,
+    school_key: Option<u16>,
+    result: HitCreditResult,
+    context_issues: Vec<String>,
+}
+
+struct CurrentEncounter {
+    start_observed_at: String,
+    start_ms: i64,
+    end_ms: Option<i64>,
+    space_hash: ActorId,
+    schema_preset: Option<usize>,
+    npc_no: Option<i64>,
+    counters_observed_at: String,
+    counters_observed_ms: i64,
+    counters_ordinal: Option<u64>,
+    counters: Vec<ActorStatisticRow>,
+    hits: Vec<RecordedHit>,
+    stat_history: Vec<StatHistoryTick>,
+    transport_gaps: u64,
+    history_incomplete: bool,
+    overflow: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RdpsActorSummary {
+    pub id: ActorId,
+    pub damage: f64,
+    #[serde(rename = "observedDamage")]
+    pub observed_damage: f64,
+    #[serde(rename = "reconstructedDamage")]
+    pub reconstructed_damage: f64,
+    #[serde(rename = "unreconstructedDamage")]
+    pub unreconstructed_damage: f64,
+    #[serde(rename = "externalGain")]
+    pub external_gain: f64,
+    #[serde(rename = "externalGiven")]
+    pub external_given: f64,
+    #[serde(rename = "reconstructedGain")]
+    pub reconstructed_gain: f64,
+    #[serde(rename = "reconstructedGiven")]
+    pub reconstructed_given: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RdpsMechanicSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "externalGiven")]
+    pub external_given: f64,
+    #[serde(rename = "reconstructedGiven")]
+    pub reconstructed_given: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RdpsTransferRow {
+    #[serde(rename = "providerId")]
+    pub provider_id: String,
+    #[serde(rename = "beneficiaryId")]
+    pub beneficiary_id: ActorId,
+    #[serde(rename = "ruleId")]
+    pub rule_id: String,
+    pub name: String,
+    #[serde(rename = "creditedDamage")]
+    pub credited_damage: f64,
+    #[serde(default)]
+    pub reconstructed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RdpsSnapshot {
+    pub status: String,
+    pub model: String,
+    #[serde(rename = "policySha256")]
+    pub policy_sha256: String,
+    pub difficulty: String,
+    #[serde(rename = "npcNo")]
+    pub npc_no: Option<i64>,
+    #[serde(rename = "encounterAnchor")]
+    pub encounter_anchor: Option<String>,
+    #[serde(rename = "throughObservedAt")]
+    pub through_observed_at: Option<String>,
+    pub actors: Vec<RdpsActorSummary>,
+    pub mechanics: Vec<RdpsMechanicSummary>,
+    pub transfers: Vec<RdpsTransferRow>,
+    #[serde(rename = "givenTakenError")]
+    pub given_taken_error: f64,
+    pub reasons: Vec<String>,
+}
+
+pub struct SimpleRdpsStream {
+    domain: Arc<DomainContext>,
+    game_data_manifest_sha256: Option<String>,
+    buffs: FxHashMap<(ActorId, String), LiveBuff>,
+    buff_revisions: FxHashMap<ActorId, u64>,
+    buff_history: Vec<BuffInterval>,
+    open_history: FxHashMap<(ActorId, String), usize>,
+    attrs: FxHashMap<ActorId, ActorAttributesSnapshot>,
+    weak: FxHashMap<ActorId, Option<bool>>,
+    npcs: FxHashSet<ActorId>,
+    identity_context: Option<EncounterIdentityContext>,
+    space_hash: Option<ActorId>,
+    schema_preset: Option<usize>,
+    resynced: Option<FxHashSet<ActorId>>,
+    current: Option<CurrentEncounter>,
+    pending: Vec<RecordedHit>,
+    last_time_ms: i64,
+}
+
+impl SimpleRdpsStream {
+    pub fn new(domain: Arc<DomainContext>, game_data_manifest_sha256: Option<String>) -> Self {
+        Self {
+            domain,
+            game_data_manifest_sha256,
+            buffs: FxHashMap::default(),
+            buff_revisions: FxHashMap::default(),
+            buff_history: Vec::new(),
+            open_history: FxHashMap::default(),
+            attrs: FxHashMap::default(),
+            weak: FxHashMap::default(),
+            npcs: FxHashSet::default(),
+            identity_context: None,
+            space_hash: None,
+            schema_preset: None,
+            resynced: None,
+            current: None,
+            pending: Vec::new(),
+            last_time_ms: 0,
+        }
+    }
+
+    pub fn mark_gap(&mut self) {
+        let t = self.last_time_ms;
+        for (_, idx) in self.open_history.drain() {
+            if let Some(iv) = self.buff_history.get_mut(idx) {
+                iv.end_ms = iv.end_ms.min(t);
+            }
+        }
+        self.buffs.clear();
+        self.weak.clear();
+        self.pending.clear();
+        for a in self.attrs.values_mut() {
+            a.attribute_resistance_with_effects = [None; 5];
+        }
+        self.clear_npc_identity();
+        self.resynced = Some(FxHashSet::default());
+        if let Some(c) = self.current.as_mut() {
+            if c.end_ms.is_none() {
+                c.transport_gaps += 1;
+            }
+        }
+    }
+
+    fn clear_npc_identity(&mut self) {
+        self.identity_context = None;
+        for a in self.attrs.values_mut() {
+            a.npc_template_no = None;
+            a.is_boss = None;
+            a.hp_percent = None;
+            a.current_hp = None;
+            a.max_hp = None;
+            a.self_shield_value = None;
+            a.total_shield_value = None;
+            a.combat_resource_53 = None;
+            a.controlled = None;
+            a.final_effective_crit_prob = None;
+            a.final_effective_bash_prob = None;
+            a.absent_personal_buffs.clear();
+            a.absent_own_personal_buffs.clear();
+        }
+    }
+
+    pub fn observe_attribute(&mut self, e: &AttributeEvent) {
+        if e.status == "invalidated" {
+            for (&actor, a) in self.attrs.iter_mut() {
+                if e.target_actor_hash.is_none() || e.target_actor_hash == Some(actor) {
+                    a.is_boss = None;
+                    a.attribute_resistance_with_effects = [None; 5];
+                    a.current_hp = None;
+                    a.max_hp = None;
+                    a.hp_percent = None;
+                    a.self_shield_value = None;
+                    a.total_shield_value = None;
+                    a.combat_resource_53 = None;
+                    a.controlled = None;
+                    a.final_effective_crit_prob = None;
+                    a.final_effective_bash_prob = None;
+                    a.absent_personal_buffs.clear();
+                    a.absent_own_personal_buffs.clear();
+                }
+            }
+            return;
+        }
+        let Some(actor) = e.target_actor_hash else {
+            return;
+        };
+        let Some(attr_name) = e.attribute.as_deref() else {
+            return;
+        };
+        let a = self.attrs.entry(actor).or_default();
+        if e.salt_generation.is_some() && a.salt_generation != e.salt_generation {
+            a.attribute_resistance_with_effects = [None; 5];
+            a.current_hp = None;
+            a.max_hp = None;
+            a.hp_percent = None;
+            a.salt_generation = e.salt_generation;
+        }
+        let decoded = (e.status == "decoded-observation")
+            .then_some(e.value)
+            .flatten()
+            .filter(|v| v.is_finite());
+
+        match attr_name {
+            "TOTAL_HP_SHIELD" => a.total_shield_value = decoded.filter(|&v| v >= 0.0),
+            "SELF_HP_SHIELD" => a.self_shield_value = decoded.filter(|&v| v >= 0.0),
+            "CONTROLLED" => a.controlled = decoded.map(|v| v == 1.0),
+            "COMBAT_RESOURCE_53" => a.combat_resource_53 = decoded.filter(|&v| v >= 0.0),
+            "FINAL_EFFECTIVE_CRI_PROB" => {
+                a.final_effective_crit_prob = decoded.filter(|&v| (0.0..=1.0).contains(&v))
+            }
+            "FINAL_EFFECTIVE_BASH_PROB" => {
+                a.final_effective_bash_prob = decoded.filter(|&v| (0.0..=1.0).contains(&v))
+            }
+            "HP" | "HP_MAX" => {
+                if attr_name == "HP" {
+                    a.current_hp = decoded.filter(|&v| v >= 0.0);
+                } else {
+                    a.max_hp = decoded.filter(|&v| v >= 0.0);
+                }
+                a.hp_percent = match (a.current_hp, a.max_hp) {
+                    (Some(cur), Some(max)) if max > 0.0 && cur <= max => Some(cur / max * 100.0),
+                    _ => None,
+                };
+            }
+            "PRO_DEF_A" => a.set_attr_res("A", decoded),
+            "PRO_DEF_B" => a.set_attr_res("B", decoded),
+            "PRO_DEF_C" => a.set_attr_res("C", decoded),
+            "PRO_DEF_D" => a.set_attr_res("D", decoded),
+            "PRO_DEF_E" => a.set_attr_res("E", decoded),
+            "W_ATK_PEN_RDC" if e.initial => {
+                if let Some(v) = decoded {
+                    a.base_resistance = Some(v);
+                }
+            }
+            "W_DEF" if e.initial => {
+                if let Some(v) = decoded {
+                    a.base_defense = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn observe_buff(&mut self, e: &BuffEvent, t_ms: i64) {
+        self.last_time_ms = self.last_time_ms.max(t_ms);
+        let is_clear = e.kind.contains("clear") || e.kind.contains("aoi") || e.kind.contains("leave");
+        if is_clear {
+            for (&actor, a) in self.attrs.iter_mut() {
+                if e.target_actor_hash.is_none() || e.target_actor_hash == Some(actor) {
+                    a.self_shield_value = None;
+                    a.total_shield_value = None;
+                    a.combat_resource_53 = None;
+                    a.controlled = None;
+                    a.absent_own_personal_buffs.clear();
+                    a.absent_personal_buffs.clear();
+                }
+            }
+        }
+        if let (Some(resynced), Some(actor)) = (self.resynced.as_mut(), e.target_actor_hash) {
+            if e.initial || e.kind == "snapshot" {
+                resynced.insert(actor);
+            }
+        }
+        let Some(actor) = e.target_actor_hash else {
+            return;
+        };
+        let Some(inst) = &e.buff_instance_hash else {
+            if is_clear {
+                let keys: Vec<_> = self
+                    .buffs
+                    .keys()
+                    .filter(|(a, _)| *a == actor)
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    self.close_history(&k, t_ms);
+                    self.buffs.remove(&k);
+                }
+            }
+            return;
+        };
+
+        let key = (actor, inst.clone());
+        if e.kind == "remove_candidate" || is_clear {
+            let prev = self.buffs.remove(&key);
+            self.close_history(&key, t_ms);
+            if e.kind == "remove_candidate" {
+                if let Some(b) = prev {
+                    self.note_personal_absence(&b.effect, t_ms);
+                }
+            }
+            return;
+        }
+
+        let Some(buff_no) = e.buff_no else { return };
+        let relevant = self.domain.rules_by_id.contains_key(&buff_no)
+            || self.domain.personal_buff_ids.contains(&buff_no)
+            || self.domain.context_buff_ids.contains(&buff_no);
+        if !relevant {
+            return;
+        }
+
+        let dur = e.duration_seconds;
+        let permanent = dur == Some(-1.0)
+            && (self.domain.personal_buff_ids.contains(&buff_no)
+                || self.domain.context_buff_ids.contains(&buff_no));
+        if !permanent && !dur.is_some_and(|d| d.is_finite() && d > 0.0) {
+            return;
+        }
+
+        let prior = self.buffs.get(&key);
+        let refresh = prior.is_none()
+            || prior.and_then(|p| p.raw_start_ts) != e.raw_start_timestamp
+            || prior.and_then(|p| p.duration) != e.duration;
+        let expires_ms = if permanent {
+            i64::MAX / 2
+        } else if refresh {
+            t_ms + (dur.unwrap_or(0.0) * 1000.0).round() as i64
+        } else {
+            prior.map(|p| p.expires_ms).unwrap_or(t_ms)
+        };
+
+        let multi_stack = self
+            .domain
+            .rules_by_id
+            .get(&buff_no)
+            .and_then(|r| r.max_stacks)
+            .unwrap_or(1)
+            > 1
+            || self.domain.source_bound_stack_ids.contains(&buff_no);
+        let ambiguous_owner = prior.map(|p| p.effect.ambiguous_stack_owner).unwrap_or(false)
+            || (e.source_changed && multi_stack && e.charge_level.unwrap_or(1) > 1);
+
+        let next_eff = ActiveEffect {
+            buff_no,
+            level: e.level.unwrap_or(1),
+            charge_level: e.charge_level.unwrap_or(1),
+            buff_instance_hash: inst.clone(),
+            target_actor_hash: actor,
+            source_actor_hash: e.source_actor_hash,
+            ambiguous_stack_owner: ambiguous_owner,
+            resource_change_success: e.resource_change_success,
+        };
+
+        let changed = refresh
+            || prior
+                .map(|p| {
+                    p.effect.buff_no != next_eff.buff_no
+                        || p.effect.level != next_eff.level
+                        || p.effect.source_actor_hash != next_eff.source_actor_hash
+                        || p.effect.charge_level != next_eff.charge_level
+                        || p.effect.ambiguous_stack_owner != next_eff.ambiguous_stack_owner
+                        || p.effect.resource_change_success != next_eff.resource_change_success
+                })
+                .unwrap_or(true);
+
+        if changed {
+            self.close_history(&key, t_ms);
+        }
+
+        let hist_key = format!("{actor}:{inst}");
+        let hist_level = next_eff.level;
+        let hist_source = next_eff.source_actor_hash;
+        let hist_charge = next_eff.charge_level;
+        let hist_rcs = next_eff.resource_change_success;
+        let hist_ambig = next_eff.ambiguous_stack_owner;
+
+        self.buffs.insert(
+            key.clone(),
+            LiveBuff {
+                effect: next_eff,
+                duration: e.duration,
+                raw_start_ts: e.raw_start_timestamp,
+                expires_ms,
+            },
+        );
+
+        if let Some(a) = self.attrs.get_mut(&actor) {
+            if self.domain.own_absence_buff_ids.contains(&buff_no)
+                && (e.source_actor_hash == Some(actor) || e.source_actor_hash.is_none())
+            {
+                a.absent_own_personal_buffs.retain(|&id| id != buff_no);
+            }
+            if self.domain.absence_buff_ids.contains(&buff_no) {
+                a.absent_personal_buffs.retain(|&id| id != buff_no);
+            }
+        }
+
+        if changed {
+            *self.buff_revisions.entry(actor).or_insert(0) += 1;
+            let idx = self.buff_history.len();
+            self.buff_history.push(BuffInterval {
+                key: hist_key,
+                buff_no,
+                level: hist_level,
+                buff_instance_hash: inst.clone(),
+                source_actor_hash: hist_source,
+                target_actor_hash: actor,
+                charge_level: hist_charge,
+                resource_change_success: hist_rcs,
+                ambiguous_stack_owner: hist_ambig,
+                start_ms: t_ms,
+                end_ms: expires_ms,
+            });
+            self.open_history.insert(key, idx);
+        }
+    }
+
+    fn close_history(&mut self, key: &(ActorId, String), end_ms: i64) {
+        if let Some(idx) = self.open_history.remove(key) {
+            if let Some(iv) = self.buff_history.get_mut(idx) {
+                iv.end_ms = iv.end_ms.min(end_ms);
+                *self.buff_revisions.entry(iv.target_actor_hash).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn note_personal_absence(&mut self, eff: &ActiveEffect, t_ms: i64) {
+        let actor = eff.target_actor_hash;
+        if self.domain.own_absence_buff_ids.contains(&eff.buff_no)
+            && eff.source_actor_hash == Some(actor)
+        {
+            let still_active = self.buffs.values().any(|b| {
+                b.effect.target_actor_hash == actor
+                    && b.effect.buff_no == eff.buff_no
+                    && b.effect.source_actor_hash == Some(actor)
+                    && b.expires_ms > t_ms
+            });
+            if !still_active {
+                let a = self.attrs.entry(actor).or_default();
+                if !a.absent_own_personal_buffs.contains(&eff.buff_no) {
+                    a.absent_own_personal_buffs.push(eff.buff_no);
+                }
+            }
+        }
+        if self.domain.absence_buff_ids.contains(&eff.buff_no) {
+            let still_active = self.buffs.values().any(|b| {
+                b.effect.target_actor_hash == actor
+                    && b.effect.buff_no == eff.buff_no
+                    && b.expires_ms > t_ms
+            });
+            if !still_active {
+                let a = self.attrs.entry(actor).or_default();
+                if !a.absent_personal_buffs.contains(&eff.buff_no) {
+                    a.absent_personal_buffs.push(eff.buff_no);
+                }
+            }
+        }
+    }
+
+    pub fn observe_encounter(&mut self, ev: &EncounterEvent, observed_at: &str, t_ms: i64) {
+        self.last_time_ms = self.last_time_ms.max(t_ms);
+        match ev {
+            EncounterEvent::TargetQiState {
+                target_actor_hash,
+                weak,
+                ..
+            } => {
+                self.weak.insert(*target_actor_hash, *weak);
+            }
+            EncounterEvent::Identity(ctx) => {
+                self.apply_identity_context(ctx, false, t_ms);
+            }
+            EncounterEvent::BossBattleState {
+                active,
+                initial,
+                previous_active,
+                space_hash,
+                context,
+                ..
+            } => {
+                self.apply_identity_context(context, *initial, t_ms);
+                if *active && !*initial && *previous_active == Some(false) {
+                    let mut hits = Vec::new();
+                    for h in self.pending.drain(..) {
+                        if h.timestamp_ms >= t_ms - 1000 && self.npcs.contains(&h.target_actor_hash)
+                        {
+                            hits.push(h);
+                        }
+                    }
+                    self.current = Some(CurrentEncounter {
+                        start_observed_at: observed_at.to_string(),
+                        start_ms: t_ms,
+                        end_ms: None,
+                        space_hash: *space_hash,
+                        schema_preset: self.schema_preset,
+                        npc_no: None,
+                        counters_observed_at: String::new(),
+                        counters_observed_ms: t_ms,
+                        counters_ordinal: None,
+                        counters: Vec::new(),
+                        hits,
+                        stat_history: Vec::new(),
+                        transport_gaps: 0,
+                        history_incomplete: false,
+                        overflow: false,
+                    });
+                } else if !*active && !*initial {
+                    if let Some(c) = self.current.as_mut() {
+                        if c.space_hash == *space_hash {
+                            c.end_ms = Some(t_ms);
+                        }
+                    }
+                }
+            }
+            EncounterEvent::DungeonCompleted { context, .. } => {
+                self.apply_identity_context(context, false, t_ms);
+            }
+        }
+    }
+
+    fn apply_identity_context(&mut self, ctx: &EncounterIdentityContext, initial: bool, t_ms: i64) {
+        if initial && self.space_hash != Some(ctx.space_hash) {
+            for (_, idx) in self.open_history.drain() {
+                if let Some(iv) = self.buff_history.get_mut(idx) {
+                    iv.end_ms = iv.end_ms.min(t_ms);
+                }
+            }
+            self.buffs.clear();
+            self.npcs.clear();
+            self.weak.clear();
+            self.schema_preset = None;
+            self.clear_npc_identity();
+        }
+        self.space_hash = Some(ctx.space_hash);
+        for a in self.attrs.values_mut() {
+            a.is_boss = None;
+        }
+        self.identity_context = Some(ctx.clone());
+        if ctx.preset > 0 {
+            self.schema_preset = Some(ctx.preset);
+        }
+        for n in &ctx.npcs {
+            if n.entity_class == "Npc" {
+                self.npcs.insert(n.actor_hash);
+                if let Some(tpl) = n.npc_template_no.filter(|&v| v > 0) {
+                    self.attrs.entry(n.actor_hash).or_default().npc_template_no = Some(tpl);
+                }
+            }
+        }
+    }
+
+    pub fn observe_damage(
+        &mut self,
+        hit: &DamageHitEvent,
+        t_ms: i64,
+        ordinal: Option<u64>,
+    ) {
+        if !hit.amount.is_finite() || hit.amount <= 0.0 {
+            return;
+        }
+        self.last_time_ms = self.last_time_ms.max(t_ms);
+        if hit.source_actor_hash == hit.target_actor_hash
+            || !self.npcs.contains(&hit.target_actor_hash)
+        {
+            return;
+        }
+
+        // Prune expired buffs and collect active effects on source/target
+        let mut expired = Vec::new();
+        let mut effects = Vec::new();
+        for (k, b) in &self.buffs {
+            if b.expires_ms <= t_ms {
+                expired.push(k.clone());
+            } else if b.effect.target_actor_hash == hit.source_actor_hash
+                || b.effect.target_actor_hash == hit.target_actor_hash
+            {
+                effects.push(b.effect.clone());
+            }
+        }
+        for k in expired {
+            if let Some(b) = self.buffs.remove(&k) {
+                self.note_personal_absence(&b.effect, t_ms);
+            }
+        }
+
+        let source_attrs = self
+            .attrs
+            .get(&hit.source_actor_hash)
+            .cloned()
+            .unwrap_or_default();
+        let target_attrs = self
+            .attrs
+            .get(&hit.target_actor_hash)
+            .cloned()
+            .unwrap_or_default();
+        let target_weak = self.weak.get(&hit.target_actor_hash).copied().flatten();
+
+        let Ok(result) = simple_hit_credit(
+            &self.domain,
+            &HitCreditInput {
+                amount: hit.amount,
+                source_actor_hash: hit.source_actor_hash,
+                target_actor_hash: Some(hit.target_actor_hash),
+                effects: &effects,
+                source_attrs: &source_attrs,
+                target_attrs: &target_attrs,
+                target_weak,
+                current_kungfu: None,
+                encounter_school: None,
+                game_data_manifest_sha256: self.game_data_manifest_sha256.as_deref(),
+                schema_preset: self.schema_preset,
+                raw_calcpoint_id: hit.raw_calcpoint_id,
+                raw_skill_id: hit.raw_skill_id,
+                damage_flags: Some(hit.damage_flags),
+                personal_damage_bonus: None,
+                conditional_damage_eligible: None,
+            },
+        ) else {
+            return;
+        };
+
+        let mut context_issues = Vec::new();
+        if let Some(rs) = &self.resynced {
+            if !rs.contains(&hit.source_actor_hash) || !rs.contains(&hit.target_actor_hash) {
+                context_issues.push("buff_state_unknown_after_transport_gap".to_string());
+            }
+        }
+
+        let rec = RecordedHit {
+            transport_record_ordinal: ordinal,
+            timestamp_ms: t_ms,
+            source_actor_hash: hit.source_actor_hash,
+            target_actor_hash: hit.target_actor_hash,
+            amount: hit.amount,
+            raw_skill_id: hit.raw_skill_id,
+            raw_calcpoint_id: hit.raw_calcpoint_id,
+            damage_flags: Some(hit.damage_flags),
+            effects,
+            source_attrs,
+            target_attrs,
+            target_weak,
+            schema_preset: self.schema_preset,
+            school_key: None,
+            result,
+            context_issues,
+        };
+
+        if let Some(c) = self.current.as_mut() {
+            if c.end_ms.is_none() {
+                if c.hits.len() < 100_000 {
+                    c.hits.push(rec);
+                } else {
+                    c.overflow = true;
+                }
+                return;
+            }
+        }
+
+        self.pending.push(rec);
+        self.pending.retain(|x| x.timestamp_ms >= t_ms - 1000);
+        if self.pending.len() > 4096 {
+            let drain = self.pending.len() - 4096;
+            self.pending.drain(..drain);
+        }
+    }
+
+    pub fn observe_statistic(
+        &mut self,
+        npc_no: i64,
+        actors: &[ActorStatisticRow],
+        observed_at: &str,
+        t_ms: i64,
+        ordinal: Option<u64>,
+    ) {
+        let Some(c) = self.current.as_mut() else {
+            return;
+        };
+        if c.npc_no.is_some() && c.npc_no != Some(npc_no) {
+            return;
+        }
+        // Reject regressions
+        for a in actors {
+            if let Some(prev) = c.counters.iter().find(|p| p.id_hash == a.id_hash) {
+                if a.damage < prev.damage {
+                    return;
+                }
+            }
+        }
+
+        let mut merged: BTreeMap<ActorId, ActorStatisticRow> =
+            c.counters.iter().map(|a| (a.id_hash, a.clone())).collect();
+        for a in actors {
+            merged.insert(a.id_hash, a.clone());
+        }
+        c.npc_no = Some(npc_no);
+        c.counters = merged.into_values().collect();
+        c.counters_observed_at = observed_at.to_string();
+        c.counters_observed_ms = t_ms;
+        c.counters_ordinal = ordinal;
+
+        // Attach validated 7-tuple boss identity if present
+        if let Some(ctx) = &self.identity_context {
+            if let Some(boss) = self.domain.resolve_attribution_boss(ctx, npc_no) {
+                self.attrs.entry(boss.boss_actor_hash).or_default().is_boss = Some(true);
+            }
+        }
+
+        let live_effects: Vec<ActiveEffect> = self
+            .buffs
+            .values()
+            .filter(|b| b.expires_ms > t_ms)
+            .map(|b| b.effect.clone())
+            .collect();
+        let jump = Arc::new(FrozenJumpSnapshot {
+            game_data_manifest_sha256: self.game_data_manifest_sha256.clone(),
+            schema_preset: self.schema_preset,
+            effects: Arc::new(live_effects),
+            revisions: Arc::new(self.buff_revisions.clone()),
+            attributes: Arc::new(self.attrs.clone()),
+            weak: Arc::new(self.weak.clone()),
+        });
+        let actor_dmg: FxHashMap<ActorId, f64> =
+            c.counters.iter().map(|a| (a.id_hash, a.damage)).collect();
+        c.stat_history.push(StatHistoryTick {
+            t_ms,
+            transport_record_ordinal: ordinal,
+            actors: actor_dmg,
+            jump,
+        });
+        if c.stat_history.len() > 20_000 {
+            c.stat_history.drain(..10_000);
+            c.history_incomplete = true;
+        }
+    }
+
+    pub fn snapshot(&mut self) -> RdpsSnapshot {
+        let base_unavail = |reason: &str| RdpsSnapshot {
+            status: "unavailable".to_string(),
+            model: self.domain.policy.id.clone(),
+            policy_sha256: self.domain.policy_sha256.clone(),
+            difficulty: "normal".to_string(),
+            npc_no: None,
+            encounter_anchor: None,
+            through_observed_at: None,
+            actors: Vec::new(),
+            mechanics: Vec::new(),
+            transfers: Vec::new(),
+            given_taken_error: 0.0,
+            reasons: vec![reason.to_string()],
+        };
+
+        let Some(c) = self.current.as_mut() else {
+            return base_unavail("waiting_for_encounter_and_statistics");
+        };
+        if !self.domain.policy.enabled || c.counters.is_empty() || c.npc_no.is_none() || c.overflow {
+            return base_unavail("waiting_for_encounter_and_statistics");
+        }
+
+        let roster: FxHashSet<ActorId> = c.counters.iter().map(|a| a.id_hash).collect();
+        let mut actors: FxHashMap<ActorId, RdpsActorSummary> = c
+            .counters
+            .iter()
+            .map(|a| {
+                (
+                    a.id_hash,
+                    RdpsActorSummary {
+                        id: a.id_hash,
+                        damage: a.damage,
+                        observed_damage: 0.0,
+                        reconstructed_damage: 0.0,
+                        unreconstructed_damage: 0.0,
+                        external_gain: 0.0,
+                        external_given: 0.0,
+                        reconstructed_gain: 0.0,
+                        reconstructed_given: 0.0,
+                    },
+                )
+            })
+            .collect();
+
+        let mut mechanics: BTreeMap<String, RdpsMechanicSummary> = self
+            .domain
+            .policy
+            .mechanic_providers
+            .iter()
+            .map(|(id, p)| {
+                (
+                    id.clone(),
+                    RdpsMechanicSummary {
+                        id: id.clone(),
+                        name: p.name.clone(),
+                        external_given: 0.0,
+                        reconstructed_given: 0.0,
+                    },
+                )
+            })
+            .collect();
+
+        let mut blocked: FxHashSet<ActorId> = FxHashSet::default();
+        let mut admitted_indices: Vec<usize> = Vec::new();
+        let mut school_choices: FxHashMap<ActorId, FxHashMap<u16, LiupaiInfo>> =
+            FxHashMap::default();
+        let mut reasons_set: BTreeMap<String, usize> = BTreeMap::new();
+
+        for (idx, h) in c.hits.iter().enumerate() {
+            if !at_or_before(
+                h.transport_record_ordinal,
+                h.timestamp_ms,
+                c.counters_ordinal,
+                c.counters_observed_ms,
+            ) || !roster.contains(&h.source_actor_hash)
+                || roster.contains(&h.target_actor_hash)
+            {
+                continue;
+            }
+            let actor = actors.get_mut(&h.source_actor_hash).unwrap();
+            if blocked.contains(&actor.id) || actor.observed_damage + h.amount > actor.damage + 0.01 {
+                blocked.insert(actor.id);
+                *reasons_set
+                    .entry("hits_waiting_for_cumulative_confirmation".to_string())
+                    .or_insert(0) += 1;
+                continue;
+            }
+            actor.observed_damage += h.amount;
+            admitted_indices.push(idx);
+
+            if let Some(sc) =
+                self.domain
+                    .resolve_encounter_school(h.raw_skill_id, h.raw_calcpoint_id, None)
+            {
+                school_choices
+                    .entry(actor.id)
+                    .or_default()
+                    .insert(sc.liupai_id, sc);
+            }
+        }
+
+        let mut encounter_schools: FxHashMap<ActorId, LiupaiInfo> = FxHashMap::default();
+        for (id, choices) in school_choices {
+            if choices.len() == 1 {
+                encounter_schools.insert(id, choices.into_values().next().unwrap());
+            } else {
+                reasons_set.insert(format!("conflicting_encounter_school:{id}"), 1);
+            }
+        }
+
+        let mut transfers: BTreeMap<String, RdpsTransferRow> = BTreeMap::new();
+
+        // Re-evaluate earlier hits when fixed encounter school becomes known
+        for idx in admitted_indices {
+            let h = &mut c.hits[idx];
+            let school = encounter_schools.get(&h.source_actor_hash);
+            let desired_key = school.map(|s| s.liupai_id);
+            if h.school_key != desired_key {
+                if let Ok(res) = simple_hit_credit(
+                    &self.domain,
+                    &HitCreditInput {
+                        amount: h.amount,
+                        source_actor_hash: h.source_actor_hash,
+                        target_actor_hash: Some(h.target_actor_hash),
+                        effects: &h.effects,
+                        source_attrs: &h.source_attrs,
+                        target_attrs: &h.target_attrs,
+                        target_weak: h.target_weak,
+                        current_kungfu: None,
+                        encounter_school: school,
+                        game_data_manifest_sha256: self.game_data_manifest_sha256.as_deref(),
+                        schema_preset: h.schema_preset,
+                        raw_calcpoint_id: h.raw_calcpoint_id,
+                        raw_skill_id: h.raw_skill_id,
+                        damage_flags: h.damage_flags,
+                        personal_damage_bonus: None,
+                        conditional_damage_eligible: None,
+                    },
+                ) {
+                    h.result = res;
+                    h.school_key = desired_key;
+                }
+            }
+
+            for iss in h.result.issues.iter().chain(h.context_issues.iter()) {
+                *reasons_set.entry(iss.clone()).or_insert(0) += 1;
+            }
+            for cr in &h.result.credit {
+                match &cr.provider_id {
+                    ProviderId::Actor(pid) => {
+                        if let Some(p_act) = actors.get_mut(pid) {
+                            p_act.external_given += cr.credited_damage;
+                        } else {
+                            *reasons_set
+                                .entry("provider_not_in_roster".to_string())
+                                .or_insert(0) += 1;
+                            continue;
+                        }
+                    }
+                    ProviderId::Mechanic(mid) => {
+                        if let Some(m) = mechanics.get_mut(mid) {
+                            m.external_given += cr.credited_damage;
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+                actors.get_mut(&h.source_actor_hash).unwrap().external_gain += cr.credited_damage;
+                let tkey = format!(
+                    "{}:{}:{}",
+                    cr.provider_id.as_key(),
+                    cr.beneficiary_id,
+                    cr.rule_id
+                );
+                let row = transfers.entry(tkey).or_insert_with(|| RdpsTransferRow {
+                    provider_id: cr.provider_id.as_key(),
+                    beneficiary_id: cr.beneficiary_id,
+                    rule_id: cr.rule_id.clone(),
+                    name: cr.name.clone(),
+                    credited_damage: 0.0,
+                    reconstructed: false,
+                });
+                row.credited_damage += cr.credited_damage;
+            }
+        }
+
+        // Gap reconstruction
+        let history_unsafe = c.transport_gaps > 0 || c.history_incomplete;
+        if history_unsafe {
+            reasons_set.insert("gap_reconstruction_history_incomplete".to_string(), 1);
+        } else {
+            let hist_filtered: Vec<StatHistoryTick> = c
+                .stat_history
+                .iter()
+                .filter(|tk| {
+                    at_or_before(
+                        tk.transport_record_ordinal,
+                        tk.t_ms,
+                        c.counters_ordinal,
+                        c.counters_observed_ms,
+                    )
+                })
+                .cloned()
+                .collect();
+
+            let actor_ids: Vec<ActorId> = actors.keys().copied().collect();
+            for aid in actor_ids {
+                let shortfall = {
+                    let a = &actors[&aid];
+                    (a.damage - a.observed_damage).max(0.0)
+                };
+                if shortfall <= 0.01 {
+                    continue;
+                }
+                let mine: Vec<(Option<u64>, i64, f64, ActorId)> = c
+                    .hits
+                    .iter()
+                    .filter(|h| {
+                        h.source_actor_hash == aid
+                            && !roster.contains(&h.target_actor_hash)
+                            && at_or_before(
+                                h.transport_record_ordinal,
+                                h.timestamp_ms,
+                                c.counters_ordinal,
+                                c.counters_observed_ms,
+                            )
+                    })
+                    .map(|h| {
+                        (
+                            h.transport_record_ordinal,
+                            h.timestamp_ms,
+                            h.amount,
+                            h.target_actor_hash,
+                        )
+                    })
+                    .collect();
+                let mine_triples: Vec<(Option<u64>, i64, f64)> =
+                    mine.iter().map(|(o, t, a, _)| (*o, *t, *a)).collect();
+                let windows = compute_gap_windows(&hist_filtered, &mine_triples, aid);
+
+                for w in windows {
+                    let Some(from_ms) = w.from_ms else {
+                        continue;
+                    };
+                    if w.to_ms < from_ms {
+                        continue;
+                    }
+                    let already_rec = actors[&aid].reconstructed_damage;
+                    let take = w.missing.min(shortfall - already_rec);
+                    if take <= 0.01 {
+                        continue;
+                    }
+                    let targets: FxHashSet<ActorId> = mine
+                        .iter()
+                        .filter(|(o, t, _, _)| {
+                            *t > from_ms
+                                && at_or_before(*o, *t, w.transport_record_ordinal, w.to_ms)
+                        })
+                        .map(|(_, _, _, tgt)| *tgt)
+                        .collect();
+                    let target = (targets.len() == 1).then(|| *targets.iter().next().unwrap());
+                    let school = encounter_schools.get(&aid);
+
+                    if let Ok((res, _)) =
+                        reconstruct_gap_jump(&self.domain, &w, aid, target, take, school)
+                    {
+                        let mut gain = 0.0;
+                        for cr in &res.credit {
+                            match &cr.provider_id {
+                                ProviderId::Actor(pid) => {
+                                    if let Some(p_act) = actors.get_mut(pid) {
+                                        p_act.external_given += cr.credited_damage;
+                                        p_act.reconstructed_given += cr.credited_damage;
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                ProviderId::Mechanic(mid) => {
+                                    if let Some(m) = mechanics.get_mut(mid) {
+                                        m.external_given += cr.credited_damage;
+                                        m.reconstructed_given += cr.credited_damage;
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                            }
+                            gain += cr.credited_damage;
+                            let tkey = format!(
+                                "reconstructed:{}:{}:{}",
+                                cr.provider_id.as_key(),
+                                cr.beneficiary_id,
+                                cr.rule_id
+                            );
+                            let row = transfers.entry(tkey).or_insert_with(|| RdpsTransferRow {
+                                provider_id: cr.provider_id.as_key(),
+                                beneficiary_id: cr.beneficiary_id,
+                                rule_id: cr.rule_id.clone(),
+                                name: cr.name.clone(),
+                                credited_damage: 0.0,
+                                reconstructed: true,
+                            });
+                            row.credited_damage += cr.credited_damage;
+                        }
+                        let a = actors.get_mut(&aid).unwrap();
+                        a.external_gain += gain;
+                        a.reconstructed_gain += gain;
+                        a.reconstructed_damage += take;
+                    }
+                }
+            }
+        }
+
+        for a in actors.values_mut() {
+            a.unreconstructed_damage = (a.damage - a.observed_damage - a.reconstructed_damage).max(0.0);
+        }
+
+        let mechanic_given: f64 = mechanics.values().map(|m| m.external_given).sum();
+        let total_given: f64 =
+            actors.values().map(|a| a.external_given).sum::<f64>() + mechanic_given;
+        let total_taken: f64 = actors.values().map(|a| a.external_gain).sum();
+        let given_taken_error = total_given - total_taken;
+        if !given_taken_error.is_finite()
+            || given_taken_error.abs() > 1e-9 * total_given.max(total_taken).max(1.0)
+        {
+            return base_unavail("estimate_not_conserved");
+        }
+
+        let difficulty = if self.buff_history.iter().any(|iv| {
+            self.domain.challenge_buff_ids.contains(&iv.buff_no)
+                && roster.contains(&iv.target_actor_hash)
+                && iv.start_ms <= c.counters_observed_ms
+                && iv.end_ms > c.start_ms
+        }) {
+            "challenge".to_string()
+        } else {
+            "normal".to_string()
+        };
+
+        let mut actor_list: Vec<RdpsActorSummary> = actors.into_values().collect();
+        actor_list.sort_by(|a, b| b.damage.total_cmp(&a.damage));
+
+        let mech_list: Vec<RdpsMechanicSummary> = mechanics
+            .into_values()
+            .filter(|m| m.external_given > 0.0)
+            .collect();
+
+        RdpsSnapshot {
+            status: "estimated".to_string(),
+            model: self.domain.policy.id.clone(),
+            policy_sha256: self.domain.policy_sha256.clone(),
+            difficulty,
+            npc_no: c.npc_no,
+            encounter_anchor: Some(c.start_observed_at.clone()),
+            through_observed_at: Some(c.counters_observed_at.clone()),
+            actors: actor_list,
+            mechanics: mech_list,
+            transfers: transfers.into_values().collect(),
+            given_taken_error,
+            reasons: reasons_set.into_keys().collect(),
+        }
+    }
+
+    pub fn buff_history(&self) -> &[BuffInterval] {
+        &self.buff_history
+    }
+
+    pub fn current_encounter_anchor(&self) -> Option<&str> {
+        self.current.as_ref().map(|c| c.start_observed_at.as_str())
+    }
+
+    pub fn current_encounter_ended(&self) -> bool {
+        self.current.as_ref().is_some_and(|c| c.end_ms.is_some())
+    }
+
+    pub fn current_hit_count(&self) -> usize {
+        self.current.as_ref().map(|c| c.hits.len()).unwrap_or(0)
+    }
+
+    pub fn current_counters(&self) -> Option<&[ActorStatisticRow]> {
+        self.current.as_ref().map(|c| c.counters.as_slice())
+    }
+}

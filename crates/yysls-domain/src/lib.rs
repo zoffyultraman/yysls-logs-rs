@@ -1,0 +1,345 @@
+pub mod combat_model;
+pub mod gap_reconstruction;
+pub mod hit_credit;
+pub mod personal_baseline;
+pub mod policy;
+pub mod resistance;
+pub mod rdps_stream;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hit_credit::{HitCreditInput, ProviderId, recorded_component_credit, simple_hit_credit};
+    use crate::personal_baseline::{ActiveEffect, ActorAttributesSnapshot};
+    use crate::policy::DomainContext;
+    use crate::rdps_stream::SimpleRdpsStream;
+    use crate::resistance::physical_resistance_multiplier;
+    use std::sync::Arc;
+    use yysls_proto::msgpack_rpc::{ActorStatisticRow, DamageHitEvent};
+    use yysls_proto::streams::{
+        AttributeEvent, BuffEvent, EncounterEvent, EncounterIdentityContext, NpcIdentityRow,
+    };
+    use yysls_types::ActorId;
+
+    fn load_domain() -> Arc<DomainContext> {
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        Arc::new(DomainContext::load(&dir).unwrap())
+    }
+
+    #[test]
+    fn loads_full_domain_context_with_verified_hashes() {
+        let domain = load_domain();
+        assert_eq!(domain.policy.id, "yysls-cn-simple-rdps-20261108-v48");
+        assert!(domain.rules_by_id.len() >= 25);
+        assert!(domain.personal_buff_ids.len() >= 150);
+        assert_eq!(domain.active_baseline.physical_penetration, 63.78);
+        assert_eq!(domain.active_baseline.attribute_penetration, 30.0);
+        // Verify unnormalized Wind (破竹风 = 5) attack weights preserved exactly
+        let wind = &domain.attack_weights[&5];
+        assert_eq!(wind.physical, 0.78);
+        assert_eq!(wind.attribute, 0.27);
+    }
+
+    #[test]
+    fn physical_resistance_piecewise_matches_upstream() {
+        assert!((physical_resistance_multiplier(-20.0).unwrap() - 1.1).abs() < 1e-12);
+        assert!((physical_resistance_multiplier(0.0).unwrap() - 1.0).abs() < 1e-12);
+        assert!((physical_resistance_multiplier(50.0).unwrap() - 0.5).abs() < 1e-12);
+        assert!((physical_resistance_multiplier(75.0).unwrap() - 0.25).abs() < 1e-12);
+        assert!((physical_resistance_multiplier(100.0).unwrap() - 0.20).abs() < 1e-12);
+    }
+
+    #[test]
+    fn channel_split_attack_pool_preserves_unnormalized_wind_weights() {
+        let domain = load_domain();
+        let dps = ActorId(0x1111_0000_0000_0001);
+        let healer = ActorId(0x2222_0000_0000_0002);
+        let boss = ActorId(0x9999_0000_0000_0009);
+        let wind_school = domain.liupai_by_id.get(&5).unwrap(); // 破竹·风 (0.78 + 0.27 = 1.05!)
+
+        // Shuogu 200228 (+12% attack on both physical and attribute channels)
+        let effects = vec![ActiveEffect {
+            buff_no: 200228,
+            level: 1,
+            charge_level: 1,
+            buff_instance_hash: "inst1".to_string(),
+            target_actor_hash: dps,
+            source_actor_hash: Some(healer),
+            ambiguous_stack_owner: false,
+            resource_change_success: None,
+        }];
+        let attrs = ActorAttributesSnapshot::default();
+        let res = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &effects,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(wind_school),
+                game_data_manifest_sha256: None,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: None,
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: Some(true),
+            },
+        )
+        .unwrap();
+
+        // Expected: each channel has L = ln(1.12), unweighted gain = 10000 * (1 - 1/1.12) = 1071.4285714...
+        // Total attack credit = unweighted * (0.78 + 0.27) = 1125.0!
+        let expected = 10000.0 * (1.0 - 1.0 / 1.12) * (0.78 + 0.27);
+        assert!((res.gain - expected).abs() < 1e-9, "got {} expected {}", res.gain, expected);
+        assert!(res.conservation_error.abs() < 1e-9);
+        assert_eq!(res.credit[0].provider_id, ProviderId::Actor(healer));
+    }
+
+    #[test]
+    fn hd_game_data_override_changes_duanshi_defense_per_stack() {
+        let domain = load_domain();
+        let legacy = domain.resolve_shared_rule(10245461, None).unwrap();
+        let hd_20261212 = domain
+            .resolve_shared_rule(
+                10245461,
+                Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+            )
+            .unwrap();
+        assert_eq!(legacy.defense_per_stack, Some(0.05));
+        assert_eq!(hd_20261212.defense_per_stack, Some(0.10));
+    }
+
+    #[test]
+    fn recorded_component_credit_conserves_joint_buluan_allocation() {
+        let domain = load_domain();
+        let dps = ActorId(1);
+        let sup_lin = ActorId(2);
+        let sup_buluan = ActorId(3);
+        let boss = ActorId(9);
+        let attrs = ActorAttributesSnapshot::default();
+        let effects = vec![ActiveEffect {
+            buff_no: 1058032, // 增伤·霖 +24%
+            level: 1,
+            charge_level: 1,
+            buff_instance_hash: "lin".to_string(),
+            target_actor_hash: dps,
+            source_actor_hash: Some(sup_lin),
+            ambiguous_stack_owner: false,
+            resource_change_success: None,
+        }];
+        let origin = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 1000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &effects,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: None,
+                game_data_manifest_sha256: None,
+                schema_preset: None,
+                raw_calcpoint_id: None,
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: Some(true),
+            },
+        )
+        .unwrap();
+
+        let rec = recorded_component_credit(1000.0, &origin, 0.30, dps, Some(sup_buluan), 0.20, "221004").unwrap();
+        assert!((rec.amount - 360.0).abs() < 1e-9);
+        let sum: f64 = rec.credit.iter().map(|c| c.credited_damage).sum();
+        assert!((sum - rec.gain).abs() < 1e-9);
+        assert_eq!(rec.credit.len(), 2);
+    }
+
+    #[test]
+    fn rdps_stream_end_to_end_conservation_with_xueji_and_gap_reconstruction() {
+        let domain = load_domain();
+        let mut stream = SimpleRdpsStream::new(domain, None);
+        let dps = ActorId(0xaaaa_0000_0000_0001);
+        let healer = ActorId(0xbbbb_0000_0000_0002);
+        let boss = ActorId(0xcccc_0000_0000_0009);
+        let space = ActorId(0xdddd_0000_0000_0001);
+
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800004),
+                custom_value_id: Some(228000042),
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+        };
+
+        // Encounter starts
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-23T08:00:00.000Z",
+            1_000_000,
+        );
+
+        // Initial boss W_DEF = 1000
+        stream.observe_attribute(&AttributeEvent {
+            target_actor_hash: Some(boss),
+            target_class: Some("Npc".to_string()),
+            attribute: Some("W_DEF".to_string()),
+            initial: true,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(1000.0),
+            reason: None,
+        });
+
+        // Healer applies 增伤·霖 (1058032) & Blood Sacrifice (1870156) with resourceChangeSuccess = true
+        stream.observe_buff(
+            &BuffEvent {
+                kind: "apply_candidate".to_string(),
+                raw_operation: Some(11),
+                target_actor_hash: Some(dps),
+                target_class: Some("Avatar".to_string()),
+                initial: false,
+                bag: Some("ac_buffs".to_string()),
+                buff_instance_hash: Some("b1".to_string()),
+                buff_no: Some(1058032),
+                level: Some(1),
+                charge_level: Some(1),
+                duration: Some(150.0),
+                duration_seconds: Some(15.0),
+                raw_start_timestamp: Some(100.0),
+                start_timestamp_seconds: None,
+                source_actor_hash: Some(healer),
+                source_changed: false,
+                resource_change_remaining: None,
+                resource_change_success: None,
+            },
+            1_000_100,
+        );
+        stream.observe_buff(
+            &BuffEvent {
+                kind: "apply_candidate".to_string(),
+                raw_operation: Some(11),
+                target_actor_hash: Some(dps),
+                target_class: Some("Avatar".to_string()),
+                initial: false,
+                bag: Some("ac_buffs".to_string()),
+                buff_instance_hash: Some("b2".to_string()),
+                buff_no: Some(1870156),
+                level: Some(1),
+                charge_level: Some(1),
+                duration: Some(100.0),
+                duration_seconds: Some(10.0),
+                raw_start_timestamp: Some(101.0),
+                start_timestamp_seconds: None,
+                source_actor_hash: Some(dps),
+                source_changed: false,
+                resource_change_remaining: Some(0.0),
+                resource_change_success: Some(true),
+            },
+            1_000_200,
+        );
+
+        // Statistic tick 0 (baseline before gap)
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 0.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 5000.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-23T08:00:00.500Z",
+            1_000_500,
+            Some(10),
+        );
+
+        // Captured hit: 10000 damage
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_001_000,
+            Some(20),
+        );
+
+        // Statistic tick 1: server reports 15000 (10000 captured + 5000 gap!)
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 15000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 10000.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-23T08:00:01.500Z",
+            1_001_500,
+            Some(30),
+        );
+
+        let snap = stream.snapshot();
+        assert_eq!(snap.status, "estimated");
+        assert_eq!(snap.difficulty, "challenge");
+        assert!(snap.given_taken_error.abs() < 1e-9);
+
+        let dps_row = snap.actors.iter().find(|a| a.id == dps).unwrap();
+        assert!((dps_row.observed_damage - 10000.0).abs() < 1e-6);
+        assert!((dps_row.reconstructed_damage - 5000.0).abs() < 1e-6);
+        assert!(dps_row.external_gain > 0.0);
+
+        let healer_row = snap.actors.iter().find(|a| a.id == healer).unwrap();
+        assert!(healer_row.external_given > 0.0);
+        assert!(healer_row.reconstructed_given > 0.0);
+
+        let xueji = snap.mechanics.iter().find(|m| m.id == "mechanic:xueji").unwrap();
+        assert!(xueji.external_given > 0.0);
+    }
+}

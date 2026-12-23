@@ -1,0 +1,19 @@
+[package]
+name = "yysls-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+hex = { workspace = true }
+prost-reflect = { workspace = true }
+rayon = { workspace = true }
+rmpv = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+yysls-config = { path = "../yysls-config" }
+yysls-types = { path = "../yysls-types" }
+zstd = { workspace = true }

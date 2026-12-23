@@ -74,6 +74,9 @@ jobs:
           $shimSize = [math]::Round((Get-Item "$out/yylogs上传器.exe").Length / 1KB, 1)
           Write-Host "Built yysls-logs.exe: ${mainSize} MB | yylogs上传器.exe: ${shimSize} KB"
 
+          & "target/x86_64-pc-windows-msvc/release/yysls-cli.exe" verify-config
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           Compress-Archive -Path "$out/*" -DestinationPath "dist/yysls-logs-rs-win-x64.zip" -Force
           $zipSize = [math]::Round((Get-Item "dist/yysls-logs-rs-win-x64.zip").Length / 1MB, 2)
           Write-Host "Packaged dist/yysls-logs-rs-win-x64.zip: ${zipSize} MB"
