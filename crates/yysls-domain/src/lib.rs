@@ -342,4 +342,35 @@ mod tests {
         let xueji = snap.mechanics.iter().find(|m| m.id == "mechanic:xueji").unwrap();
         assert!(xueji.external_given > 0.0);
     }
+
+    #[test]
+    fn resolves_guan_chao_ke_136_and_zhen_yue_race_display_names() {
+        let domain = load_domain();
+        let boss = ActorId(0x225f_5aae_d121_a444);
+        let ctx_136 = EncounterIdentityContext {
+            space_hash: ActorId(0x3f81_a3bc_caf2_2434),
+            dungeon_sid: Some(207),
+            dungeon_game_id: Some(490),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(75000180),
+                custom_value_id: None,
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+        };
+        let resolved = domain
+            .resolve_display_identity(
+                &ctx_136,
+                136,
+                Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+            )
+            .expect("npcNo 136 观潮客 should resolve");
+        assert_eq!(resolved.boss_name, "观潮客（普通模式）");
+        assert_eq!(resolved.boss_actor_hash, boss);
+        assert_eq!(domain.display_name_by_npc_no(136).as_deref(), Some("观潮客"));
+        assert_eq!(domain.display_name_by_npc_no(152).as_deref(), Some("枕月"));
+    }
 }

@@ -288,6 +288,39 @@ impl IdentityCache {
             }
         }
 
+        // Cross-build cache recovery: character actor hashes (SHA-256 of server entity ID)
+        // are stable across game client hotfixes, so merging sibling `identity-cache/*.json`
+        // files immediately recovers the player's own nickname and past teammates after updates.
+        if let Some(cache_dir) = version_file.parent() {
+            if let Ok(rd) = fs::read_dir(cache_dir) {
+                let mut sibling_files: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                            && p != &version_file
+                    })
+                    .collect();
+                sibling_files.sort();
+                for sib in sibling_files {
+                    if let Ok(bytes) = fs::read(&sib) {
+                        if let Ok(doc) = serde_json::from_slice::<Value>(strip_utf8_bom(&bytes)) {
+                            if let Some(arr) = doc.get("names") {
+                                if let Ok(rows) =
+                                    serde_json::from_value::<Vec<IdentityRecord>>(arr.clone())
+                                {
+                                    changed = self.merge(&rows, "cache") || changed;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let missing = self.names.is_empty() || needed.iter().any(|id| !self.names.contains_key(id));
         if missing && now_ms.saturating_sub(self.last_history_ms) >= 30_000 {
             self.last_history_ms = now_ms;

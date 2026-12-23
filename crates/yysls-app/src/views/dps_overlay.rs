@@ -241,12 +241,8 @@ impl Render for DpsOverlayView {
                                         cx.notify();
                                     }),
                                 ))
-                                .child(
-                                    small_pill(
-                                        if selected_hist.is_some() { "回当前" } else { "▶" },
-                                        selected_hist.is_some(),
-                                    )
-                                    .on_mouse_down(
+                                .when(selected_hist.is_some(), |el| {
+                                    el.child(small_pill("▶", false).on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
@@ -259,8 +255,16 @@ impl Render for DpsOverlayView {
                                             }
                                             cx.notify();
                                         }),
-                                    ),
-                                )
+                                    ))
+                                    .child(small_pill("回当前", true).on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.selected_history_idx = None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
                             })
                             .child(tab_button("伤害", tab == DpsTab::Damage).on_mouse_down(
                                 MouseButton::Left,
@@ -449,8 +453,22 @@ impl Render for DpsOverlayView {
                                             .child(
                                                 div()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .when(row.is_self && !privacy, |el| {
+                                                        el.text_color(rgb(0xf5cf83))
+                                                    })
                                                     .child(display_name),
                                             )
+                                            .when(row.is_self && !privacy, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(rgba(0xf5cf8333))
+                                                        .text_size(px(9.5))
+                                                        .text_color(rgb(0xf5cf83))
+                                                        .child("我"),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .text_size(px(10.5))
@@ -603,6 +621,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 qi_total: 420_000.0,
                 qi_dps: 2_540.0,
                 is_mechanic: false,
+                is_self: true,
             },
             DpsCombatantRow {
                 rank: 2,
@@ -617,6 +636,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 qi_total: 510_000.0,
                 qi_dps: 3_085.0,
                 is_mechanic: false,
+                is_self: false,
             },
             DpsCombatantRow {
                 rank: 3,
@@ -631,6 +651,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 qi_total: 690_000.0,
                 qi_dps: 4_174.0,
                 is_mechanic: false,
+                is_self: false,
             },
             DpsCombatantRow {
                 rank: 4,
@@ -645,6 +666,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 qi_total: 98_000.0,
                 qi_dps: 592.0,
                 is_mechanic: false,
+                is_self: false,
             },
             DpsCombatantRow {
                 rank: 5,
@@ -659,6 +681,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 qi_total: 0.0,
                 qi_dps: 0.0,
                 is_mechanic: true,
+                is_self: false,
             },
         ],
     }

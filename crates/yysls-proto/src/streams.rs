@@ -571,9 +571,109 @@ impl ProtoDecoderWorker {
         Ok(())
     }
 
+    fn extract_space_combat_names(
+        &mut self,
+        msg: &DynamicMessage,
+        parent: &[PropScalar],
+        out: &mut DecodedRpcOutput,
+        depth: usize,
+    ) {
+        if depth > 30 {
+            return;
+        }
+        let desc = msg.descriptor();
+        let mut path: Vec<PropScalar> = parent.to_vec();
+        if desc.name() == "PropItem" {
+            if let Some(pv) = msg.get_field_by_name("path") {
+                if let Value::List(list) = pv.as_ref() {
+                    if !list.is_empty() {
+                        path.clear();
+                        for it in list {
+                            if let Value::Message(pm) = it {
+                                if let Some((sc, _)) = decode_prop_value(pm, &self.dict) {
+                                    path.push(sc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if msg.has_field_by_name("name") {
+                if let Some(nv) = msg.get_field_by_name("name") {
+                    if let Value::Message(nm) = nv.as_ref() {
+                        if let Some((sc, _)) = decode_prop_value(nm, &self.dict) {
+                            path.push(sc);
+                        }
+                    }
+                }
+            }
+            if path.len() == 5 && msg.has_field_by_name("value") {
+                let p0_ok = matches!(&path[0], PropScalar::Bytes(b) if b == b"combat_stat")
+                    || path[0].as_key_str() == Some("combat_stat");
+                let p2_ok = matches!(
+                    &path[2],
+                    PropScalar::Bytes(b) if b == b"combat_stat_detail" || b == b"own_skill_detail"
+                ) || matches!(
+                    path[2].as_key_str(),
+                    Some("combat_stat_detail" | "own_skill_detail")
+                );
+                let p4_ok = path[4].as_key_str() == Some("name");
+                if p0_ok && p2_ok && p4_ok {
+                    if let PropScalar::Bytes(actor_bytes) = &path[3] {
+                        if !actor_bytes.is_empty() && actor_bytes.len() <= 256 {
+                            let val = msg.get_field_by_name("value").and_then(|v| match v.as_ref() {
+                                Value::Message(vm) => {
+                                    decode_prop_value(vm, &self.dict).map(|(s, _)| s)
+                                }
+                                _ => None,
+                            });
+                            if let Some(PropScalar::Bytes(name_bytes)) = val {
+                                if let Ok(name) = std::str::from_utf8(&name_bytes) {
+                                    if valid_nickname(name) {
+                                        let actor = hash_actor_id(actor_bytes);
+                                        if self.known_names.get(&actor).map(|s| s.as_str())
+                                            != Some(name)
+                                        {
+                                            self.known_names.insert(actor, name.to_string());
+                                            out.identities.push(WireIdentityEvent {
+                                                id_hash: actor,
+                                                name: name.to_string(),
+                                                name_source: "wire.combat_stat_detail.name"
+                                                    .to_string(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (_, val) in msg.fields() {
+            match val {
+                Value::Message(sub) => {
+                    self.extract_space_combat_names(sub, &path, out, depth + 1);
+                }
+                Value::List(items) => {
+                    for it in items {
+                        if let Value::Message(sub) = it {
+                            self.extract_space_combat_names(sub, &path, out, depth + 1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn extract_encounter_and_identity(&mut self, msg: &DynamicMessage, out: &mut DecodedRpcOutput) {
         let desc = msg.descriptor();
         let typ = desc.name();
+        if typ == "SpaceData" {
+            self.extract_space_combat_names(msg, &[], out, 0);
+            return;
+        }
         let initial = typ == "AreaCreateEntityMsg";
 
         // Collect flattened (path, value, oper, eid) from props if present
@@ -653,15 +753,22 @@ impl ProtoDecoderWorker {
             }
         }
 
-        // Identity: Avatar base.nickname
+        // Identity: Avatar / MainPlayer base.nickname
         let avatar_actor = if typ == "AreaCreateEntityMsg"
-            && msg_bytes(msg, "name").as_deref() == Some(b"Avatar")
+            && matches!(
+                msg_bytes(msg, "name").as_deref(),
+                Some(b"Avatar" | b"MainPlayer")
+            )
         {
             msg_bytes(msg, "id").map(|b| hash_actor_id(&b))
         } else if typ == "AoiProp" {
             msg_u64(msg, "guid").and_then(|g| {
                 let a = self.guids.get(&g).copied()?;
-                (self.classes.get(&a).map(|s| s.as_str()) == Some("Avatar")).then_some(a)
+                matches!(
+                    self.classes.get(&a).map(|s| s.as_str()),
+                    Some("Avatar" | "MainPlayer")
+                )
+                .then_some(a)
             })
         } else {
             None

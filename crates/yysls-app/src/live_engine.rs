@@ -68,6 +68,7 @@ pub struct DpsCombatantRow {
     pub qi_total: f64,
     pub qi_dps: f64,
     pub is_mechanic: bool,
+    pub is_self: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +216,7 @@ pub struct LiveOverlayEngine {
     boss_qi: BossQiTracker,
     actor_hp: FxHashMap<ActorId, ActorHpState>,
     boss_markers: Vec<BossHpMarker>,
+    custom_boss_names: FxHashMap<i64, String>,
     last_stat_npc_no: Option<i64>,
 
     // Buff monitor
@@ -236,6 +238,8 @@ impl LiveOverlayEngine {
         let schools_catalog = OverlaySchoolsCatalog::load(resources_dir).unwrap_or_default();
         let boss_markers = read_boss_markers(&data_dir);
         let monitor_selection = read_monitor_selection(&data_dir);
+        let custom_boss_names = read_custom_boss_names(&data_dir);
+        let live_names = seed_cached_names(&data_dir);
 
         let rdps = SimpleRdpsStream::new(Arc::clone(&domain), None);
 
@@ -252,7 +256,7 @@ impl LiveOverlayEngine {
             session_capture_dir: None,
             ledger: LedgerWriter::new(),
             identity_cache: None,
-            live_names: FxHashMap::default(),
+            live_names,
             rdps,
             combat: CombatModel::new(),
             last_rdps_snapshot: None,
@@ -267,6 +271,7 @@ impl LiveOverlayEngine {
             boss_qi: BossQiTracker::default(),
             actor_hp: FxHashMap::default(),
             boss_markers,
+            custom_boss_names,
             last_stat_npc_no: None,
             monitor_selection,
             live_buffs: FxHashMap::default(),
@@ -1035,6 +1040,31 @@ impl LiveOverlayEngine {
                 return Some((id.boss_name, id.boss_actor_hash, None));
             }
         }
+
+        // Display-only fallback for pre-pull or uncatalogued dungeon bosses:
+        // select the highest HP_MAX live dungeon NPC (excluding dummy/prop templates 103300000/103300001).
+        let best_npc = ctx
+            .npcs
+            .iter()
+            .filter(|n| !matches!(n.npc_template_no, Some(103300000 | 103300001)))
+            .filter_map(|n| {
+                let st = self.actor_hp.get(&n.actor_hash)?;
+                let max_hp = st.hp_max.filter(|&m| m > 0.0)?;
+                Some((n.actor_hash, max_hp))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((actor, _)) = best_npc {
+            let fallback_name = stat_npc
+                .and_then(|n| {
+                    self.custom_boss_names
+                        .get(&n)
+                        .cloned()
+                        .or_else(|| self.domain.display_name_by_npc_no(n))
+                        .or_else(|| Some(format!("首领 · npcNo {n}")))
+                })
+                .unwrap_or_else(|| "首领目标".to_string());
+            return Some((fallback_name, actor, None));
+        }
         None
     }
 
@@ -1082,8 +1112,13 @@ impl LiveOverlayEngine {
         let base_boss_name = self
             .resolve_current_boss()
             .map(|(n, _, _)| n)
+            .or_else(|| self.custom_boss_names.get(&fight.npc_no).cloned())
+            .or_else(|| self.domain.display_name_by_npc_no(fight.npc_no))
             .unwrap_or_else(|| format!("首领 · npcNo {}", fight.npc_no));
         let title = format_difficulty_name(&base_boss_name, diff_mode);
+        let active_self = self
+            .pinned_self_actor
+            .or_else(|| self.self_actor_candidates.first().copied());
 
         let rdps_by_actor: FxHashMap<ActorId, (f64, f64)> = rdps_snap
             .map(|s| {
@@ -1117,6 +1152,7 @@ impl LiveOverlayEngine {
                     qi_total,
                     qi_dps: qi_total / duration_secs,
                     is_mechanic: false,
+                    is_self: active_self == Some(a.id_hash),
                 }
             })
             .collect();
@@ -1137,6 +1173,7 @@ impl LiveOverlayEngine {
                         qi_total: 0.0,
                         qi_dps: 0.0,
                         is_mechanic: true,
+                        is_self: false,
                     });
                 }
             }
@@ -1177,12 +1214,26 @@ impl LiveOverlayEngine {
     }
 
     pub fn snapshot_dps(&self, now_ms: i64) -> DpsUiSnapshot {
+        let active_self = self
+            .pinned_self_actor
+            .or_else(|| self.self_actor_candidates.first().copied());
+        let mut history = self.archived_fights.clone();
+        for fight in &mut history {
+            for row in &mut fight.rows {
+                if let Some(aid) = row.actor_id {
+                    if let Some(name) = self.live_names.get(&aid) {
+                        row.name = name.clone();
+                    }
+                    row.is_self = active_self == Some(aid);
+                }
+            }
+        }
         DpsUiSnapshot {
             status_label: self.status_label.clone(),
             status_detail: self.status_detail.clone(),
             capture_live: self.capture_live,
             current: self.build_current_fight_snapshot(now_ms),
-            history: self.archived_fights.clone(),
+            history,
         }
     }
 
@@ -1445,4 +1496,67 @@ pub fn save_monitor_selection(
             selection: selection.to_vec(),
         },
     )
+}
+
+/// Optional user-defined boss display names (`%APPDATA%\YyslsLogs\custom-boss-names.json`),
+/// e.g. `{"136": "观潮客"}`.
+pub fn read_custom_boss_names(data_dir: &Path) -> FxHashMap<i64, String> {
+    let mut out = FxHashMap::default();
+    let p = data_dir.join("custom-boss-names.json");
+    let Ok(raw) = fs::read(&p) else {
+        return out;
+    };
+    let Ok(map) = serde_json::from_slice::<BTreeMap<String, String>>(&raw) else {
+        return out;
+    };
+    for (k, v) in map {
+        let trimmed = v.trim();
+        if let Ok(npc_no) = k.trim().parse::<i64>() {
+            if !trimmed.is_empty() {
+                out.insert(npc_no, trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Pre-load known character nicknames across all `identity-cache/*.json` files on startup
+/// so players (including the local player on mid-session attach or after client updates)
+/// display their real names immediately.
+fn seed_cached_names(data_dir: &Path) -> FxHashMap<ActorId, String> {
+    let mut best: FxHashMap<ActorId, (String, String)> = FxHashMap::default();
+    let mut files = vec![data_dir.join("identity-cache.json")];
+    let cache_dir = data_dir.join("identity-cache");
+    if let Ok(rd) = fs::read_dir(&cache_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
+                files.push(p);
+            }
+        }
+    }
+    for path in files {
+        let Ok(raw) = fs::read(&path) else { continue };
+        let Ok(doc) = serde_json::from_slice::<Value>(&raw) else { continue };
+        let Some(arr) = doc.get("names").and_then(|v| v.as_array()) else { continue };
+        for item in arr {
+            let Ok(rec) = serde_json::from_value::<IdentityRecord>(item.clone()) else { continue };
+            let trimmed = rec.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(aid) = ActorId::from_hex_16(&rec.id_hash) else { continue };
+            let replace = best
+                .get(&aid)
+                .is_none_or(|(prev_at, _)| rec.observed_at.as_str() > prev_at.as_str());
+            if replace {
+                best.insert(aid, (rec.observed_at, trimmed.to_string()));
+            }
+        }
+    }
+    best.into_iter().map(|(k, (_, name))| (k, name)).collect()
 }

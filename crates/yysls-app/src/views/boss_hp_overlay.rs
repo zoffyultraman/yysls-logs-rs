@@ -87,9 +87,25 @@ impl Render for BossHpOverlayView {
 
         let hp_label = match (self.live.real_hp, self.live.real_hp_max) {
             (Some(hp), Some(max)) if max > 0.0 => {
-                format!("{} / {}  ({real_pct:.1}%)", format_hp(hp), format_hp(max))
+                format!(
+                    "{real_pct:.1}%  ({} / {})",
+                    format_exact_hp(hp),
+                    format_exact_hp(max)
+                )
             }
             _ => format!("{real_pct:.1}%"),
+        };
+        let split_real_label = match (self.live.real_hp, self.live.real_hp_max) {
+            (Some(hp), Some(max)) if max > 0.0 => {
+                format!("真 {real_pct:.1}% ({} / {})", format_exact_hp(hp), format_exact_hp(max))
+            }
+            _ => format!("真 {real_pct:.1}%"),
+        };
+        let split_fake_label = match (self.live.fake_hp, self.live.fake_hp_max) {
+            (Some(hp), Some(max)) if max > 0.0 => {
+                format!("假 {fake_pct:.1}% ({} / {})", format_exact_hp(hp), format_exact_hp(max))
+            }
+            _ => format!("假 {fake_pct:.1}%"),
         };
 
         // Pick next suggested marker threshold not yet present
@@ -343,10 +359,10 @@ impl Render for BossHpOverlayView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .text_size(px(11.5))
+                                        .text_size(px(11.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(format!("真 {real_pct:.1}%"))
-                                        .child(format!("假 {fake_pct:.1}%")),
+                                        .child(split_real_label)
+                                        .child(split_fake_label),
                                 )
                             })
                             // Threshold Marker Ticks
@@ -413,12 +429,16 @@ impl Render for BossHpOverlayView {
     }
 }
 
-fn format_hp(val: f64) -> String {
-    if val >= 100_000_000.0 {
-        format!("{:.2}亿", val / 100_000_000.0)
-    } else if val >= 10_000.0 {
-        format!("{:.1}万", val / 10_000.0)
-    } else {
-        format!("{:.0}", val)
+fn format_exact_hp(val: f64) -> String {
+    let n = val.max(0.0).round() as u64;
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
     }
+    out
 }

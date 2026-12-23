@@ -717,7 +717,8 @@ impl DomainContext {
         }
     }
 
-    /// Presentation-only display name resolver matching `encounter-display-name.cjs`.
+    /// Presentation-only display name resolver matching `encounter-display-name.cjs`
+    /// plus verified supplemental entries for encounters not yet listed in upstream 0.5.7.
     pub fn resolve_display_identity(
         &self,
         ctx: &EncounterIdentityContext,
@@ -727,52 +728,166 @@ impl DomainContext {
         if let Some(existing) = self.resolve_attribution_boss(ctx, statistic_npc_no) {
             return Some(existing);
         }
-        let sha = game_data_manifest_sha256?;
-        let profile = self.display_names.profiles.get(sha)?;
-        let preset_allowed = profile.schema_profile_ids.iter().any(|id| {
-            self.schema_profile_counts
-                .get(id)
-                .copied()
-                == Some(ctx.preset)
-        });
-        if !preset_allowed {
-            return None;
+        if let Some(sha) = game_data_manifest_sha256 {
+            if let Some(profile) = self.display_names.profiles.get(sha) {
+                let preset_allowed = profile.schema_profile_ids.iter().any(|id| {
+                    self.schema_profile_counts.get(id).copied() == Some(ctx.preset)
+                });
+                if preset_allowed {
+                    let mut matches = Vec::new();
+                    for entry in &profile.entries {
+                        let m = &entry.matcher;
+                        if ctx.dungeon_sid != Some(m.dungeon_sid)
+                            || ctx.dungeon_game_id != Some(m.dungeon_game_id)
+                            || statistic_npc_no != m.statistic_npc_no
+                        {
+                            continue;
+                        }
+                        for npc in &ctx.npcs {
+                            if npc.npc_template_no == Some(m.npc_template_no)
+                                && npc.custom_value_id == m.custom_value_id
+                                && npc.serial_id == Some(m.serial_id)
+                                && npc.dungeon_serial_id == m.dungeon_serial_id
+                            {
+                                let mode = entry
+                                    .difficulty
+                                    .as_ref()
+                                    .map(|d| d.mode.as_str())
+                                    .unwrap_or("normal");
+                                matches.push(ResolvedBossIdentity {
+                                    boss_name: format_difficulty_name(&entry.boss_name, mode),
+                                    dungeon_name: None,
+                                    boss_actor_hash: npc.actor_hash,
+                                    display_only: true,
+                                    difficulty: entry.difficulty.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if matches.len() == 1 {
+                        return matches.pop();
+                    }
+                }
+            }
         }
-        let mut matches = Vec::new();
-        for entry in &profile.entries {
-            let m = &entry.matcher;
-            if ctx.dungeon_sid != Some(m.dungeon_sid)
-                || ctx.dungeon_game_id != Some(m.dungeon_game_id)
-                || statistic_npc_no != m.statistic_npc_no
+
+        // Verified supplemental display-only tuples (keeps upstream JSON files byte-exact
+        // and never alters `resolve_attribution_boss` / rDPS calculation).
+        struct SupplementalBossTuple {
+            boss_name: &'static str,
+            dungeon_sid: i64,
+            dungeon_game_id: i64,
+            statistic_npc_no: i64,
+            npc_template_no: i64,
+            custom_value_id: Option<i64>,
+            serial_id: i64,
+            dungeon_serial_id: i64,
+            mode: &'static str,
+            variant: &'static str,
+        }
+        const SUPPLEMENTAL: &[SupplementalBossTuple] = &[
+            // 沧流走虺（五人本）老二：观潮客
+            SupplementalBossTuple {
+                boss_name: "观潮客",
+                dungeon_sid: 207,
+                dungeon_game_id: 490,
+                statistic_npc_no: 136,
+                npc_template_no: 75000180,
+                custom_value_id: None,
+                serial_id: 2,
+                dungeon_serial_id: 2,
+                mode: "normal",
+                variant: "normal",
+            },
+            // 枕月（普通竞速）
+            SupplementalBossTuple {
+                boss_name: "枕月",
+                dungeon_sid: 262,
+                dungeon_game_id: 603,
+                statistic_npc_no: 152,
+                npc_template_no: 117000001,
+                custom_value_id: Some(1170000011),
+                serial_id: 2,
+                dungeon_serial_id: 2,
+                mode: "normal",
+                variant: "race-basic",
+            },
+            // 枕月（挑战竞速）
+            SupplementalBossTuple {
+                boss_name: "枕月",
+                dungeon_sid: 260,
+                dungeon_game_id: 602,
+                statistic_npc_no: 152,
+                npc_template_no: 117000001,
+                custom_value_id: Some(1170000012),
+                serial_id: 2,
+                dungeon_serial_id: 2,
+                mode: "challenge",
+                variant: "race-challenge",
+            },
+        ];
+
+        let mut sup_matches = Vec::new();
+        for entry in SUPPLEMENTAL {
+            if ctx.dungeon_sid != Some(entry.dungeon_sid)
+                || ctx.dungeon_game_id != Some(entry.dungeon_game_id)
+                || statistic_npc_no != entry.statistic_npc_no
             {
                 continue;
             }
             for npc in &ctx.npcs {
-                if npc.npc_template_no == Some(m.npc_template_no)
-                    && npc.custom_value_id == m.custom_value_id
-                    && npc.serial_id == Some(m.serial_id)
-                    && npc.dungeon_serial_id == m.dungeon_serial_id
+                if npc.npc_template_no == Some(entry.npc_template_no)
+                    && npc.custom_value_id == entry.custom_value_id
+                    && npc.serial_id == Some(entry.serial_id)
+                    && npc.dungeon_serial_id == entry.dungeon_serial_id
                 {
-                    let mode = entry
-                        .difficulty
-                        .as_ref()
-                        .map(|d| d.mode.as_str())
-                        .unwrap_or("normal");
-                    matches.push(ResolvedBossIdentity {
-                        boss_name: format_difficulty_name(&entry.boss_name, mode),
+                    sup_matches.push(ResolvedBossIdentity {
+                        boss_name: format_difficulty_name(entry.boss_name, entry.mode),
                         dungeon_name: None,
                         boss_actor_hash: npc.actor_hash,
                         display_only: true,
-                        difficulty: entry.difficulty.clone(),
+                        difficulty: Some(EncounterDifficultyInfo {
+                            mode: entry.mode.to_string(),
+                            variant: Some(entry.variant.to_string()),
+                            basis: "supplemental-display-catalog".to_string(),
+                            buff_no: None,
+                        }),
                     });
                 }
             }
         }
-        if matches.len() == 1 {
-            matches.pop()
-        } else {
-            None
+        if sup_matches.len() == 1 {
+            return sup_matches.pop();
         }
+        None
+    }
+
+    /// Presentation-only fallback boss name by `statisticNpcNo` (for mid-fight attach before
+    /// `SpaceData` arrives, or new difficulty variants of known bosses). Never used for rDPS.
+    pub fn display_name_by_npc_no(&self, statistic_npc_no: i64) -> Option<String> {
+        let strip_mode = |name: &str| -> String {
+            name.strip_suffix("（普通模式）")
+                .or_else(|| name.strip_suffix("（挑战模式）"))
+                .or_else(|| name.strip_suffix("（普通竞速）"))
+                .unwrap_or(name)
+                .to_string()
+        };
+        if statistic_npc_no == 136 {
+            return Some("观潮客".to_string());
+        }
+        for entry in &self.scoped_catalog.entries {
+            if entry.matcher.statistic_npc_no == statistic_npc_no {
+                return Some(strip_mode(&entry.boss_name));
+            }
+        }
+        for prof in self.display_names.profiles.values() {
+            for entry in &prof.entries {
+                if entry.matcher.statistic_npc_no == statistic_npc_no {
+                    return Some(strip_mode(&entry.boss_name));
+                }
+            }
+        }
+        None
     }
 
     pub fn resource_change_rules(&self) -> FxHashMap<u32, i64> {
