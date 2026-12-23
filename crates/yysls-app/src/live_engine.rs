@@ -67,8 +67,10 @@ pub struct DpsCombatantRow {
     pub dps: f64,
     pub rdps: f64,
     pub rdps_delta: f64,
-    pub qi_total: f64,
-    pub qi_dps: f64,
+    /// Validated per-actor outgoing Qi damage (`None` when the game protocol provides
+    /// no per-source Qi counter — never inferred from `Behit.hurt` or target Qi bar loss).
+    pub qi_total: Option<f64>,
+    pub qi_dps: Option<f64>,
     pub is_mechanic: bool,
     pub is_self: bool,
 }
@@ -275,8 +277,7 @@ pub struct LiveOverlayEngine {
     active_battle_ledger: Option<ActiveBattleLedger>,
     last_finalized_battle: Option<ActiveBattleLedger>,
 
-    // Per-fight Qi damage & school display (display-only!)
-    actor_qi_damage: FxHashMap<ActorId, f64>,
+    // Per-fight school display (display-only!)
     actor_school_totals: FxHashMap<ActorId, FxHashMap<u32, (SchoolPresentation, f64, u64)>>,
     current_fight_has_xueji: bool,
     archived_fights: Vec<ArchivedFightSnapshot>,
@@ -337,7 +338,6 @@ impl LiveOverlayEngine {
             battle_counter: 0,
             active_battle_ledger: None,
             last_finalized_battle: None,
-            actor_qi_damage: FxHashMap::default(),
             actor_school_totals: FxHashMap::default(),
             current_fight_has_xueji: false,
             archived_fights: Vec::new(),
@@ -708,7 +708,6 @@ impl LiveOverlayEngine {
                         self.combat.archive();
                         self.finalize_active_battle_ledger();
                         self.last_finalized_battle = None;
-                        self.actor_qi_damage.clear();
                         self.actor_school_totals.clear();
                         self.boss_qi = BossQiTracker::default();
                         for st in self.actor_hp.values_mut() {
@@ -830,16 +829,11 @@ impl LiveOverlayEngine {
             }
         }
 
-        // 6. Damage hits (rDPS + school display inference + Qi hurt accumulation + ledger)
+        // 6. Damage hits (rDPS + school display inference + ledger)
+        // Note: `hit.hurt` is effective HP change (including heals), NOT per-source Qi damage.
         for hit in &out.damage_events {
             self.rdps.observe_damage(hit, obs_ms, Some(ordinal));
             if hit.source_actor_hash != hit.target_actor_hash {
-                if hit.hurt.is_finite() && hit.hurt > 0.0 {
-                    *self
-                        .actor_qi_damage
-                        .entry(hit.source_actor_hash)
-                        .or_insert(0.0) += hit.hurt;
-                }
                 if hit.amount.is_finite() && hit.amount > 0.0 {
                     if let Some(school) = self
                         .schools_catalog
@@ -918,7 +912,6 @@ impl LiveOverlayEngine {
                         self.archive_current_fight_snapshot(obs_ms);
                         self.finalize_active_battle_ledger();
                         self.last_finalized_battle = None;
-                        self.actor_qi_damage.clear();
                         self.actor_school_totals.clear();
                         self.boss_qi = BossQiTracker::default();
                         for st in self.actor_hp.values_mut() {
@@ -1396,15 +1389,13 @@ impl LiveOverlayEngine {
                 let (school_name, school_rgb) = self.primary_school_for(a.id_hash);
                 let (given, gain) = rdps_by_actor.get(&a.id_hash).copied().unwrap_or((0.0, 0.0));
                 let rdps_total = (a.damage - gain + given).max(0.0);
-                let qi_total = self.actor_qi_damage.get(&a.id_hash).copied().unwrap_or(0.0);
-                let (dps, rdps_val, rdps_delta, qi_dps) = match duration_secs {
+                let (dps, rdps_val, rdps_delta) = match duration_secs {
                     Some(secs) => (
                         a.damage / secs,
                         rdps_total / secs,
                         (given - gain) / secs,
-                        qi_total / secs,
                     ),
-                    None => (0.0, 0.0, 0.0, 0.0),
+                    None => (0.0, 0.0, 0.0),
                 };
                 DpsCombatantRow {
                     rank: 0,
@@ -1416,8 +1407,10 @@ impl LiveOverlayEngine {
                     dps,
                     rdps: rdps_val,
                     rdps_delta,
-                    qi_total,
-                    qi_dps,
+                    // Aligned with upstream YyslsLogs: never fabricate per-player Qi output
+                    // from `Behit.hurt` or Boss Qi bar loss.
+                    qi_total: None,
+                    qi_dps: None,
                     is_mechanic: false,
                     is_self: active_self == Some(a.id_hash),
                 }
@@ -1438,8 +1431,8 @@ impl LiveOverlayEngine {
                         dps: 0.0,
                         rdps: rate,
                         rdps_delta: rate,
-                        qi_total: 0.0,
-                        qi_dps: 0.0,
+                        qi_total: None,
+                        qi_dps: None,
                         is_mechanic: true,
                         is_self: false,
                     });
@@ -1872,8 +1865,8 @@ mod tests {
             dps: total_damage / 100.0,
             rdps,
             rdps_delta: 0.0,
-            qi_total: 0.0,
-            qi_dps: 0.0,
+            qi_total: None,
+            qi_dps: None,
             is_mechanic,
             is_self: false,
         }

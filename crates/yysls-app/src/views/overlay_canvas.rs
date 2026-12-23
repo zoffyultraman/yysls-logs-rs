@@ -1304,7 +1304,8 @@ impl OverlayCanvasView {
             DpsTab::Qi => {
                 rows.sort_by(|a, b| {
                     b.qi_total
-                        .total_cmp(&a.qi_total)
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.qi_total.unwrap_or(-1.0))
                         .then_with(|| b.total_damage.total_cmp(&a.total_damage))
                 });
             }
@@ -1315,8 +1316,13 @@ impl OverlayCanvasView {
                 .iter()
                 .map(|r| r.total_damage)
                 .fold(1.0_f64, f64::max),
-            DpsTab::Qi => rows.iter().map(|r| r.qi_total).fold(1.0_f64, f64::max),
+            DpsTab::Qi => rows
+                .iter()
+                .filter_map(|r| r.qi_total)
+                .fold(0.0_f64, f64::max),
         };
+        let qi_data_unavailable =
+            tab == DpsTab::Qi && !rows.is_empty() && rows.iter().all(|r| r.qi_total.is_none());
 
         let ctl_s = s.clamp(0.9, 1.45);
         let col_rank_w = sp(24.0);
@@ -1652,13 +1658,13 @@ impl OverlayCanvasView {
                         div()
                             .w(col_total_w)
                             .text_right()
-                            .child(if tab == DpsTab::Damage { "总伤害" } else { "真气总计" }),
+                            .child(if tab == DpsTab::Damage { "总伤害" } else { "真气输出" }),
                     )
                     .child(
                         div()
                             .w(col_rate_w)
                             .text_right()
-                            .child(if tab == DpsTab::Damage { "秒伤" } else { "秒真气" }),
+                            .child(if tab == DpsTab::Damage { "秒伤" } else { "真气 DPS" }),
                     )
                     .when(tab == DpsTab::Damage, |el| {
                         el.child(div().w(col_rdps_w).text_right().child("rDPS"))
@@ -1671,6 +1677,21 @@ impl OverlayCanvasView {
                     .flex_col()
                     .gap(sp(1.5))
                     .p(sp(3.5))
+                    .when(qi_data_unavailable, |el| {
+                        el.child(
+                            div()
+                                .px(sp(7.0))
+                                .py(sp(4.0))
+                                .mb(sp(2.0))
+                                .rounded(sp(3.5))
+                                .bg(rgba(0x3D26_0880))
+                                .border_1()
+                                .border_color(rgba(0xF59E_0B55))
+                                .text_size(sp(10.5))
+                                .text_color(hud.alert_amber)
+                                .child("真气：数据待验证 · 游戏协议暂未下发逐人真气输出（不使用气血 hurt 代替）"),
+                        )
+                    })
                     .when(rows.is_empty(), |el| {
                         el.py(sp(16.0))
                             .items_center()
@@ -1691,7 +1712,10 @@ impl OverlayCanvasView {
                     .children(rows.into_iter().enumerate().map(|(row_i, row)| {
                         let ratio = match tab {
                             DpsTab::Damage => (row.total_damage / max_val).clamp(0.03, 1.0),
-                            DpsTab::Qi => (row.qi_total / max_val).clamp(0.03, 1.0),
+                            DpsTab::Qi => match row.qi_total {
+                                Some(v) if max_val > 0.0 => (v / max_val).clamp(0.03, 1.0),
+                                _ => 0.0,
+                            },
                         };
                         let display_rank = row_i + 1;
                         let display_name = if row.is_mechanic {
@@ -1717,15 +1741,11 @@ impl OverlayCanvasView {
                                     "---".to_string()
                                 },
                             ),
-                            DpsTab::Qi => (
-                                format_compact(row.qi_total),
-                                if has_duration {
-                                    format_rate(row.qi_dps)
-                                } else {
-                                    "---".to_string()
-                                },
-                                String::new(),
-                            ),
+                            DpsTab::Qi => {
+                                let (qt, qd) =
+                                    format_qi_cells(row.qi_total, row.qi_dps, has_duration);
+                                (qt, qd, String::new())
+                            }
                         };
 
                         div()
@@ -3284,6 +3304,23 @@ fn format_rate(val: f64) -> String {
     }
 }
 
+fn format_qi_cells(
+    qi_total: Option<f64>,
+    qi_dps: Option<f64>,
+    has_duration: bool,
+) -> (String, String) {
+    let total_str = match qi_total {
+        Some(v) => format_compact(v),
+        None => "—".to_string(),
+    };
+    let rate_str = match qi_dps {
+        Some(v) if has_duration => format_rate(v),
+        Some(_) => "---".to_string(),
+        None => "—".to_string(),
+    };
+    (total_str, rate_str)
+}
+
 fn format_exact_hp(val: f64) -> String {
     let n = val.max(0.0).round() as u64;
     let s = n.to_string();
@@ -3391,8 +3428,8 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 dps: 69_086.0,
                 rdps: 63_420.0,
                 rdps_delta: -5_666.0,
-                qi_total: 420_000.0,
-                qi_dps: 2_540.0,
+                qi_total: None,
+                qi_dps: None,
                 is_mechanic: false,
                 is_self: true,
             },
@@ -3406,8 +3443,8 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 dps: 59_588.0,
                 rdps: 61_920.0,
                 rdps_delta: 2_332.0,
-                qi_total: 510_000.0,
-                qi_dps: 3_085.0,
+                qi_total: None,
+                qi_dps: None,
                 is_mechanic: false,
                 is_self: false,
             },
@@ -3421,8 +3458,8 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 dps: 53_901.0,
                 rdps: 56_810.0,
                 rdps_delta: 2_909.0,
-                qi_total: 690_000.0,
-                qi_dps: 4_174.0,
+                qi_total: None,
+                qi_dps: None,
                 is_mechanic: false,
                 is_self: false,
             },
@@ -3436,8 +3473,8 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
                 dps: 11_736.0,
                 rdps: 18_450.0,
                 rdps_delta: 6_714.0,
-                qi_total: 98_000.0,
-                qi_dps: 592.0,
+                qi_total: None,
+                qi_dps: None,
                 is_mechanic: false,
                 is_self: false,
             },
@@ -3629,5 +3666,21 @@ mod tests {
         assert!((l_split_r - 0.1).abs() < 1e-6 && (w_split_r - 0.3).abs() < 1e-6);
         let (l_split_f, w_split_f) = calc_centered_shield_span(60.0, 0.5, 0.5);
         assert!((l_split_f - 0.6).abs() < 1e-6 && (w_split_f - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unverified_qi_cells_display_dash_instead_of_hurt_placeholder() {
+        assert_eq!(
+            format_qi_cells(None, None, true),
+            ("—".to_string(), "—".to_string())
+        );
+        assert_eq!(
+            format_qi_cells(Some(1_000.0), Some(100.0), true),
+            ("1000".to_string(), "100".to_string())
+        );
+        assert_eq!(
+            format_qi_cells(Some(1_000.0), Some(100.0), false),
+            ("1000".to_string(), "---".to_string())
+        );
     }
 }
