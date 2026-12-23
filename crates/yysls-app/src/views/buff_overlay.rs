@@ -1,5 +1,8 @@
+use crate::live_engine::{BuffUiSnapshot, MonitorTargetItem};
+use crate::tray_hotkeys::AppCommand;
 use crate::views::rgb_alpha;
 use crate::win32_overlay::Win32OverlayHandle;
+use async_channel::Sender;
 use gpui::prelude::*;
 use gpui::{Context, Entity, MouseButton, Window, div, px, rgb, rgba};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -13,21 +16,13 @@ enum TargetScope {
     BossDebuff,
 }
 
-#[derive(Clone)]
-struct SelectedBuff {
-    name: String,
-    primary_id: u32,
-    scope: TargetScope,
-}
-
-#[derive(Clone)]
-struct DemoBuffCard {
-    title: &'static str,
-    detail: &'static str,
-    remaining_secs: f32,
-    duration_secs: f32,
-    accent_rgb: u32,
-    scope: TargetScope,
+impl TargetScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SelfBuff => "self",
+            Self::BossDebuff => "boss",
+        }
+    }
 }
 
 pub struct BuffOverlayView {
@@ -37,10 +32,10 @@ pub struct BuffOverlayView {
     query: String,
     search_input: Entity<InputState>,
     catalog: Arc<MonitorBuffCatalog>,
-    selected: Vec<SelectedBuff>,
-    demo_cards: Vec<DemoBuffCard>,
+    live: BuffUiSnapshot,
     theme: OverlayTheme,
     overlay_handle: Option<Win32OverlayHandle>,
+    cmd_tx: Sender<AppCommand>,
 }
 
 impl BuffOverlayView {
@@ -48,10 +43,13 @@ impl BuffOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
         catalog: Arc<MonitorBuffCatalog>,
+        initial_live: BuffUiSnapshot,
         theme: OverlayTheme,
+        cmd_tx: Sender<AppCommand>,
     ) -> Self {
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入中文 Buff 名或 ID（如：烁鼓 / 四时 / 10208233）")
+            InputState::new(window, cx)
+                .placeholder("输入中文 Buff 名或 ID（如：烁鼓 / 四时 / 10208233）")
         });
 
         cx.subscribe(&search_input, |this, state, event: &InputEvent, cx| {
@@ -69,59 +67,10 @@ impl BuffOverlayView {
             query: String::new(),
             search_input,
             catalog,
-            selected: vec![
-                SelectedBuff {
-                    name: "烁鼓".to_string(),
-                    primary_id: 200228,
-                    scope: TargetScope::SelfBuff,
-                },
-                SelectedBuff {
-                    name: "四时无常调息".to_string(),
-                    primary_id: 10208233,
-                    scope: TargetScope::SelfBuff,
-                },
-                SelectedBuff {
-                    name: "易伤".to_string(),
-                    primary_id: 200201,
-                    scope: TargetScope::BossDebuff,
-                },
-            ],
-            demo_cards: vec![
-                DemoBuffCard {
-                    title: "烁鼓",
-                    detail: "+12% 攻击",
-                    remaining_secs: 11.4,
-                    duration_secs: 15.0,
-                    accent_rgb: 0x70dece,
-                    scope: TargetScope::SelfBuff,
-                },
-                DemoBuffCard {
-                    title: "增伤·霖",
-                    detail: "+24% 增伤",
-                    remaining_secs: 7.2,
-                    duration_secs: 12.0,
-                    accent_rgb: 0x88caff,
-                    scope: TargetScope::SelfBuff,
-                },
-                DemoBuffCard {
-                    title: "血祭",
-                    detail: "+25% 独立增伤",
-                    remaining_secs: 3.1,
-                    duration_secs: 10.0,
-                    accent_rgb: 0xff9aba,
-                    scope: TargetScope::SelfBuff,
-                },
-                DemoBuffCard {
-                    title: "四时无常调息",
-                    detail: "估算 · 30秒调息",
-                    remaining_secs: 21.8,
-                    duration_secs: 30.0,
-                    accent_rgb: 0xf5cf83,
-                    scope: TargetScope::BossDebuff,
-                },
-            ],
+            live: initial_live,
             theme,
             overlay_handle: None,
+            cmd_tx,
         }
     }
 
@@ -141,6 +90,31 @@ impl BuffOverlayView {
         self.theme = theme;
         cx.notify();
     }
+
+    pub fn update_live(&mut self, live: BuffUiSnapshot, cx: &mut Context<Self>) {
+        self.live = live;
+        cx.notify();
+    }
+
+    fn display_label_for_item(&self, item: &MonitorTargetItem) -> String {
+        let base = match item.key.as_str() {
+            "group:shuogu" => "烁鼓（组）".to_string(),
+            "group:lin" => "增伤·霖（组）".to_string(),
+            "group:bengjie" => "崩解（组）".to_string(),
+            "group:xueji" => "血祭（组）".to_string(),
+            other => other
+                .parse::<u32>()
+                .ok()
+                .and_then(|id| self.catalog.name_of(id))
+                .map(|n| format!("{n} ({other})"))
+                .unwrap_or_else(|| format!("ID {other}")),
+        };
+        if item.target == "boss" {
+            format!("Boss · {base}")
+        } else {
+            base
+        }
+    }
 }
 
 impl Render for BuffOverlayView {
@@ -149,6 +123,8 @@ impl Render for BuffOverlayView {
         let editing = self.editing && !locked;
         let drag_handle = self.overlay_handle.clone();
         let font = self.theme.font_family.clone();
+        let cur_scope = self.scope;
+        let tx_root = self.cmd_tx.clone();
 
         let matches = if editing {
             self.catalog
@@ -178,7 +154,7 @@ impl Render for BuffOverlayView {
                     .p(px(6.0))
             })
             .gap(px(5.0))
-            // Unlocked Toolbar (hidden completely when click-through locked!)
+            // Unlocked Toolbar
             .when(!locked, |el| {
                 el.child(
                     div()
@@ -200,8 +176,8 @@ impl Render for BuffOverlayView {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(rgb(0xdbe5f0))
                                 .child(format!(
-                                    "Buff 提示 · 词库 {} 条",
-                                    self.catalog.raw_count
+                                    "Buff 提示 · 监控 {} 项",
+                                    self.live.selection.len()
                                 )),
                         )
                         .child(
@@ -216,7 +192,7 @@ impl Render for BuffOverlayView {
                                 } else {
                                     rgba(0xffffff1a)
                                 })
-                                .child(if editing { "完成" } else { "设置 / 中文检索" })
+                                .child(if editing { "完成" } else { "设置 / 检索" })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -228,21 +204,81 @@ impl Render for BuffOverlayView {
                         ),
                 )
             })
-            // Active Buff Cards (or IME Settings Editor)
+            // Identity Conflict Selector (only shown when multiple own-buff actors observed & unlocked)
+            .when(!locked && self.live.identity_conflict, |el| {
+                let active_id = self.live.active_self_actor;
+                el.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(0x4a2f08cc))
+                        .border_1()
+                        .border_color(rgba(0xffb84d88))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(0xffd27a))
+                                .child("检测到多角色，点击锁定本人:"),
+                        )
+                        .children(self.live.identity_candidates.iter().map(|cand| {
+                            let is_sel = active_id == Some(cand.actor_id);
+                            let tx = tx_root.clone();
+                            let aid = cand.actor_id;
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .bg(if is_sel {
+                                    rgba(0x4fbf9a88)
+                                } else {
+                                    rgba(0xffffff1c)
+                                })
+                                .child(cand.label.clone())
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = tx.send_blocking(AppCommand::PinSelfActor(aid));
+                                })
+                        })),
+                )
+            })
+            // Live Active Buff Cards
             .when(!editing, |el| {
                 el.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .children(self.demo_cards.iter().map(|card| {
-                            let progress = (card.remaining_secs / card.duration_secs).clamp(0.0, 1.0);
+                        .when(self.live.cards.is_empty() && !locked, |empty| {
+                            empty.child(
+                                div()
+                                    .p(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0x0c101899))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x8fa1b5))
+                                    .child("暂无生效中的监控 Buff（进战触发后实时倒计时）"),
+                            )
+                        })
+                        .children(self.live.cards.iter().map(|card| {
+                            let progress =
+                                (card.remaining_secs / card.duration_secs).clamp(0.0, 1.0);
                             let time_color = if card.remaining_secs <= 2.0 {
                                 rgb(0xff907e)
                             } else if card.remaining_secs <= 4.0 {
                                 rgb(0xffda87)
                             } else {
                                 rgb(0xffffff)
+                            };
+                            let title_str = match card.stacks {
+                                Some(s) if s > 1 => format!("{} ×{s}", card.title),
+                                _ => card.title.clone(),
                             };
                             div()
                                 .h(px(44.0))
@@ -270,16 +306,16 @@ impl Render for BuffOverlayView {
                                                         .text_size(px(12.5))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(rgb(card.accent_rgb))
-                                                        .child(card.title),
+                                                        .child(title_str),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_size(px(10.5))
                                                         .text_color(rgb(0xaab8c8))
-                                                        .child(if card.scope == TargetScope::BossDebuff {
+                                                        .child(if card.is_boss {
                                                             format!("Boss · {}", card.detail)
                                                         } else {
-                                                            card.detail.to_string()
+                                                            card.detail.clone()
                                                         }),
                                                 ),
                                         )
@@ -308,118 +344,148 @@ impl Render for BuffOverlayView {
                         })),
                 )
             })
+            // Settings & Chinese/ID IME Search Editor
             .when(editing, |el| {
-                let scope = self.scope;
+                let quick_groups = [
+                    ("group:shuogu", "self", "烁鼓"),
+                    ("group:lin", "self", "增伤·霖"),
+                    ("group:xueji", "self", "血祭"),
+                    ("group:bengjie", "boss", "Boss·崩解"),
+                    ("10208233", "self", "四时无常调息"),
+                ];
                 el.child(
                     div()
-                        .flex_1()
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .p(px(6.0))
-                        .rounded(px(4.0))
-                        .bg(rgba(0x0b0f17eb))
-                        // Scope Switch
+                        // Scope switcher
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .text_size(px(11.0))
-                                .child("添加对象:")
-                                .child(scope_btn("自身 Buff", scope == TargetScope::SelfBuff).on_mouse_down(
+                                .child(scope_pill("自身 Buff", cur_scope == TargetScope::SelfBuff).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.scope = TargetScope::SelfBuff;
                                         cx.notify();
                                     }),
                                 ))
-                                .child(scope_btn("Boss Debuff", scope == TargetScope::BossDebuff).on_mouse_down(
+                                .child(scope_pill("Boss Debuff", cur_scope == TargetScope::BossDebuff).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.scope = TargetScope::BossDebuff;
                                         cx.notify();
                                     }),
                                 )),
                         )
-                        // Native IME-capable Search Input (gpui-component)
-                        .child(Input::new(&self.search_input))
-                        // Live Match Results
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .children(matches.into_iter().map(|(name, id, count)| {
-                                    let add_name = name.clone();
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(3.0))
-                                        .rounded(px(3.0))
-                                        .bg(rgba(0xffffff0c))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_size(px(11.5))
-                                        .child(format!("{name}  (ID: {id}, 合并 {count} 项)"))
-                                        .child(div().text_color(rgb(0x70dece)).child("+ 添加"))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                let already = this
-                                                    .selected
-                                                    .iter()
-                                                    .any(|s| s.primary_id == id && s.scope == this.scope);
-                                                if !already {
-                                                    this.selected.push(SelectedBuff {
-                                                        name: add_name.clone(),
-                                                        primary_id: id,
-                                                        scope: this.scope,
-                                                    });
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        )
-                                })),
-                        )
-                        // Selected Buff Chips
+                        // Quick built-in group buttons
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(4.0))
-                                .pt(px(2.0))
-                                .children(self.selected.iter().enumerate().map(|(idx, item)| {
-                                    let tag = match item.scope {
-                                        TargetScope::SelfBuff => "自",
-                                        TargetScope::BossDebuff => "Boss",
-                                    };
+                                .children(quick_groups.into_iter().map(|(k, tgt, label)| {
+                                    let tx = tx_root.clone();
+                                    let key = k.to_string();
+                                    let target = tgt.to_string();
                                     div()
                                         .px(px(6.0))
                                         .py(px(2.0))
                                         .rounded(px(3.0))
-                                        .bg(rgba(0x4fbf9a33))
-                                        .text_size(px(11.0))
+                                        .cursor_pointer()
+                                        .bg(rgba(0x70dece28))
+                                        .border_1()
+                                        .border_color(rgba(0x70dece55))
+                                        .text_size(px(10.5))
+                                        .child(format!("+ {label}"))
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = tx.send_blocking(
+                                                AppCommand::AddMonitorTarget {
+                                                    key: key.clone(),
+                                                    target: target.clone(),
+                                                },
+                                            );
+                                        })
+                                })),
+                        )
+                        // IME Search Input
+                        .child(Input::new(&self.search_input))
+                        // Search Results (click to add & persist to monitor-targets.json)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .children(matches.into_iter().map(|(name, id, count)| {
+                                    let tx = tx_root.clone();
+                                    let scope_str = cur_scope.as_str().to_string();
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .bg(rgba(0xffffff0f))
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
-                                        .child(format!("[{tag}] {}", item.name))
+                                        .justify_between()
+                                        .text_size(px(11.5))
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = tx.send_blocking(
+                                                AppCommand::AddMonitorTarget {
+                                                    key: id.to_string(),
+                                                    target: scope_str.clone(),
+                                                },
+                                            );
+                                        })
+                                        .child(name)
                                         .child(
                                             div()
-                                                .cursor_pointer()
-                                                .text_color(rgb(0xff907e))
-                                                .child("×")
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        if idx < this.selected.len() {
-                                                            this.selected.remove(idx);
-                                                            cx.notify();
-                                                        }
-                                                    }),
-                                                ),
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(0x8fa1b5))
+                                                .child(if count > 1 {
+                                                    format!("ID {id} (+{} 同名)", count - 1)
+                                                } else {
+                                                    format!("ID {id}")
+                                                }),
                                         )
+                                })),
+                        )
+                        // Active Selection Chips (click to remove)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .pt(px(4.0))
+                                .border_t_1()
+                                .border_color(rgba(0xffffff18))
+                                .children(self.live.selection.iter().map(|item| {
+                                    let tx = tx_root.clone();
+                                    let key = item.key.clone();
+                                    let tgt = item.target.clone();
+                                    let label = self.display_label_for_item(item);
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .cursor_pointer()
+                                        .bg(rgba(0xffffff1a))
+                                        .text_size(px(10.5))
+                                        .child(format!("{label} ×"))
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = tx.send_blocking(
+                                                AppCommand::RemoveMonitorTarget {
+                                                    key: key.clone(),
+                                                    target: tgt.clone(),
+                                                },
+                                            );
+                                        })
                                 })),
                         ),
                 )
@@ -427,17 +493,23 @@ impl Render for BuffOverlayView {
     }
 }
 
-fn scope_btn(label: &'static str, active: bool) -> gpui::Div {
+fn scope_pill(label: &'static str, active: bool) -> gpui::Div {
     div()
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(px(3.0))
+        .px(px(8.0))
+        .py(px(2.5))
+        .rounded(px(4.0))
         .cursor_pointer()
+        .text_size(px(11.0))
         .bg(if active {
-            rgba(0xf5cf8344)
+            rgba(0x70dece44)
         } else {
-            rgba(0xffffff12)
+            rgba(0xffffff14)
         })
-        .text_color(if active { rgb(0xffe4a3) } else { rgb(0xb8c5d4) })
+        .border_1()
+        .border_color(if active {
+            rgba(0x70dece99)
+        } else {
+            rgba(0xffffff1a)
+        })
         .child(label)
 }

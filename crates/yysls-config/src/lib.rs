@@ -136,6 +136,7 @@ pub struct FoldedBuffEntry {
 pub struct MonitorBuffCatalog {
     pub raw_count: usize,
     pub entries: Vec<FoldedBuffEntry>,
+    pub by_id: FxHashMap<u32, String>,
 }
 
 impl MonitorBuffCatalog {
@@ -148,10 +149,12 @@ impl MonitorBuffCatalog {
 
         let raw_count = parsed.names.len();
         let mut by_name: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut by_id: FxHashMap<u32, String> = FxHashMap::default();
         for (id_str, name) in parsed.names {
             if let Ok(id) = id_str.parse::<u32>() {
                 let trimmed = name.trim();
                 if !trimmed.is_empty() {
+                    by_id.insert(id, trimmed.to_string());
                     by_name.entry(trimmed.to_string()).or_default().push(id);
                 }
             }
@@ -169,7 +172,15 @@ impl MonitorBuffCatalog {
             });
         }
 
-        Ok(Self { raw_count, entries })
+        Ok(Self {
+            raw_count,
+            entries,
+            by_id,
+        })
+    }
+
+    pub fn name_of(&self, id: u32) -> Option<&str> {
+        self.by_id.get(&id).map(|s| s.as_str())
     }
 
     /// Search by Chinese display name substring OR numeric buff ID prefix.
@@ -200,6 +211,8 @@ impl MonitorBuffCatalog {
 #[derive(Debug, Deserialize)]
 struct OverlaySchoolsFile {
     schools: FxHashMap<String, SchoolRawEntry>,
+    #[serde(default)]
+    skills: FxHashMap<String, u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,6 +234,7 @@ pub struct SchoolPresentation {
 pub struct OverlaySchoolsCatalog {
     pub total_entries: usize,
     pub colored_schools: Vec<SchoolPresentation>,
+    by_skill: FxHashMap<i64, SchoolPresentation>,
 }
 
 impl OverlaySchoolsCatalog {
@@ -232,24 +246,100 @@ impl OverlaySchoolsCatalog {
             serde_json::from_str(&raw).context("failed to parse overlay-schools.json")?;
         let total_entries = parsed.schools.len();
         let mut unique: BTreeMap<u32, SchoolPresentation> = BTreeMap::new();
-        for entry in parsed.schools.into_values() {
+        let mut by_key: FxHashMap<u64, SchoolPresentation> = FxHashMap::default();
+        for (k, entry) in parsed.schools {
             if entry.placeholder {
                 continue;
             }
-            if let Some(hex_color) = entry.color {
-                if let Some(rgb) = parse_hex_rgb(&hex_color) {
-                    unique.entry(entry.id).or_insert(SchoolPresentation {
-                        id: entry.id,
-                        name: entry.name,
-                        color_rgb: rgb,
-                    });
-                }
+            let rgb = entry
+                .color
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .unwrap_or(0x7c96b4);
+            let pres = SchoolPresentation {
+                id: entry.id,
+                name: entry.name,
+                color_rgb: rgb,
+            };
+            if entry.color.is_some() {
+                unique.entry(entry.id).or_insert_with(|| pres.clone());
+            }
+            if let Ok(key_num) = k.parse::<u64>() {
+                by_key.insert(key_num, pres);
+            }
+        }
+        let mut by_skill = FxHashMap::default();
+        for (sk_str, school_key) in parsed.skills {
+            if let (Ok(sk_id), Some(pres)) = (sk_str.parse::<i64>(), by_key.get(&school_key)) {
+                by_skill.insert(sk_id, pres.clone());
             }
         }
         Ok(Self {
             total_entries,
             colored_schools: unique.into_values().collect(),
+            by_skill,
         })
+    }
+
+    pub fn lookup_skill(
+        &self,
+        raw_skill_id: Option<i64>,
+        raw_calcpoint_id: Option<i64>,
+    ) -> Option<&SchoolPresentation> {
+        if let Some(sk) = raw_skill_id {
+            if let Some(p) = self.by_skill.get(&sk) {
+                return Some(p);
+            }
+        }
+        if let Some(cp) = raw_calcpoint_id {
+            if let Some(p) = self.by_skill.get(&(cp / 100)) {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OverlayBuffSpec {
+    pub slot: String,
+    pub name: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(rename = "maxStacks", default)]
+    pub max_stacks: Option<u32>,
+    #[serde(rename = "requiresResourceSuccess", default)]
+    pub requires_resource_success: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CooldownEstimateRule {
+    pub id: u32,
+    #[serde(rename = "parentBuffIds", default)]
+    pub parent_buff_ids: Vec<u32>,
+    #[serde(rename = "triggerBuffIds", default)]
+    pub trigger_buff_ids: Vec<u32>,
+    #[serde(rename = "cooldownSeconds")]
+    pub cooldown_seconds: f64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OverlayBuffsConfig {
+    #[serde(default)]
+    pub slots: Vec<String>,
+    #[serde(default)]
+    pub buffs: BTreeMap<String, OverlayBuffSpec>,
+    #[serde(rename = "cooldownEstimates", default)]
+    pub cooldown_estimates: Vec<CooldownEstimateRule>,
+}
+
+impl OverlayBuffsConfig {
+    pub fn load(resources_dir: &Path) -> Result<Self> {
+        let path = resources_dir.join("config/overlay-buffs.json");
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        Ok(serde_json::from_str(&raw)?)
     }
 }
 

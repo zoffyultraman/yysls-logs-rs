@@ -18,11 +18,16 @@ gpui-component = { workspace = true }
 gpui_platform = { workspace = true }
 image = { workspace = true }
 raw-window-handle = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tray-icon = { workspace = true }
 yysls-capture = { path = "../yysls-capture" }
 yysls-config = { path = "../yysls-config" }
+yysls-domain = { path = "../yysls-domain" }
+yysls-memory = { path = "../yysls-memory" }
+yysls-proto = { path = "../yysls-proto" }
+yysls-storage = { path = "../yysls-storage" }
 yysls-types = { path = "../yysls-types" }
 
 [target.'cfg(windows)'.dependencies]

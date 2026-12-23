@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AppCommand {
     ToggleMainVisible,
     ToggleMainLock,
@@ -18,6 +18,12 @@ pub enum AppCommand {
     ToggleClickThroughMode,
     ReloadTheme,
     OpenUploaderWindow,
+    PinSelfActor(yysls_types::ActorId),
+    AddMonitorTarget { key: String, target: String },
+    RemoveMonitorTarget { key: String, target: String },
+    AddBossMarker(f32),
+    UpdateBossMarker { id: String, percent: f32 },
+    RemoveBossMarker(String),
     Quit,
 }
 
@@ -106,7 +112,7 @@ impl TrayAndHotkeys {
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("燕云 Logs (Rust + GPUI Phase 0 Spike)")
+            .with_tooltip("燕云 Logs (Rust + GPUI)")
             .with_icon(icon)
             .build()
             .map_err(|e| log_line(&format!("TrayIconBuilder error: {e}")))

@@ -291,10 +291,35 @@ pub struct EncounterDisplayProfile {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct SplitHpFakeTuple {
+    #[serde(rename = "npcTemplateNo")]
+    pub npc_template_no: i64,
+    #[serde(rename = "customValueId")]
+    pub custom_value_id: Option<i64>,
+    #[serde(rename = "serialId")]
+    pub serial_id: i64,
+    #[serde(rename = "dungeonSerialId")]
+    pub dungeon_serial_id: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SplitHpRule {
+    #[serde(rename = "dungeonSid")]
+    pub dungeon_sid: i64,
+    #[serde(rename = "dungeonGameId")]
+    pub dungeon_game_id: i64,
+    #[serde(rename = "statisticNpcNo")]
+    pub statistic_npc_no: i64,
+    pub fake: SplitHpFakeTuple,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct EncounterDisplayNamesFile {
     #[serde(rename = "schemaVersion")]
     pub schema_version: u32,
     pub profiles: BTreeMap<String, EncounterDisplayProfile>,
+    #[serde(rename = "splitHp", default)]
+    pub split_hp: Vec<SplitHpRule>,
 }
 
 #[derive(Debug, Clone)]
