@@ -23,6 +23,8 @@ pub enum AppCommand {
     ReloadTheme,
     OpenUploaderWindow,
     OpenNpcapDownload,
+    CheckForUpdates { manual: bool },
+    ApplyAvailableUpdate,
     PinSelfActor(yysls_types::ActorId),
     AddMonitorTarget { key: String, target: String },
     RemoveMonitorTarget { key: String, target: String },
@@ -39,6 +41,7 @@ pub struct TrayAndHotkeys {
     pub show_dps_item: Option<CheckMenuItem>,
     pub show_buff_item: Option<CheckMenuItem>,
     pub show_boss_item: Option<CheckMenuItem>,
+    pub update_item: Option<MenuItem>,
 }
 
 impl TrayAndHotkeys {
@@ -67,6 +70,11 @@ impl TrayAndHotkeys {
         let item_reload_theme = MenuItem::new("重新加载 theme.json", true, None);
         let item_open_uploader = MenuItem::new("打开上传工作台", true, None);
         let item_open_npcap = MenuItem::new("安装 / 更新 Npcap 驱动 (npcap.com)", true, None);
+        let item_check_update = MenuItem::new(
+            format!("检查热更新 (当前 v{})", env!("CARGO_PKG_VERSION")),
+            true,
+            None,
+        );
         let item_quit = MenuItem::new("退出 (Ctrl+Shift+F10)", true, None);
 
         let _ = menu.append(&item_lock);
@@ -80,6 +88,7 @@ impl TrayAndHotkeys {
         let _ = menu.append(&item_reload_theme);
         let _ = menu.append(&item_open_uploader);
         let _ = menu.append(&item_open_npcap);
+        let _ = menu.append(&item_check_update);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
@@ -93,6 +102,7 @@ impl TrayAndHotkeys {
             reload_theme: item_reload_theme.id().clone(),
             open_uploader: item_open_uploader.id().clone(),
             open_npcap: item_open_npcap.id().clone(),
+            check_update: item_check_update.id().clone(),
             quit: item_quit.id().clone(),
         };
 
@@ -116,6 +126,8 @@ impl TrayAndHotkeys {
                 Some(AppCommand::OpenUploaderWindow)
             } else if ev.id == ids.open_npcap {
                 Some(AppCommand::OpenNpcapDownload)
+            } else if ev.id == ids.check_update {
+                Some(AppCommand::CheckForUpdates { manual: true })
             } else if ev.id == ids.quit {
                 Some(AppCommand::Quit)
             } else {
@@ -128,7 +140,10 @@ impl TrayAndHotkeys {
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("燕云 Logs (Rust + GPUI) · Alt+L 切换战斗/配置态")
+            .with_tooltip(format!(
+                "燕云 Logs v{} (Rust + GPUI) · Alt+L 切换战斗/配置态",
+                env!("CARGO_PKG_VERSION")
+            ))
             .with_icon(icon)
             .build()
             .map_err(|e| log_line(&format!("TrayIconBuilder error: {e}")))
@@ -193,6 +208,7 @@ impl TrayAndHotkeys {
             show_dps_item: Some(item_show_dps),
             show_buff_item: Some(item_show_buff),
             show_boss_item: Some(item_show_boss),
+            update_item: Some(item_check_update),
         }
     }
 }
@@ -207,6 +223,7 @@ struct MenuIds {
     reload_theme: MenuId,
     open_uploader: MenuId,
     open_npcap: MenuId,
+    check_update: MenuId,
     quit: MenuId,
 }
 

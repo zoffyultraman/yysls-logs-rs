@@ -15,6 +15,7 @@ use crate::live_engine::{
     MonitorTargetItem,
 };
 use crate::tray_hotkeys::{AppCommand, WidgetKind};
+use crate::updater::{CURRENT_VERSION, UpdateUiState};
 use crate::views::{HudTheme, rgb_alpha};
 use async_channel::Sender;
 use gpui::prelude::*;
@@ -309,6 +310,7 @@ pub struct OverlayCanvasView {
 
     locked: bool,
     npcap_missing: bool,
+    update_state: UpdateUiState,
     hud: HudTheme,
     theme: OverlayTheme,
     npcap_summary: String,
@@ -375,6 +377,7 @@ impl OverlayCanvasView {
             active_drag: None,
             locked: initial_locked,
             npcap_missing,
+            update_state: UpdateUiState::Idle,
             hud: HudTheme::default(),
             theme,
             npcap_summary,
@@ -415,6 +418,11 @@ impl OverlayCanvasView {
 
     pub fn set_theme(&mut self, theme: OverlayTheme, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn set_update_state(&mut self, state: UpdateUiState, cx: &mut Context<Self>) {
+        self.update_state = state;
         cx.notify();
     }
 
@@ -621,11 +629,80 @@ impl OverlayCanvasView {
         let tx_lock = self.cmd_tx.clone();
         let tx_reset = self.cmd_tx.clone();
         let tx_npcap = self.cmd_tx.clone();
+        let tx_upd = self.cmd_tx.clone();
         let tx_up = self.cmd_tx.clone();
         let tx_quit = self.cmd_tx.clone();
         let tx_dps = self.cmd_tx.clone();
         let tx_buff = self.cmd_tx.clone();
         let tx_boss = self.cmd_tx.clone();
+
+        let update_pill = match &self.update_state {
+            UpdateUiState::Idle => hud_pill_scaled(format!("v{CURRENT_VERSION} 检查更新"), false, hud, s)
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = tx_upd.send_blocking(AppCommand::CheckForUpdates { manual: true });
+                }),
+            UpdateUiState::Checking => hud_pill_scaled("检查更新中…", false, hud, s),
+            UpdateUiState::UpToDate => hud_pill_scaled(format!("v{CURRENT_VERSION} 最新"), false, hud, s)
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = tx_upd.send_blocking(AppCommand::CheckForUpdates { manual: true });
+                }),
+            UpdateUiState::Available(info) => div()
+                .px(sp(7.0))
+                .py(sp(2.0))
+                .rounded(sp(4.0))
+                .cursor_pointer()
+                .text_size(sp(10.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .bg(rgba(0xE8C4_7C38))
+                .border_1()
+                .border_color(hud.accent_gold)
+                .text_color(hud.accent_gold)
+                .child(format!("热更新 v{}", info.version))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = tx_upd.send_blocking(AppCommand::ApplyAvailableUpdate);
+                }),
+            UpdateUiState::Downloading {
+                version,
+                progress_pct,
+            } => div()
+                .px(sp(7.0))
+                .py(sp(2.0))
+                .rounded(sp(4.0))
+                .text_size(sp(10.5))
+                .bg(rgba(0x52C4_B833))
+                .border_1()
+                .border_color(hud.accent_jade)
+                .text_color(hud.text_primary)
+                .child(format!("下载 v{version} {progress_pct}%")),
+            UpdateUiState::Applying { version } => div()
+                .px(sp(7.0))
+                .py(sp(2.0))
+                .rounded(sp(4.0))
+                .text_size(sp(10.5))
+                .bg(rgba(0x52C4_B844))
+                .border_1()
+                .border_color(hud.accent_jade)
+                .text_color(hud.text_primary)
+                .child(format!("更新 v{version} 重启中…")),
+            UpdateUiState::Failed(_) => div()
+                .px(sp(7.0))
+                .py(sp(2.0))
+                .rounded(sp(4.0))
+                .cursor_pointer()
+                .text_size(sp(10.5))
+                .bg(rgba(0xF59E_0B33))
+                .border_1()
+                .border_color(hud.alert_amber)
+                .text_color(hud.alert_amber)
+                .child("更新失败 · 重试")
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = tx_upd.send_blocking(AppCommand::CheckForUpdates { manual: true });
+                }),
+        };
 
         div()
             .absolute()
@@ -733,6 +810,7 @@ impl OverlayCanvasView {
                                 }),
                         )
                     })
+                    .child(update_pill)
                     .child(hud_pill_scaled("上传工作台", false, hud, s).on_mouse_down(
                         MouseButton::Left,
                         move |_, _, cx| {
@@ -811,6 +889,24 @@ impl OverlayCanvasView {
                         .text_size(sp(10.0))
                         .text_color(hud.text_secondary)
                         .child("Alt+L 配置"),
+                )
+                .when_some(
+                    match &self.update_state {
+                        UpdateUiState::Available(info) => Some(info.version.clone()),
+                        _ => None,
+                    },
+                    |pill, ver| {
+                        pill.child(
+                            div()
+                                .px(sp(5.0))
+                                .py(sp(1.0))
+                                .rounded(sp(3.0))
+                                .bg(rgba(0xE8C4_7C33))
+                                .text_size(sp(9.5))
+                                .text_color(hud.accent_gold)
+                                .child(format!("新版 v{ver}")),
+                        )
+                    },
                 );
         }
 

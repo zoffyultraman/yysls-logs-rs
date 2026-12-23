@@ -3,12 +3,18 @@
 mod live_engine;
 mod logging;
 mod tray_hotkeys;
+mod updater;
 mod views;
 mod win32_overlay;
 
 use crate::live_engine::LiveOverlayEngine;
 use crate::logging::{init_logging, log_line};
 use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys, WidgetKind};
+use crate::updater::{
+    CURRENT_VERSION, ReleaseUpdateInfo, UpdateUiState, check_latest_release,
+    download_and_stage_update, prompt_update_available_async, show_update_notice_async,
+    spawn_self_replace_and_relaunch,
+};
 use crate::views::overlay_canvas::{OverlayCanvasView, OverlayLayout};
 use crate::views::uploader_window::UploaderWindowView;
 use crate::win32_overlay::{
@@ -36,6 +42,7 @@ use yysls_types::{ClickThroughMode, OverlayTheme};
 enum UiLoopMsg {
     Command(AppCommand),
     Capture(CaptureServiceEvent),
+    UpdateState(UpdateUiState),
     CountdownTick,
 }
 
@@ -43,7 +50,9 @@ fn main() {
     init_logging();
 
     let is_uploader = std::env::args().any(|a| a == "--uploader" || a == "--generate-yylogs");
-    log_line(&format!("Launch mode: uploader={is_uploader}"));
+    log_line(&format!(
+        "Version: v{CURRENT_VERSION} | Launch mode: uploader={is_uploader}"
+    ));
 
     let _single_instance = if !is_uploader {
         match SingleInstanceGuard::try_acquire("Local\\YyslsLogsRustCollectorV1") {
@@ -200,6 +209,18 @@ fn main() {
             .ok();
     }
 
+    // Silent background update check 3 seconds after startup (non-blocking)
+    {
+        let cmd_tx_upd = cmd_tx.clone();
+        std::thread::Builder::new()
+            .name("yysls-startup-update-check".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                let _ = cmd_tx_upd.send_blocking(AppCommand::CheckForUpdates { manual: false });
+            })
+            .ok();
+    }
+
     // Start background automatic capture service (yysls-memory + live Npcap handoff)
     let capture_service = resources_dir.as_ref().and_then(|res| {
         match CaptureServiceHandle::start(res.clone(), data_dir.clone()) {
@@ -324,6 +345,8 @@ fn main() {
             let digest_for_uploader = digest_summary.clone();
             let res_for_uploader = resources_dir.clone();
             let data_for_uploader = data_dir.clone();
+            let cmd_tx_loop = cmd_tx.clone();
+            let ui_tx_loop = ui_tx.clone();
             cx.spawn(async move |cx| {
                 let _keep_tray_alive = tray;
                 let mut capture_service = capture_service;
@@ -333,6 +356,8 @@ fn main() {
                 let mut show_boss = initial_layout.show_boss_hp;
                 let click_mode = initial_mode;
                 let mut last_logged_status = String::new();
+                let mut available_update: Option<ReleaseUpdateInfo> = None;
+                let mut update_busy = false;
 
                 while let Ok(msg) = ui_rx.recv().await {
                     match msg {
@@ -383,6 +408,29 @@ fn main() {
                                         });
                                     });
                                 }
+                            }
+                        }
+                        UiLoopMsg::UpdateState(st) => {
+                            match &st {
+                                UpdateUiState::Available(info) => {
+                                    available_update = Some(info.clone());
+                                    update_busy = false;
+                                    if let Some(it) = &_keep_tray_alive.update_item {
+                                        it.set_text(format!(
+                                            "发现新版 v{} · 点此热更新",
+                                            info.version
+                                        ));
+                                    }
+                                }
+                                UpdateUiState::UpToDate | UpdateUiState::Failed(_) => {
+                                    update_busy = false;
+                                }
+                                _ => {}
+                            }
+                            if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                cx.update(|cx| {
+                                    cv.update(cx, |v, cx| v.set_update_state(st, cx));
+                                });
                             }
                         }
                         UiLoopMsg::CountdownTick => {
@@ -482,6 +530,144 @@ fn main() {
                                 }
                                 AppCommand::OpenNpcapDownload => {
                                     open_url_in_browser(NPCAP_DOWNLOAD_URL);
+                                }
+                                AppCommand::CheckForUpdates { manual } => {
+                                    if update_busy {
+                                        continue;
+                                    }
+                                    if manual {
+                                        if let Some(info) = available_update.clone() {
+                                            let tx_confirm = cmd_tx_loop.clone();
+                                            prompt_update_available_async(info, move || {
+                                                let _ = tx_confirm
+                                                    .send_blocking(AppCommand::ApplyAvailableUpdate);
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                    update_busy = true;
+                                    let _ = ui_tx_loop
+                                        .send_blocking(UiLoopMsg::UpdateState(UpdateUiState::Checking));
+                                    let ui_tx_bg = ui_tx_loop.clone();
+                                    let cmd_tx_bg = cmd_tx_loop.clone();
+                                    std::thread::Builder::new()
+                                        .name("yysls-update-check".into())
+                                        .spawn(move || match check_latest_release() {
+                                            Ok(Some(info)) => {
+                                                log_line(&format!(
+                                                    "Updater: new version available v{} (current v{CURRENT_VERSION})",
+                                                    info.version
+                                                ));
+                                                let _ = ui_tx_bg.send_blocking(
+                                                    UiLoopMsg::UpdateState(
+                                                        UpdateUiState::Available(info.clone()),
+                                                    ),
+                                                );
+                                                prompt_update_available_async(info, move || {
+                                                    let _ = cmd_tx_bg.send_blocking(
+                                                        AppCommand::ApplyAvailableUpdate,
+                                                    );
+                                                });
+                                            }
+                                            Ok(None) => {
+                                                log_line(&format!(
+                                                    "Updater: up to date (v{CURRENT_VERSION})"
+                                                ));
+                                                let _ = ui_tx_bg.send_blocking(
+                                                    UiLoopMsg::UpdateState(UpdateUiState::UpToDate),
+                                                );
+                                                if manual {
+                                                    show_update_notice_async(
+                                                        "燕云 Logs · 检查热更新".to_string(),
+                                                        format!(
+                                                            "当前已是最新版本 v{CURRENT_VERSION}，无需更新。"
+                                                        ),
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                log_line(&format!("Updater check error: {e:#}"));
+                                                let _ = ui_tx_bg.send_blocking(
+                                                    UiLoopMsg::UpdateState(UpdateUiState::Failed(
+                                                        e.to_string(),
+                                                    )),
+                                                );
+                                                if manual {
+                                                    show_update_notice_async(
+                                                        "燕云 Logs · 检查更新失败".to_string(),
+                                                        format!(
+                                                            "{e}\n\n是否打开 GitHub Releases 页面手动检查？"
+                                                        ),
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        })
+                                        .ok();
+                                }
+                                AppCommand::ApplyAvailableUpdate => {
+                                    if update_busy {
+                                        continue;
+                                    }
+                                    let Some(info) = available_update.clone() else {
+                                        let _ = cmd_tx_loop.send_blocking(
+                                            AppCommand::CheckForUpdates { manual: true },
+                                        );
+                                        continue;
+                                    };
+                                    update_busy = true;
+                                    let ui_tx_bg = ui_tx_loop.clone();
+                                    let cmd_tx_bg = cmd_tx_loop.clone();
+                                    std::thread::Builder::new()
+                                        .name("yysls-update-apply".into())
+                                        .spawn(move || {
+                                            let ver = info.version.clone();
+                                            let ui_tx_prog = ui_tx_bg.clone();
+                                            let ver_prog = ver.clone();
+                                            let res = download_and_stage_update(&info, move |pct| {
+                                                let _ = ui_tx_prog.send_blocking(
+                                                    UiLoopMsg::UpdateState(
+                                                        UpdateUiState::Downloading {
+                                                            version: ver_prog.clone(),
+                                                            progress_pct: pct,
+                                                        },
+                                                    ),
+                                                );
+                                            })
+                                            .and_then(|stage_root| {
+                                                let _ = ui_tx_bg.send_blocking(
+                                                    UiLoopMsg::UpdateState(UpdateUiState::Applying {
+                                                        version: ver.clone(),
+                                                    }),
+                                                );
+                                                spawn_self_replace_and_relaunch(&stage_root)
+                                            });
+                                            match res {
+                                                Ok(()) => {
+                                                    log_line(&format!(
+                                                        "Updater: staged v{ver}, exiting for atomic replace..."
+                                                    ));
+                                                    let _ = cmd_tx_bg.send_blocking(AppCommand::Quit);
+                                                }
+                                                Err(e) => {
+                                                    log_line(&format!("Updater apply error: {e:#}"));
+                                                    let _ = ui_tx_bg.send_blocking(
+                                                        UiLoopMsg::UpdateState(
+                                                            UpdateUiState::Failed(e.to_string()),
+                                                        ),
+                                                    );
+                                                    show_update_notice_async(
+                                                        "燕云 Logs · 自动热更新失败".to_string(),
+                                                        format!(
+                                                            "{e}\n\n是否打开 GitHub Releases 页面手动下载新版？"
+                                                        ),
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        })
+                                        .ok();
                                 }
                                 AppCommand::OpenUploaderWindow => {
                                     let summary = digest_for_uploader.clone();
