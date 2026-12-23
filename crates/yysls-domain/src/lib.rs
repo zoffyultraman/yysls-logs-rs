@@ -373,4 +373,75 @@ mod tests {
         assert_eq!(domain.display_name_by_npc_no(136).as_deref(), Some("观潮客"));
         assert_eq!(domain.display_name_by_npc_no(152).as_deref(), Some("枕月"));
     }
+
+    #[test]
+    fn challenge_race_label_and_mid_instance_npc_difficulty_work() {
+        let domain = load_domain();
+        let boss = ActorId(0x565e_0c21_acbf_81a6);
+        let ctx_mid = EncounterIdentityContext {
+            space_hash: ActorId(0),
+            dungeon_sid: None,
+            dungeon_game_id: None,
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(23300013),
+                custom_value_id: Some(233000132),
+                serial_id: Some(1),
+                dungeon_serial_id: 1,
+            }],
+            preset: 10487,
+        };
+        let resolved = domain
+            .resolve_display_identity(
+                &ctx_mid,
+                151,
+                Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+            )
+            .expect("mid-instance customValueId 233000132 should resolve 观澜使 挑战竞速");
+        let diff = resolved.difficulty.as_ref().expect("difficulty present");
+        assert_eq!(diff.mode, "challenge");
+        assert_eq!(diff.variant.as_deref(), Some("race-challenge"));
+        assert_eq!(
+            policy::format_difficulty_label(
+                &resolved.boss_name,
+                &diff.mode,
+                diff.variant.as_deref()
+            ),
+            "观澜使（挑战竞速）"
+        );
+    }
+
+    #[test]
+    fn combat_model_archives_on_wipe_zero_and_never_fakes_mid_attach_duration() {
+        let mut cm = combat_model::CombatModel::new();
+        let p1 = ActorId(1);
+        let row = |dmg: f64| yysls_proto::msgpack_rpc::ActorStatisticRow {
+            id_hash: p1,
+            damage: dmg,
+            heal: 0.0,
+            absorb_dmg: 0.0,
+        };
+
+        // Mid-fight attach: huge cumulative damage with no clock or zero-bracket -> duration must be None!
+        cm.ingest("s1", 151, 0.0, 10_000, &[row(23_125_000.0)], None);
+        let cur = cm.current.as_ref().expect("active mid-fight");
+        assert_eq!(cur.duration_seconds(10_500, true).0, None);
+
+        // Wipe/restart sends zero counters -> archives pull #1 immediately!
+        cm.ingest("s1", 151, 0.0, 20_000, &[row(0.0)], None);
+        assert!(cm.current.is_none());
+        assert_eq!(cm.history.len(), 1);
+
+        // Team waits 15 seconds, then pulls cleanly -> real duration from first damage tick!
+        cm.ingest("s1", 151, 0.0, 35_000, &[row(120_000.0)], None);
+        cm.ingest("s1", 151, 0.0, 45_000, &[row(1_200_000.0)], None);
+        let pull2 = cm.current.as_ref().expect("pull 2 active");
+        let (dur, _) = pull2.duration_seconds(45_000, true);
+        assert!((dur.expect("real duration") - 10.0).abs() < 1e-6);
+
+        // Wipe #2 regresses damage -> archives pull #2!
+        cm.ingest("s1", 151, 0.0, 60_000, &[row(50_000.0)], None);
+        assert_eq!(cm.history.len(), 2);
+    }
 }

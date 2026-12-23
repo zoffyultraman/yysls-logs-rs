@@ -337,16 +337,48 @@ pub fn format_difficulty_name(name: &str, mode: &str) -> String {
     } else {
         name
     };
-    let stripped = base
-        .strip_suffix("（普通模式）")
-        .or_else(|| base.strip_suffix("（挑战模式）"))
-        .or_else(|| base.strip_suffix("（普通竞速）"))
-        .unwrap_or(base);
+    let stripped = strip_difficulty_suffix(base);
     if mode == "challenge" {
         format!("{stripped}（挑战模式）")
     } else {
         format!("{stripped}（普通模式）")
     }
+}
+
+/// Live overlay display title preserving race-challenge (`挑战竞速`) & race-basic (`普通竞速`)
+/// variants from `encounter-display-names.json`.
+pub fn format_difficulty_label(name: &str, mode: &str, variant: Option<&str>) -> String {
+    let base = if name.trim().is_empty() {
+        "未命名首领"
+    } else {
+        name
+    };
+    let stripped = strip_difficulty_suffix(base);
+    match variant {
+        Some("race-challenge") => format!("{stripped}（挑战竞速）"),
+        Some("race-basic") => {
+            if mode == "challenge" {
+                format!("{stripped}（挑战竞速）")
+            } else {
+                format!("{stripped}（普通竞速）")
+            }
+        }
+        _ => {
+            if mode == "challenge" {
+                format!("{stripped}（挑战模式）")
+            } else {
+                format!("{stripped}（普通模式）")
+            }
+        }
+    }
+}
+
+fn strip_difficulty_suffix(name: &str) -> &str {
+    name.strip_suffix("（普通模式）")
+        .or_else(|| name.strip_suffix("（挑战模式）"))
+        .or_else(|| name.strip_suffix("（普通竞速）"))
+        .or_else(|| name.strip_suffix("（挑战竞速）"))
+        .unwrap_or(name)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -858,6 +890,68 @@ impl DomainContext {
         }
         if sup_matches.len() == 1 {
             return sup_matches.pop();
+        }
+
+        // Mid-instance presentation-only fallback: when attached after `SpaceData` creation
+        // (`dungeon_sid` and `dungeon_game_id` absent), unambiguous race/challenge Boss NPCs
+        // can still be identified by `(statistic_npc_no, npc_template_no, custom_value_id)`
+        // where `custom_value_id` is non-null (e.g. `233000132` -> 观澜使 挑战竞速).
+        if ctx.dungeon_sid.is_none() && ctx.dungeon_game_id.is_none() {
+            let mut mid_matches = Vec::new();
+            if let Some(sha) = game_data_manifest_sha256 {
+                if let Some(profile) = self.display_names.profiles.get(sha) {
+                    for entry in &profile.entries {
+                        let m = &entry.matcher;
+                        if statistic_npc_no != m.statistic_npc_no || m.custom_value_id.is_none() {
+                            continue;
+                        }
+                        for npc in &ctx.npcs {
+                            if npc.npc_template_no == Some(m.npc_template_no)
+                                && npc.custom_value_id == m.custom_value_id
+                            {
+                                let mode = entry
+                                    .difficulty
+                                    .as_ref()
+                                    .map(|d| d.mode.as_str())
+                                    .unwrap_or("normal");
+                                mid_matches.push(ResolvedBossIdentity {
+                                    boss_name: format_difficulty_name(&entry.boss_name, mode),
+                                    dungeon_name: None,
+                                    boss_actor_hash: npc.actor_hash,
+                                    display_only: true,
+                                    difficulty: entry.difficulty.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for entry in SUPPLEMENTAL {
+                if statistic_npc_no != entry.statistic_npc_no || entry.custom_value_id.is_none() {
+                    continue;
+                }
+                for npc in &ctx.npcs {
+                    if npc.npc_template_no == Some(entry.npc_template_no)
+                        && npc.custom_value_id == entry.custom_value_id
+                    {
+                        mid_matches.push(ResolvedBossIdentity {
+                            boss_name: format_difficulty_name(entry.boss_name, entry.mode),
+                            dungeon_name: None,
+                            boss_actor_hash: npc.actor_hash,
+                            display_only: true,
+                            difficulty: Some(EncounterDifficultyInfo {
+                                mode: entry.mode.to_string(),
+                                variant: Some(entry.variant.to_string()),
+                                basis: "supplemental-mid-instance-npc".to_string(),
+                                buff_no: None,
+                            }),
+                        });
+                    }
+                }
+            }
+            if mid_matches.len() == 1 {
+                return mid_matches.pop();
+            }
         }
         None
     }

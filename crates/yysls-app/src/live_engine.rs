@@ -14,7 +14,9 @@ use std::sync::Arc;
 use yysls_capture::session::{CaptureServiceEvent, CaptureStatusKind, LiveSessionMetadata};
 use yysls_config::{MonitorBuffCatalog, OverlayBuffsConfig, OverlaySchoolsCatalog, SchoolPresentation};
 use yysls_domain::combat_model::{BossQiTracker, CombatModel, EncounterClock};
-use yysls_domain::policy::{DomainContext, format_difficulty_name};
+use yysls_domain::policy::{
+    DomainContext, EncounterDifficultyInfo, format_difficulty_label,
+};
 use yysls_domain::rdps_stream::{RdpsSnapshot, SimpleRdpsStream};
 use yysls_proto::msgpack_rpc::StatisticRpc;
 use yysls_proto::streams::{
@@ -76,7 +78,7 @@ pub struct ArchivedFightSnapshot {
     pub id: String,
     pub title: String,
     pub difficulty_mode: String,
-    pub duration_secs: f64,
+    pub duration_secs: Option<f64>,
     pub rows: Vec<DpsCombatantRow>,
     pub rdps_status: String,
 }
@@ -210,6 +212,7 @@ pub struct LiveOverlayEngine {
     // Per-fight Qi damage & school display (display-only!)
     actor_qi_damage: FxHashMap<ActorId, f64>,
     actor_school_totals: FxHashMap<ActorId, FxHashMap<u32, (SchoolPresentation, f64, u64)>>,
+    current_fight_has_xueji: bool,
     archived_fights: Vec<ArchivedFightSnapshot>,
 
     // Boss HP & Qi
@@ -267,6 +270,7 @@ impl LiveOverlayEngine {
             active_battle_ledger: None,
             actor_qi_damage: FxHashMap::default(),
             actor_school_totals: FxHashMap::default(),
+            current_fight_has_xueji: false,
             archived_fights: Vec::new(),
             boss_qi: BossQiTracker::default(),
             actor_hp: FxHashMap::default(),
@@ -348,6 +352,7 @@ impl LiveOverlayEngine {
     }
 
     pub fn flush_and_close(&mut self) {
+        self.archive_current_fight_snapshot(Utc::now().timestamp_millis());
         self.finalize_active_battle_ledger();
         if let Some(ref cache) = self.identity_cache {
             let _ = cache.publish();
@@ -380,6 +385,7 @@ impl LiveOverlayEngine {
             }
             CaptureServiceEvent::SessionEnded { .. } => {
                 self.capture_live = false;
+                self.archive_current_fight_snapshot(Utc::now().timestamp_millis());
                 self.finalize_active_battle_ledger();
                 if let Some(ref cache) = self.identity_cache {
                     let _ = cache.publish();
@@ -390,6 +396,7 @@ impl LiveOverlayEngine {
     }
 
     fn start_new_session(&mut self, meta: LiveSessionMetadata) {
+        self.archive_current_fight_snapshot(Utc::now().timestamp_millis());
         self.finalize_active_battle_ledger();
         let _ = self.ledger.close();
 
@@ -401,6 +408,7 @@ impl LiveOverlayEngine {
         self.boss_qi = BossQiTracker::default();
         self.current_context = None;
         self.battle_active = false;
+        self.current_fight_has_xueji = false;
         self.self_actor_candidates.clear();
 
         // Initialize versioned IdentityCache and recover cached nicknames
@@ -552,10 +560,16 @@ impl LiveOverlayEngine {
             }
         }
 
-        // 4. Buff events (rDPS + Boss Qi extension + ledger)
+        // 4. Buff events (rDPS + Boss Qi extension + direct 血祭 challenge detection + ledger)
         for b in &out.buff_events {
             self.rdps.observe_buff(b, obs_ms);
             if let Some(no) = b.buff_no {
+                if self.domain.challenge_buff_ids.contains(&no)
+                    && b.kind != "remove_candidate"
+                    && !b.kind.contains("clear")
+                {
+                    self.current_fight_has_xueji = true;
+                }
                 if matches!(no, 200172 | 200173) && b.kind != "remove_candidate" {
                     let stacks = b.charge_level.unwrap_or(1).max(1) as u32;
                     self.boss_qi.observe_extension_buff(no, stacks);
@@ -607,9 +621,13 @@ impl LiveOverlayEngine {
                     self.battle_active = *active;
                     if *active && !*initial && *previous_active == Some(false) {
                         self.archive_current_fight_snapshot(obs_ms);
+                        self.combat.archive();
+                        self.finalize_active_battle_ledger();
                         self.actor_qi_damage.clear();
                         self.actor_school_totals.clear();
                         self.boss_qi = BossQiTracker::default();
+                        self.last_rdps_snapshot = None;
+                        self.current_fight_has_xueji = false;
                         self.battle_counter += 1;
                         let sid = self
                             .session_meta
@@ -649,6 +667,8 @@ impl LiveOverlayEngine {
                         if let Some(clk) = self.current_clock.as_mut() {
                             clk.end_ms = Some(obs_ms);
                         }
+                        self.combat.mark_clock_ended(obs_ms);
+                        self.archive_current_fight_snapshot(obs_ms);
                         if let Some(bl) = self.active_battle_ledger.as_mut() {
                             bl.end_iso = Some(obs_iso.to_string());
                         }
@@ -793,9 +813,43 @@ impl LiveOverlayEngine {
         for stat in out.statistics {
             match stat {
                 StatisticRpc::Live(live) => {
-                    self.last_stat_npc_no = Some(live.npc_no);
+                    let total_dmg: f64 = live.actors.iter().map(|a| a.damage).sum();
+                    let will_reset = self.combat.current.as_ref().is_some_and(|c| {
+                        let regressed = live.actors.iter().any(|a| {
+                            c.actors
+                                .get(&a.id_hash)
+                                .is_some_and(|old| a.damage < old.damage)
+                        });
+                        let cleared_to_zero =
+                            total_dmg <= 0.0 && c.actors.values().any(|a| a.damage > 0.0);
+                        c.npc_no != live.npc_no || regressed || cleared_to_zero
+                    });
+                    if will_reset {
+                        // Archive the completed/wiped pull BEFORE `combat.ingest` resets it!
+                        self.archive_current_fight_snapshot(obs_ms);
+                        self.finalize_active_battle_ledger();
+                        self.actor_qi_damage.clear();
+                        self.actor_school_totals.clear();
+                        self.boss_qi = BossQiTracker::default();
+                        self.last_rdps_snapshot = None;
+                        self.current_fight_has_xueji = false;
+                        if total_dmg > 0.0 && live.npc_no != 0 {
+                            self.rdps
+                                .start_fallback_encounter(live.npc_no, obs_iso, obs_ms);
+                        }
+                    } else if total_dmg > 0.0
+                        && live.npc_no != 0
+                        && !self.rdps.has_active_encounter()
+                    {
+                        self.rdps
+                            .start_fallback_encounter(live.npc_no, obs_iso, obs_ms);
+                    }
+
+                    if live.npc_no != 0 {
+                        self.last_stat_npc_no = Some(live.npc_no);
+                    }
                     if let Some(clk) = self.current_clock.as_mut() {
-                        if clk.npc_no == 0 {
+                        if clk.npc_no == 0 && live.npc_no != 0 {
                             clk.npc_no = live.npc_no;
                         }
                     }
@@ -812,42 +866,53 @@ impl LiveOverlayEngine {
                         &live.actors,
                         self.current_clock.clone(),
                     );
-                    self.rdps.observe_statistic(
-                        live.npc_no,
-                        &live.actors,
-                        obs_iso,
-                        obs_ms,
-                        Some(ordinal),
-                    );
-                    let snap = self.rdps.snapshot();
-                    self.last_rdps_snapshot = Some(snap.clone());
+                    if total_dmg > 0.0 && live.npc_no != 0 {
+                        self.rdps.observe_statistic(
+                            live.npc_no,
+                            &live.actors,
+                            obs_iso,
+                            obs_ms,
+                            Some(ordinal),
+                        );
+                        let snap = self.rdps.snapshot();
+                        self.last_rdps_snapshot = Some(snap.clone());
 
-                    let stat_row = json!({
-                        "source": src_json,
-                        "observedAt": obs_iso,
-                        "transportRecordOrdinal": ordinal,
-                        "npcNo": live.npc_no,
-                        "timeCostSeconds": live.time_cost_seconds,
-                        "actors": live.actors,
+                        let stat_row = json!({
+                            "source": src_json,
+                            "observedAt": obs_iso,
+                            "transportRecordOrdinal": ordinal,
+                            "npcNo": live.npc_no,
+                            "timeCostSeconds": live.time_cost_seconds,
+                            "actors": live.actors,
+                        });
+                        if let Some(ref mut bl) = self.active_battle_ledger {
+                            if bl.npc_no == 0 {
+                                bl.npc_no = live.npc_no;
+                            }
+                            bl.last_stats_val = Some(stat_row.clone());
+                            if let Some(ref dir) = cap_dir {
+                                let bdir = dir.join("battles").join(&bl.path_key);
+                                let _ = self
+                                    .ledger
+                                    .append_json(&bdir.join("statistics.jsonl"), &stat_row);
+                                let _ = self.ledger.append_json(
+                                    &bdir.join("snapshots.jsonl"),
+                                    &json!({
+                                        "statistics": { "observedAt": obs_iso },
+                                        "attribution": snap,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+
+                    // Keep archived snapshot updated when authoritative `timeCostSeconds` arrives
+                    // or when the pull was already archived on `BossBattleState(false)`.
+                    let cur_already_archived = self.combat.current.as_ref().is_some_and(|c| {
+                        self.archived_fights.iter().any(|a| a.id == c.id)
                     });
-                    if let Some(ref mut bl) = self.active_battle_ledger {
-                        if bl.npc_no == 0 {
-                            bl.npc_no = live.npc_no;
-                        }
-                        bl.last_stats_val = Some(stat_row.clone());
-                        if let Some(ref dir) = cap_dir {
-                            let bdir = dir.join("battles").join(&bl.path_key);
-                            let _ = self
-                                .ledger
-                                .append_json(&bdir.join("statistics.jsonl"), &stat_row);
-                            let _ = self.ledger.append_json(
-                                &bdir.join("snapshots.jsonl"),
-                                &json!({
-                                    "statistics": { "observedAt": obs_iso },
-                                    "attribution": snap,
-                                }),
-                            );
-                        }
+                    if live.time_cost_seconds > 0.0 || cur_already_archived {
+                        self.archive_current_fight_snapshot(obs_ms);
                     }
                 }
                 StatisticRpc::DetailedSettlement(detail) => {
@@ -991,7 +1056,9 @@ impl LiveOverlayEngine {
         let _ = self.ledger.flush();
     }
 
-    fn resolve_current_boss(&self) -> Option<(String, ActorId, Option<ActorId>)> {
+    fn resolve_current_boss(
+        &self,
+    ) -> Option<(String, ActorId, Option<ActorId>, Option<EncounterDifficultyInfo>)> {
         let ctx = self.current_context.as_ref()?;
         let stat_npc = self
             .combat
@@ -1030,14 +1097,19 @@ impl LiveOverlayEngine {
                     } else {
                         None
                     };
-                    return Some((real_id.boss_name, real_id.boss_actor_hash, fake_actor));
+                    return Some((
+                        real_id.boss_name,
+                        real_id.boss_actor_hash,
+                        fake_actor,
+                        real_id.difficulty,
+                    ));
                 }
             }
         }
 
         if let Some(npc_no) = stat_npc {
             if let Some(id) = self.domain.resolve_display_identity(ctx, npc_no, gd_sha) {
-                return Some((id.boss_name, id.boss_actor_hash, None));
+                return Some((id.boss_name, id.boss_actor_hash, None, id.difficulty));
             }
         }
 
@@ -1063,13 +1135,13 @@ impl LiveOverlayEngine {
                         .or_else(|| Some(format!("首领 · npcNo {n}")))
                 })
                 .unwrap_or_else(|| "首领目标".to_string());
-            return Some((fallback_name, actor, None));
+            return Some((fallback_name, actor, None, None));
         }
         None
     }
 
     fn is_current_boss(&self, actor: ActorId) -> bool {
-        if let Some((_, main, fake)) = self.resolve_current_boss() {
+        if let Some((_, main, fake, _)) = self.resolve_current_boss() {
             actor == main || fake == Some(actor)
         } else {
             true
@@ -1100,22 +1172,43 @@ impl LiveOverlayEngine {
     fn build_current_fight_snapshot(&self, now_ms: i64) -> Option<ArchivedFightSnapshot> {
         let fight = self.combat.current.as_ref()?;
         let (dur_opt, _) = fight.duration_seconds(now_ms, self.capture_live);
-        let duration_secs = dur_opt.unwrap_or(1.0).max(0.1);
+        let duration_secs = dur_opt.filter(|&d| d.is_finite() && d >= 0.1);
 
         let rdps_snap = self
             .last_rdps_snapshot
             .as_ref()
             .filter(|s| s.status == "estimated");
-        let diff_mode = rdps_snap
-            .map(|s| s.difficulty.as_str())
-            .unwrap_or("normal");
-        let base_boss_name = self
-            .resolve_current_boss()
-            .map(|(n, _, _)| n)
+        let resolved_boss = self.resolve_current_boss();
+        let id_diff = resolved_boss.as_ref().and_then(|(_, _, _, d)| d.as_ref());
+        let observed_challenge =
+            rdps_snap.is_some_and(|s| s.difficulty == "challenge") || self.current_fight_has_xueji;
+
+        let (diff_mode, diff_variant) = match id_diff {
+            Some(d) if d.variant.as_deref() == Some("race-challenge") => {
+                ("challenge", Some("race-challenge"))
+            }
+            Some(d) if d.variant.as_deref() == Some("race-basic") => {
+                if observed_challenge {
+                    ("challenge", Some("race-challenge"))
+                } else {
+                    ("normal", Some("race-basic"))
+                }
+            }
+            Some(d) if d.mode == "challenge" || observed_challenge => {
+                ("challenge", d.variant.as_deref())
+            }
+            _ if observed_challenge => ("challenge", None),
+            Some(d) => (d.mode.as_str(), d.variant.as_deref()),
+            None => ("normal", None),
+        };
+
+        let base_boss_name = resolved_boss
+            .as_ref()
+            .map(|(n, _, _, _)| n.clone())
             .or_else(|| self.custom_boss_names.get(&fight.npc_no).cloned())
             .or_else(|| self.domain.display_name_by_npc_no(fight.npc_no))
             .unwrap_or_else(|| format!("首领 · npcNo {}", fight.npc_no));
-        let title = format_difficulty_name(&base_boss_name, diff_mode);
+        let title = format_difficulty_label(&base_boss_name, diff_mode, diff_variant);
         let active_self = self
             .pinned_self_actor
             .or_else(|| self.self_actor_candidates.first().copied());
@@ -1134,11 +1227,18 @@ impl LiveOverlayEngine {
             .values()
             .map(|a| {
                 let (school_name, school_rgb) = self.primary_school_for(a.id_hash);
-                let dps = a.damage / duration_secs;
                 let (given, gain) = rdps_by_actor.get(&a.id_hash).copied().unwrap_or((0.0, 0.0));
                 let rdps_total = (a.damage - gain + given).max(0.0);
-                let rdps_val = rdps_total / duration_secs;
                 let qi_total = self.actor_qi_damage.get(&a.id_hash).copied().unwrap_or(0.0);
+                let (dps, rdps_val, rdps_delta, qi_dps) = match duration_secs {
+                    Some(secs) => (
+                        a.damage / secs,
+                        rdps_total / secs,
+                        (given - gain) / secs,
+                        qi_total / secs,
+                    ),
+                    None => (0.0, 0.0, 0.0, 0.0),
+                };
                 DpsCombatantRow {
                     rank: 0,
                     actor_id: Some(a.id_hash),
@@ -1148,9 +1248,9 @@ impl LiveOverlayEngine {
                     total_damage: a.damage,
                     dps,
                     rdps: rdps_val,
-                    rdps_delta: (given - gain) / duration_secs,
+                    rdps_delta,
                     qi_total,
-                    qi_dps: qi_total / duration_secs,
+                    qi_dps,
                     is_mechanic: false,
                     is_self: active_self == Some(a.id_hash),
                 }
@@ -1160,6 +1260,7 @@ impl LiveOverlayEngine {
         if let Some(snap) = rdps_snap {
             for m in &snap.mechanics {
                 if m.external_given > 0.0 {
+                    let rate = duration_secs.map(|s| m.external_given / s).unwrap_or(0.0);
                     rows.push(DpsCombatantRow {
                         rank: 0,
                         actor_id: None,
@@ -1168,8 +1269,8 @@ impl LiveOverlayEngine {
                         school_rgb: 0xff9aba,
                         total_damage: m.external_given,
                         dps: 0.0,
-                        rdps: m.external_given / duration_secs,
-                        rdps_delta: m.external_given / duration_secs,
+                        rdps: rate,
+                        rdps_delta: rate,
                         qi_total: 0.0,
                         qi_dps: 0.0,
                         is_mechanic: true,
@@ -1182,7 +1283,13 @@ impl LiveOverlayEngine {
         rows.sort_by(|a, b| {
             a.is_mechanic
                 .cmp(&b.is_mechanic)
-                .then_with(|| b.rdps.total_cmp(&a.rdps))
+                .then_with(|| {
+                    if duration_secs.is_some() {
+                        b.rdps.total_cmp(&a.rdps)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| b.total_damage.total_cmp(&a.total_damage))
         });
         for (idx, r) in rows.iter_mut().enumerate() {
@@ -1202,13 +1309,20 @@ impl LiveOverlayEngine {
     }
 
     fn archive_current_fight_snapshot(&mut self, now_ms: i64) {
-        if let Some(snap) = self.build_current_fight_snapshot(now_ms) {
-            if !snap.rows.is_empty() {
-                self.archived_fights.push(snap);
-                if self.archived_fights.len() > 20 {
-                    let excess = self.archived_fights.len() - 20;
-                    self.archived_fights.drain(..excess);
-                }
+        let Some(snap) = self.build_current_fight_snapshot(now_ms) else {
+            return;
+        };
+        let total_dmg: f64 = snap.rows.iter().map(|r| r.total_damage).sum();
+        if snap.rows.is_empty() || total_dmg <= 0.0 {
+            return;
+        }
+        if let Some(existing) = self.archived_fights.iter_mut().find(|a| a.id == snap.id) {
+            *existing = snap;
+        } else {
+            self.archived_fights.push(snap);
+            if self.archived_fights.len() > 30 {
+                let excess = self.archived_fights.len() - 30;
+                self.archived_fights.drain(..excess);
             }
         }
     }
@@ -1245,7 +1359,7 @@ impl LiveOverlayEngine {
         let active_self = self
             .pinned_self_actor
             .or_else(|| self.self_actor_candidates.first().copied());
-        let boss_actor = self.resolve_current_boss().map(|(_, main, _)| main);
+        let boss_actor = self.resolve_current_boss().map(|(_, main, _, _)| main);
 
         // Build lookup map of watched (target_is_boss, buff_no) -> (monitor_key, title, detail, accent_rgb)
         let mut watched: FxHashMap<(bool, u32), (String, String, String, u32)> =
@@ -1375,7 +1489,7 @@ impl LiveOverlayEngine {
     pub fn snapshot_boss_hp(&self, now_ms: i64) -> BossHpUiSnapshot {
         let resolved = self.resolve_current_boss();
         let (boss_name, real_state, fake_state, split_mode) = match resolved {
-            Some((name, main, fake_opt)) => {
+            Some((name, main, fake_opt, _)) => {
                 let real = self.actor_hp.get(&main).cloned().unwrap_or_default();
                 let fake = fake_opt.and_then(|f| self.actor_hp.get(&f).cloned());
                 (name, real, fake, fake_opt.is_some())

@@ -25,6 +25,7 @@ pub struct LiveEncounter {
     pub authoritative_seconds: Option<f64>,
     pub finalized: bool,
     pub estimated_start_ms: Option<i64>,
+    pub saw_clean_start: bool,
     pub clock: Option<EncounterClock>,
 }
 
@@ -33,27 +34,26 @@ impl LiveEncounter {
         if let Some(sec) = self.authoritative_seconds {
             return (Some(sec), "server-end-summary");
         }
-        let start = self
-            .clock
-            .as_ref()
-            .map(|c| c.start_ms)
-            .or(self.estimated_start_ms);
+        let (start, basis) = if let Some(clk) = self.clock.as_ref() {
+            (Some(clk.start_ms), "server-battle-state-received")
+        } else if let Some(est) = self.estimated_start_ms {
+            (Some(est), "local-statistic-start-estimate")
+        } else if self.saw_clean_start {
+            (Some(self.first_observed_ms), "local-clean-pull-start")
+        } else {
+            (None, "unavailable")
+        };
         let Some(start_ms) = start else {
             return (None, "unavailable");
         };
         let mut end = self.last_observed_ms;
-        if is_live_healthy && now_ms >= end && now_ms - end <= 3500 {
+        if is_live_healthy && !self.finalized && now_ms >= end && now_ms - end <= 3500 {
             end = now_ms;
         }
         if let Some(c_end) = self.clock.as_ref().and_then(|c| c.end_ms) {
             end = c_end;
         }
         let secs = ((end - start_ms).max(0) as f64) / 1000.0;
-        let basis = if self.clock.is_some() {
-            "server-battle-state-received"
-        } else {
-            "local-statistic-start-estimate"
-        };
         (if secs > 0.0 { Some(secs) } else { None }, basis)
     }
 }
@@ -65,11 +65,23 @@ pub struct CombatModel {
     pub history: Vec<LiveEncounter>,
     counter: u64,
     last_zero: Option<(i64, i64)>, // (npc_no, observed_ms)
+    had_prior_reset: bool,
 }
 
 impl CombatModel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn mark_clock_ended(&mut self, end_ms: i64) {
+        if let Some(fight) = self.current.as_mut() {
+            if let Some(clk) = fight.clock.as_mut() {
+                if clk.end_ms.is_none() {
+                    clk.end_ms = Some(end_ms.max(clk.start_ms));
+                }
+            }
+            fight.finalized = true;
+        }
     }
 
     pub fn ingest(
@@ -85,6 +97,7 @@ impl CombatModel {
             self.archive();
             self.session = Some(session_id.to_string());
             self.last_zero = None;
+            self.had_prior_reset = false;
         }
 
         let total_damage: f64 = actors.iter().map(|a| a.damage).sum();
@@ -95,8 +108,11 @@ impl CombatModel {
                     .map(|old| a.damage < old.damage)
                     .unwrap_or(false)
             });
-            if c.npc_no != npc_no || regressed {
+            let cleared_to_zero =
+                total_damage <= 0.0 && c.actors.values().any(|a| a.damage > 0.0);
+            if c.npc_no != npc_no || regressed || cleared_to_zero {
                 self.archive();
+                self.had_prior_reset = true;
             }
         }
 
@@ -106,16 +122,21 @@ impl CombatModel {
             } else {
                 None
             };
+            self.had_prior_reset = true;
             return;
         }
 
         if self.current.is_none() {
             self.counter += 1;
+            let saw_zero_same_npc = self.last_zero.is_some_and(|(z_npc, _)| z_npc == npc_no);
             let estimated_start_ms = self.last_zero.and_then(|(z_npc, z_ms)| {
                 let delta = observed_ms - z_ms;
                 (z_npc == npc_no && delta > 0 && delta <= 2500).then_some((z_ms + observed_ms) / 2)
             });
+            let saw_clean_start =
+                saw_zero_same_npc || self.had_prior_reset || clock.is_some();
             self.last_zero = None;
+            self.had_prior_reset = false;
             self.current = Some(LiveEncounter {
                 id: format!("{session_id}:{}", self.counter),
                 npc_no,
@@ -125,6 +146,7 @@ impl CombatModel {
                 authoritative_seconds: None,
                 finalized: false,
                 estimated_start_ms,
+                saw_clean_start,
                 clock: None,
             });
         }
@@ -169,6 +191,7 @@ impl CombatModel {
                 let excess = self.history.len() - 50;
                 self.history.drain(..excess);
             }
+            self.had_prior_reset = true;
         }
     }
 }

@@ -860,11 +860,38 @@ impl ProtoDecoderWorker {
                     }
                 }
                 self.npcs.insert(actor, meta);
+                let mut emitted = false;
                 for sp in self.spaces.values() {
                     if sp.npc_serials.contains_key(&actor) {
                         out.encounter_events
                             .push(EncounterEvent::Identity(self.build_space_context(sp)));
+                        emitted = true;
                     }
+                }
+                // Mid-instance attach fallback: when attached after `SpaceData` creation,
+                // newly spawned/respawned NPCs (e.g. Boss after wipe/reset) still populate
+                // `npcs` so display-identity (`customValueId`) and damage target tracking work.
+                if !emitted && self.spaces.is_empty() {
+                    let npcs: Vec<NpcIdentityRow> = self
+                        .npcs
+                        .values()
+                        .map(|m| NpcIdentityRow {
+                            actor_hash: m.actor_hash,
+                            entity_class: "Npc".to_string(),
+                            npc_template_no: m.npc_template_no,
+                            custom_value_id: m.custom_value_id,
+                            serial_id: m.serial_id,
+                            dungeon_serial_id: m.serial_id.unwrap_or(-1),
+                        })
+                        .collect();
+                    out.encounter_events
+                        .push(EncounterEvent::Identity(EncounterIdentityContext {
+                            space_hash: ActorId(0),
+                            dungeon_sid: None,
+                            dungeon_game_id: None,
+                            npcs,
+                            preset: self.dict.preset_count,
+                        }));
                 }
             }
             return;
@@ -892,7 +919,38 @@ impl ProtoDecoderWorker {
                 None
             }
         } else if typ == "AoiProp" {
-            msg_u64(msg, "guid").and_then(|g| self.guid_spaces.get(&g).copied())
+            let guid_opt = msg_u64(msg, "guid");
+            if let Some(sh) = guid_opt.and_then(|g| self.guid_spaces.get(&g).copied()) {
+                Some(sh)
+            } else {
+                // Mid-instance attach recovery: only `SpaceData` carries `dungeon.*` / `dungeon_sid`.
+                let has_dungeon_prop = flat.iter().any(|leaf| {
+                    (leaf.path.len() == 1 && leaf.path[0].as_key_str() == Some("dungeon_sid"))
+                        || (leaf.path.len() >= 2 && leaf.path[0].as_key_str() == Some("dungeon"))
+                });
+                if has_dungeon_prop {
+                    let raw_id = flat
+                        .iter()
+                        .find_map(|leaf| leaf.eid.clone())
+                        .unwrap_or_else(|| {
+                            guid_opt.unwrap_or(0).to_le_bytes().to_vec()
+                        });
+                    let sh = hash_actor_id(&raw_id);
+                    if let Some(g) = guid_opt {
+                        self.guid_spaces.insert(g, sh);
+                    }
+                    self.spaces.entry(sh).or_insert_with(|| SpaceState {
+                        space_hash: sh,
+                        raw_id,
+                        dungeon_sid: None,
+                        dungeon_game_id: None,
+                        npc_serials: BTreeMap::new(),
+                    });
+                    Some(sh)
+                } else {
+                    None
+                }
+            }
         } else {
             None
         };
@@ -970,12 +1028,19 @@ impl ProtoDecoderWorker {
             }
             if let Some(active) = boss_active_update {
                 let prev = self.battle_states.get(&sh).copied();
+                // On a delta `AoiProp` (`!initial`) after mid-instance attach where `prev` was
+                // unseen, receiving `is_in_boss_battle = true/false` represents a real state flip.
+                let effective_prev = if !initial && prev.is_none() {
+                    Some(!active)
+                } else {
+                    prev
+                };
                 if initial || prev.is_none() || prev != Some(active) {
                     out.encounter_events.push(EncounterEvent::BossBattleState {
                         active,
                         initial,
-                        previous_active: prev,
-                        state_changed: prev.is_some() && prev != Some(active),
+                        previous_active: effective_prev,
+                        state_changed: effective_prev.is_some() && effective_prev != Some(active),
                         space_hash: sh,
                         context: ctx,
                     });
@@ -996,6 +1061,22 @@ impl ProtoDecoderWorker {
                     custom_value_id: meta.custom_value_id,
                     serial_id: meta.serial_id,
                     dungeon_serial_id,
+                });
+            }
+        }
+        if npcs.is_empty()
+            && sp.npc_serials.is_empty()
+            && sp.dungeon_sid.is_none()
+            && sp.dungeon_game_id.is_none()
+        {
+            for meta in self.npcs.values() {
+                npcs.push(NpcIdentityRow {
+                    actor_hash: meta.actor_hash,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: meta.npc_template_no,
+                    custom_value_id: meta.custom_value_id,
+                    serial_id: meta.serial_id,
+                    dungeon_serial_id: meta.serial_id.unwrap_or(-1),
                 });
             }
         }

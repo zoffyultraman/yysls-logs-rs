@@ -608,9 +608,16 @@ impl OverlayCanvasView {
             }
             None => self.dps_live.status_label.clone(),
         };
-        let duration_text = active_fight
-            .map(|f| format_duration(f.duration_secs))
-            .unwrap_or_else(|| "--:--".to_string());
+        let duration_text = match active_fight {
+            Some(f) => match f.duration_secs {
+                Some(s) => format_duration(s),
+                None => "时长待结算".to_string(),
+            },
+            None => "--:--".to_string(),
+        };
+        let has_duration = active_fight
+            .and_then(|f| f.duration_secs)
+            .is_some();
 
         let rows: Vec<&DpsCombatantRow> = active_fight
             .map(|f| {
@@ -622,10 +629,17 @@ impl OverlayCanvasView {
             .unwrap_or_default();
 
         let max_val = match tab {
-            DpsTab::Damage => rows
-                .iter()
-                .map(|r| r.rdps.max(r.dps))
-                .fold(1.0_f64, f64::max),
+            DpsTab::Damage => {
+                if has_duration {
+                    rows.iter()
+                        .map(|r| r.rdps.max(r.dps))
+                        .fold(1.0_f64, f64::max)
+                } else {
+                    rows.iter()
+                        .map(|r| r.total_damage)
+                        .fold(1.0_f64, f64::max)
+                }
+            }
             DpsTab::Qi => rows.iter().map(|r| r.qi_total).fold(1.0_f64, f64::max),
         };
 
@@ -708,7 +722,22 @@ impl OverlayCanvasView {
                                             }
                                             this.selected_history_idx =
                                                 match this.selected_history_idx {
-                                                    None => Some(this.dps_live.history.len() - 1),
+                                                    None => {
+                                                        let last = this.dps_live.history.len() - 1;
+                                                        let same_as_cur = this
+                                                            .dps_live
+                                                            .current
+                                                            .as_ref()
+                                                            .is_some_and(|c| {
+                                                                c.id == this.dps_live.history[last]
+                                                                    .id
+                                                            });
+                                                        if same_as_cur && last > 0 {
+                                                            Some(last - 1)
+                                                        } else {
+                                                            Some(last)
+                                                        }
+                                                    }
                                                     Some(0) => Some(0),
                                                     Some(i) => Some(i - 1),
                                                 };
@@ -811,11 +840,22 @@ impl OverlayCanvasView {
                         )
                     })
                     .when(locked, |hdr| {
+                        let right_tag = if history_len > 0 {
+                            if tab == DpsTab::Damage {
+                                format!("已存 {history_len} 场 · rDPS")
+                            } else {
+                                format!("已存 {history_len} 场 · 真气")
+                            }
+                        } else if tab == DpsTab::Damage {
+                            "rDPS".to_string()
+                        } else {
+                            "真气".to_string()
+                        };
                         hdr.child(
                             div()
                                 .text_size(px(10.0))
                                 .text_color(hud.text_secondary)
-                                .child(if tab == DpsTab::Damage { "rDPS" } else { "真气" }),
+                                .child(right_tag),
                         )
                     }),
             )
@@ -875,7 +915,14 @@ impl OverlayCanvasView {
                     })
                     .children(rows.into_iter().enumerate().map(|(row_i, row)| {
                         let ratio = match tab {
-                            DpsTab::Damage => ((row.rdps.max(row.dps)) / max_val).clamp(0.03, 1.0),
+                            DpsTab::Damage => {
+                                let v = if has_duration {
+                                    row.rdps.max(row.dps)
+                                } else {
+                                    row.total_damage
+                                };
+                                (v / max_val).clamp(0.03, 1.0)
+                            }
                             DpsTab::Qi => (row.qi_total / max_val).clamp(0.03, 1.0),
                         };
                         let display_name = if row.is_mechanic {
@@ -890,14 +937,24 @@ impl OverlayCanvasView {
                                 format_compact(row.total_damage),
                                 if row.is_mechanic {
                                     "-".to_string()
-                                } else {
+                                } else if has_duration {
                                     format_rate(row.dps)
+                                } else {
+                                    "---".to_string()
                                 },
-                                format_rate(row.rdps),
+                                if has_duration {
+                                    format_rate(row.rdps)
+                                } else {
+                                    "---".to_string()
+                                },
                             ),
                             DpsTab::Qi => (
                                 format_compact(row.qi_total),
-                                format_rate(row.qi_dps),
+                                if has_duration {
+                                    format_rate(row.qi_dps)
+                                } else {
+                                    "---".to_string()
+                                },
                                 String::new(),
                             ),
                         };
@@ -2014,7 +2071,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
         id: "demo".to_string(),
         title: "观潮客（普通模式）".to_string(),
         difficulty_mode: "normal".to_string(),
-        duration_secs: 165.3,
+        duration_secs: Some(165.3),
         rdps_status: "estimated".to_string(),
         rows: vec![
             DpsCombatantRow {

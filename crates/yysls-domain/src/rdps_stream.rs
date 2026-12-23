@@ -614,6 +614,41 @@ impl SimpleRdpsStream {
         }
     }
 
+    pub fn has_active_encounter(&self) -> bool {
+        self.current.as_ref().is_some_and(|c| c.end_ms.is_none())
+    }
+
+    /// Fallback live encounter opener when attached mid-instance (no `BossBattleState` seen yet)
+    /// or after a statistic counter reset/regression without an intervening `BossBattleState`.
+    pub fn start_fallback_encounter(&mut self, npc_no: i64, observed_at: &str, t_ms: i64) {
+        self.last_time_ms = self.last_time_ms.max(t_ms);
+        let mut hits = Vec::new();
+        for h in self.pending.drain(..) {
+            if h.timestamp_ms >= t_ms - 1000
+                && (self.npcs.is_empty() || self.npcs.contains(&h.target_actor_hash))
+            {
+                hits.push(h);
+            }
+        }
+        self.current = Some(CurrentEncounter {
+            start_observed_at: observed_at.to_string(),
+            start_ms: t_ms,
+            end_ms: None,
+            space_hash: self.space_hash.unwrap_or(ActorId(0)),
+            schema_preset: self.schema_preset,
+            npc_no: Some(npc_no),
+            counters_observed_at: String::new(),
+            counters_observed_ms: t_ms,
+            counters_ordinal: None,
+            counters: Vec::new(),
+            hits,
+            stat_history: Vec::new(),
+            transport_gaps: 0,
+            history_incomplete: false,
+            overflow: false,
+        });
+    }
+
     pub fn observe_damage(
         &mut self,
         hit: &DamageHitEvent,
@@ -624,8 +659,9 @@ impl SimpleRdpsStream {
             return;
         }
         self.last_time_ms = self.last_time_ms.max(t_ms);
+        let allow_mid_instance_target = self.npcs.is_empty() && self.identity_context.is_none();
         if hit.source_actor_hash == hit.target_actor_hash
-            || !self.npcs.contains(&hit.target_actor_hash)
+            || (!allow_mid_instance_target && !self.npcs.contains(&hit.target_actor_hash))
         {
             return;
         }
