@@ -999,10 +999,10 @@ fn run_single_candidate_session(
 
             while !stop.load(Ordering::Relaxed) {
                 let ev = if let Some(q) = queue.pop_front() {
-                    Ok(q)
+                    q
                 } else {
                     match rx.try_recv() {
-                        Ok(v) => Ok(v),
+                        Ok(v) => v,
                         Err(async_channel::TryRecvError::Empty) => {
                             let now_ms = Utc::now().timestamp_millis();
                             let (chunks, gaps) = handoff.cipher.tick(now_ms)?;
@@ -1050,7 +1050,7 @@ fn run_single_candidate_session(
                     }
                 };
 
-                match ev? {
+                match ev {
                     CaptureEvent::Packet(ParsedL4Packet::Tcp(t)) => {
                         if t.rst() || t.fin() {
                             break;
