@@ -121,6 +121,14 @@ impl Render for BossHpOverlayView {
             .font_family(font)
             .bg(rgba(0x00000000))
             .text_color(rgb(0xffffff))
+            .when(!locked, |el| {
+                let dh = drag_h.clone();
+                el.on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    if let Some(h) = &dh {
+                        h.begin_drag();
+                    }
+                })
+            })
             // Top 22px Zone: Left Mode/Marker Controls + Center Qi Pill + Right Marker Chips (collision-safe!)
             .child(
                 div()
@@ -292,11 +300,6 @@ impl Render for BossHpOverlayView {
                             .bg(rgba(0x0c1018e0))
                             .border_1()
                             .border_color(rgba(0xfff0c855))
-                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                                if let Some(h) = &drag_h {
-                                    h.begin_drag();
-                                }
-                            })
                             .when(!split, |el| {
                                 el.child(
                                     div()

@@ -49,7 +49,7 @@ impl TrayAndHotkeys {
         let item_lock_boss = CheckMenuItem::new("锁定 / 鼠标穿透 Boss 血条窗", true, false, None);
         let item_toggle_mode = MenuItem::new("切换穿透模式（A: HitTest / B: Layered）", true, None);
         let item_reload_theme = MenuItem::new("重新加载 theme.json", true, None);
-        let item_open_uploader = MenuItem::new("打开上传工作台 (预览)", true, None);
+        let item_open_uploader = MenuItem::new("打开上传工作台", true, None);
         let item_quit = MenuItem::new("退出 (Ctrl+Shift+F10)", true, None);
 
         let _ = menu.append(&item_toggle_main);

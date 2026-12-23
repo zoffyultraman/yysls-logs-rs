@@ -57,12 +57,10 @@ impl Win32OverlayHandle {
         }
         #[cfg(windows)]
         unsafe {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                HTCAPTION, SendMessageW, WM_NCLBUTTONDOWN,
-            };
-            let _ = ReleaseCapture();
-            SendMessageW(self.hwnd(), WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MOVE};
+            // Defer drag start onto the Windows message queue so GPUI completely finishes
+            // WM_LBUTTONDOWN and drops all RefCell borrows before the modal move loop starts.
+            let _ = PostMessageW(self.hwnd(), WM_APP_BEGIN_DRAG, (SC_MOVE + 2) as usize, 0);
         }
     }
 
@@ -72,16 +70,13 @@ impl Win32OverlayHandle {
         }
         #[cfg(windows)]
         unsafe {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                HTLEFT, HTRIGHT, SendMessageW, WM_NCLBUTTONDOWN,
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_SIZE};
+            // WMSZ_LEFT = 1, WMSZ_RIGHT = 2
+            let sys_cmd = match edge {
+                HorizontalResizeEdge::Left => (SC_SIZE + 1) as usize,
+                HorizontalResizeEdge::Right => (SC_SIZE + 2) as usize,
             };
-            let hit = match edge {
-                HorizontalResizeEdge::Left => HTLEFT as usize,
-                HorizontalResizeEdge::Right => HTRIGHT as usize,
-            };
-            let _ = ReleaseCapture();
-            SendMessageW(self.hwnd(), WM_NCLBUTTONDOWN, hit, 0);
+            let _ = PostMessageW(self.hwnd(), WM_APP_BEGIN_DRAG, sys_cmd, 0);
         }
     }
 
@@ -239,6 +234,9 @@ pub fn attach_overlay(
 const SUBCLASS_ID: usize = 0x5959_4C53; // "YYLS"
 
 #[cfg(windows)]
+const WM_APP_BEGIN_DRAG: u32 = 0x8042; // WM_APP + 0x42
+
+#[cfg(windows)]
 unsafe fn apply_click_through_style(
     hwnd: windows_sys::Win32::Foundation::HWND,
     locked: bool,
@@ -288,17 +286,34 @@ unsafe extern "system" fn overlay_subclass_proc(
     u_id_subclass: usize,
     dw_ref_data: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, ReleaseCapture, VK_LBUTTON,
+    };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HTTRANSPARENT, MINMAXINFO, SW_HIDE, ShowWindow, WM_CLOSE, WM_GETMINMAXINFO,
-        WM_NCDESTROY, WM_NCHITTEST,
+        DefWindowProcW, GetCursorPos, HTTRANSPARENT, MINMAXINFO, SW_HIDE, ShowWindow, WM_CLOSE,
+        WM_GETMINMAXINFO, WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND,
     };
 
     unsafe {
         if dw_ref_data != 0 {
             let state = &*(dw_ref_data as *const SubclassState);
             match u_msg {
+                WM_APP_BEGIN_DRAG => {
+                    if !state.click_through.load(Ordering::Relaxed)
+                        && (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0
+                    {
+                        let _ = ReleaseCapture();
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let _ = GetCursorPos(&mut pt);
+                        let lp = (((pt.y as i16) as u16 as usize) << 16
+                            | ((pt.x as i16) as u16 as usize)) as isize;
+                        return DefWindowProcW(hwnd, WM_SYSCOMMAND, w_param, lp);
+                    }
+                    return 0;
+                }
                 WM_NCHITTEST => {
                     if state.click_through.load(Ordering::Relaxed)
                         && ClickThroughMode::from_u8(state.mode.load(Ordering::Relaxed))

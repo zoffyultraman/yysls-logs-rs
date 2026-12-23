@@ -176,7 +176,15 @@ impl Render for DpsOverlayView {
             .rounded(px(6.0))
             .overflow_hidden()
             .text_color(rgb(0xf0f4f8))
-            // Draggable Header Bar
+            .when(!locked, |el| {
+                let dh = drag_handle.clone();
+                el.on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    if let Some(h) = &dh {
+                        h.begin_drag();
+                    }
+                })
+            })
+            // Header Bar
             .child(
                 div()
                     .h(px(34.0))
@@ -188,11 +196,6 @@ impl Render for DpsOverlayView {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                        if let Some(h) = &drag_handle {
-                            h.begin_drag();
-                        }
-                    })
                     .child(
                         div()
                             .flex()

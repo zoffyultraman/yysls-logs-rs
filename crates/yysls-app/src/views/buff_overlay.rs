@@ -148,10 +148,18 @@ impl Render for BuffOverlayView {
                 rgba(self.theme.buff_bg_rgba())
             })
             .when(!locked, |el| {
+                let dh_root = drag_handle.clone();
                 el.border_1()
                     .border_color(rgba(0xffffff24))
                     .rounded(px(6.0))
                     .p(px(6.0))
+                    .when(!editing, |d| {
+                        d.on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            if let Some(h) = &dh_root {
+                                h.begin_drag();
+                            }
+                        })
+                    })
             })
             .gap(px(5.0))
             // Unlocked Toolbar
@@ -165,7 +173,8 @@ impl Render for BuffOverlayView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
                             if let Some(h) = &drag_handle {
                                 h.begin_drag();
                             }

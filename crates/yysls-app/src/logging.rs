@@ -24,6 +24,21 @@ pub fn init_logging() {
 
     let _ = LOG_PATH.set(path);
     let _ = LOG_FILE.set(Mutex::new(file));
+
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("<non-string panic>");
+        log_line(&format!("!!! PANIC at {loc}: {msg}"));
+    }));
+
     log_line("=== yysls-logs (Rust + GPUI) started ===");
 }
 
