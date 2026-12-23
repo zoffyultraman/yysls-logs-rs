@@ -237,8 +237,8 @@ pub struct ScopedCatalogFile {
 pub struct ScopedCatalogEntry {
     #[serde(rename = "bossName")]
     pub boss_name: String,
-    #[serde(rename = "dungeonName")]
-    pub dungeon_name: String,
+    #[serde(rename = "dungeonName", default)]
+    pub dungeon_name: Option<String>,
     #[serde(rename = "nameSource")]
     pub name_source: String,
     #[serde(rename = "match")]
@@ -677,7 +677,7 @@ impl DomainContext {
                 {
                     matches.push(ResolvedBossIdentity {
                         boss_name: entry.boss_name.clone(),
-                        dungeon_name: Some(entry.dungeon_name.clone()),
+                        dungeon_name: entry.dungeon_name.clone(),
                         boss_actor_hash: npc.actor_hash,
                         display_only: false,
                         difficulty: None,

@@ -36,10 +36,18 @@ jobs:
           $code = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }
           if ($code -ne 0) {
-            $errs = $output | Where-Object { $_ -match '(^error|error\[E|:\d+:\d+: error:|FAILED|panicked at)' } | Select-Object -First 25
-            foreach ($line in $errs) {
-              $safe = ($line.ToString() -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
-              Write-Host "::error::$safe"
+            $emitted = 0
+            for ($i = 0; $i -lt $output.Count -and $emitted -lt 25; $i++) {
+              $line = $output[$i].ToString()
+              if ($line -match '(^error|error\[E|:\d+:\d+: error:|FAILED|panicked at)') {
+                $msg = $line
+                if ($line -match 'panicked at' -and ($i + 1) -lt $output.Count) {
+                  $msg = "$line | $($output[$i + 1].ToString().Trim())"
+                }
+                $safe = ($msg -replace '%','%25' -replace "`r",'' -replace "`n",'%0A')
+                Write-Host "::error::$safe"
+                $emitted++
+              }
             }
             exit $code
           }
