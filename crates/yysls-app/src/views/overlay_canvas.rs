@@ -11,8 +11,8 @@
 //! - Palette: 玄黑半透 (`0x0E11168C`) + 淡金 (`0xE8C47CFF`) + 青玉 (`0x52C4B8CC`) + tabular monospace numbers.
 
 use crate::live_engine::{
-    ArchivedFightSnapshot, BossHpMarker, BossHpUiSnapshot, BuffUiSnapshot, DpsCombatantRow,
-    DpsUiSnapshot, MonitorTargetItem,
+    ActiveBuffCard, ArchivedFightSnapshot, BossHpMarker, BossHpUiSnapshot, BuffUiSnapshot,
+    DpsCombatantRow, DpsUiSnapshot, MonitorTargetItem,
 };
 use crate::tray_hotkeys::{AppCommand, WidgetKind};
 use crate::updater::{CURRENT_VERSION, UpdateUiState};
@@ -926,9 +926,9 @@ impl OverlayCanvasView {
                 .unwrap_or_else(|| format!("ID {other}")),
         };
         if item.target == "boss" {
-            format!("Boss · {base}")
+            format!("首领 · {base}")
         } else {
-            base
+            format!("自身 · {base}")
         }
     }
 
@@ -2066,14 +2066,17 @@ impl OverlayCanvasView {
                             })),
                     )
                 })
-                // Live Active Buff Cards
+                // Live Active Buff Cards (partitioned: upper Jade Self-Buffs / lower Cinnabar Boss-Debuffs)
                 .when(!editing, |el| {
+                    let (self_cards, boss_cards) = partition_buff_cards(&self.buff_live.cards);
+                    let has_self = !self_cards.is_empty();
+                    let has_boss = !boss_cards.is_empty();
                     el.child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(sp(4.5))
-                            .when(self.buff_live.cards.is_empty() && !locked, |empty| {
+                            .gap(sp(4.0))
+                            .when(!has_self && !has_boss && !locked, |empty| {
                                 empty.child(
                                     div()
                                         .p(sp(10.0))
@@ -2084,110 +2087,35 @@ impl OverlayCanvasView {
                                         .child("暂无生效中的监控 Buff（战斗态空闲自动隐藏）"),
                                 )
                             })
-                            .children(self.buff_live.cards.iter().map(|card| {
-                                let progress =
-                                    (card.remaining_secs / card.duration_secs).clamp(0.0, 1.0);
-                                let urgent_red = card.remaining_secs < 3.0;
-                                let warn_amber = !urgent_red && card.remaining_secs < 6.0;
-                                let bar_color = if urgent_red {
-                                    hud.alert_red
-                                } else if warn_amber {
-                                    hud.alert_amber
-                                } else {
-                                    hud.accent_jade
-                                };
-                                let time_color = if urgent_red {
-                                    hud.alert_red
-                                } else if warn_amber {
-                                    hud.alert_amber
-                                } else {
-                                    hud.text_primary
-                                };
-                                let border_col = if urgent_red {
-                                    hud.alert_red
-                                } else if warn_amber {
-                                    hud.alert_amber
-                                } else {
-                                    hud.border
-                                };
-                                let title_str = match card.stacks {
-                                    Some(s) if s > 1 => format!("{} ×{s}", card.title),
-                                    _ => card.title.clone(),
-                                };
-                                div()
-                                    .h(sp(42.0))
-                                    .px(sp(9.5))
-                                    .rounded(sp(5.0))
-                                    .bg(hud.bg_panel)
-                                    .border_1()
-                                    .border_color(border_col)
-                                    .flex()
-                                    .flex_col()
-                                    .justify_center()
-                                    .gap(sp(4.5))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(sp(5.5))
-                                                    .child(
-                                                        div()
-                                                            .w(sp(3.0))
-                                                            .h(sp(15.0))
-                                                            .rounded(sp(2.0))
-                                                            .bg(bar_color),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(sp(12.5))
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(hud.text_primary)
-                                                            .child(title_str),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(sp(10.5))
-                                                            .text_color(if card.is_boss {
-                                                                hud.alert_amber
-                                                            } else {
-                                                                hud.text_secondary
-                                                            })
-                                                            .child(if card.is_boss {
-                                                                format!("Boss · {}", card.detail)
-                                                            } else {
-                                                                card.detail.clone()
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(sp(13.5))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(time_color)
-                                                    .child(format!("{:.1}s", card.remaining_secs)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(sp(3.0))
-                                            .w_full()
-                                            .rounded(sp(2.0))
-                                            .bg(rgba(0xFFFF_FF18))
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(gpui::relative(progress))
-                                                    .bg(bar_color),
-                                            ),
-                                    )
-                            })),
+                            .when(has_self, |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(sp(4.0))
+                                        .child(render_buff_section_header(false, self_cards.len(), s))
+                                        .children(
+                                            self_cards
+                                                .into_iter()
+                                                .map(|card| render_buff_card(card, hud, s)),
+                                        ),
+                                )
+                            })
+                            .when(has_boss, |col| {
+                                col.child(
+                                    div()
+                                        .when(has_self, |d| d.mt(sp(5.0)))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(sp(4.0))
+                                        .child(render_buff_section_header(true, boss_cards.len(), s))
+                                        .children(
+                                            boss_cards
+                                                .into_iter()
+                                                .map(|card| render_buff_card(card, hud, s)),
+                                        ),
+                                )
+                            }),
                     )
                 })
                 // Config-mode Chinese / ID IME Editor
@@ -2196,9 +2124,10 @@ impl OverlayCanvasView {
                         ("group:shuogu", "self", "烁鼓"),
                         ("group:lin", "self", "增伤·霖"),
                         ("group:xueji", "self", "血祭"),
-                        ("group:bengjie", "boss", "Boss·崩解"),
+                        ("group:bengjie", "boss", "首领·崩解"),
                         ("10208233", "self", "四时无常调息"),
                     ];
+                    let boss_scope_active = cur_scope == TargetScope::BossDebuff;
                     el.child(
                         div()
                             .flex()
@@ -2229,20 +2158,37 @@ impl OverlayCanvasView {
                                         ),
                                     )
                                     .child(
-                                        hud_pill_scaled(
-                                            "Boss Debuff",
-                                            cur_scope == TargetScope::BossDebuff,
-                                            hud,
-                                            ctl_s,
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.buff_scope = TargetScope::BossDebuff;
-                                                cx.notify();
-                                            }),
-                                        ),
+                                        div()
+                                            .px(px(6.5 * ctl_s))
+                                            .py(px(2.0 * ctl_s))
+                                            .rounded(px(4.0 * ctl_s))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5 * ctl_s))
+                                            .bg(if boss_scope_active {
+                                                rgba(0xF973_1644)
+                                            } else {
+                                                rgba(0xFFFF_FF10)
+                                            })
+                                            .border_1()
+                                            .border_color(if boss_scope_active {
+                                                rgba(0xF973_16CC)
+                                            } else {
+                                                hud.border
+                                            })
+                                            .text_color(if boss_scope_active {
+                                                rgba(0xFDBA_74FF)
+                                            } else {
+                                                hud.text_secondary
+                                            })
+                                            .child("首领 Debuff")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.buff_scope = TargetScope::BossDebuff;
+                                                    cx.notify();
+                                                }),
+                                            ),
                                     ),
                             )
                             .child(
@@ -2322,8 +2268,31 @@ impl OverlayCanvasView {
                                         let tx = tx_root.clone();
                                         let key = item.key.clone();
                                         let tgt = item.target.clone();
+                                        let is_boss = item.target == "boss";
                                         let label = self.display_label_for_item(item);
-                                        hud_pill_scaled(format!("{label} ×"), false, hud, ctl_s)
+                                        div()
+                                            .px(px(6.5 * ctl_s))
+                                            .py(px(2.0 * ctl_s))
+                                            .rounded(px(4.0 * ctl_s))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5 * ctl_s))
+                                            .bg(if is_boss {
+                                                rgba(0xF973_1628)
+                                            } else {
+                                                rgba(0x52C4_B822)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_boss {
+                                                rgba(0xF973_1688)
+                                            } else {
+                                                rgba(0x52C4_B866)
+                                            })
+                                            .text_color(if is_boss {
+                                                rgba(0xFDBA_74FF)
+                                            } else {
+                                                rgba(0x8AE6_DCFF)
+                                            })
+                                            .child(format!("{label} ×"))
                                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 let _ = tx.send_blocking(
@@ -3391,6 +3360,228 @@ fn render_centered_shield_bar(left: f32, w: f32) -> gpui::Div {
         )
 }
 
+/// Partitions active buff cards into `(self_buffs, boss_debuffs)` while preserving order.
+fn partition_buff_cards<'a>(
+    cards: &'a [ActiveBuffCard],
+) -> (Vec<&'a ActiveBuffCard>, Vec<&'a ActiveBuffCard>) {
+    let mut self_cards = Vec::new();
+    let mut boss_cards = Vec::new();
+    for card in cards {
+        if card.is_boss {
+            boss_cards.push(card);
+        } else {
+            self_cards.push(card);
+        }
+    }
+    (self_cards, boss_cards)
+}
+
+fn render_buff_section_header(is_boss: bool, count: usize, scale: f32) -> gpui::Div {
+    let sp = |v: f32| px(v * scale);
+    let (dot_col, text_col, line_col, title) = if is_boss {
+        (
+            rgba(0xF973_16FF),
+            rgba(0xFDBA_74EE),
+            rgba(0xF973_1648),
+            format!("首领减益 ({count})"),
+        )
+    } else {
+        (
+            rgba(0x52C4_B8FF),
+            rgba(0x7EE8_DCEE),
+            rgba(0x52C4_B83D),
+            format!("自身增益 ({count})"),
+        )
+    };
+    div()
+        .h(sp(15.0))
+        .px(sp(3.0))
+        .flex()
+        .items_center()
+        .gap(sp(5.0))
+        .child(
+            div()
+                .w(sp(5.5))
+                .h(sp(5.5))
+                .rounded(if is_boss { sp(1.0) } else { sp(3.0) })
+                .bg(dot_col),
+        )
+        .child(
+            div()
+                .text_size(sp(10.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(text_col)
+                .child(title),
+        )
+        .child(div().flex_1().h(px(1.0)).bg(line_col))
+}
+
+fn render_buff_card(card: &ActiveBuffCard, hud: HudTheme, scale: f32) -> gpui::Div {
+    let sp = |v: f32| px(v * scale);
+    let progress = (card.remaining_secs / card.duration_secs).clamp(0.0, 1.0);
+    let urgent_red = card.remaining_secs < 3.0;
+    let warn_amber = !urgent_red && card.remaining_secs < 6.0;
+
+    let (card_bg, bar_color, border_col, time_color, track_bg, badge_bg, badge_border, badge_fg, badge_label, detail_fg) =
+        if card.is_boss {
+            let bar = if urgent_red {
+                hud.alert_red
+            } else if warn_amber {
+                rgba(0xFBBF_24FF)
+            } else {
+                rgba(0xF973_16FF)
+            };
+            let border = if urgent_red {
+                hud.alert_red
+            } else if warn_amber {
+                rgba(0xFBBF_2499)
+            } else {
+                rgba(0xF973_1670)
+            };
+            let time = if urgent_red {
+                hud.alert_red
+            } else if warn_amber {
+                rgba(0xFBBF_24FF)
+            } else {
+                hud.text_primary
+            };
+            (
+                rgba(0x2210_11CC),
+                bar,
+                border,
+                time,
+                rgba(0xF973_1622),
+                rgba(0xF973_1638),
+                rgba(0xF973_1688),
+                rgba(0xFDBA_74FF),
+                "首领",
+                rgba(0xFDBA_74BB),
+            )
+        } else {
+            let bar = if urgent_red {
+                hud.alert_red
+            } else if warn_amber {
+                hud.alert_amber
+            } else {
+                hud.accent_jade
+            };
+            let border = if urgent_red {
+                hud.alert_red
+            } else if warn_amber {
+                hud.alert_amber
+            } else {
+                rgba(0x52C4_B852)
+            };
+            let time = if urgent_red {
+                hud.alert_red
+            } else if warn_amber {
+                hud.alert_amber
+            } else {
+                hud.text_primary
+            };
+            (
+                rgba(0x0C15_1BC4),
+                bar,
+                border,
+                time,
+                rgba(0xFFFF_FF18),
+                rgba(0x52C4_B82C),
+                rgba(0x52C4_B866),
+                rgba(0x7EE8_DCFF),
+                "自身",
+                hud.text_secondary,
+            )
+        };
+
+    let title_str = match card.stacks {
+        Some(st) if st > 1 => format!("{} ×{st}", card.title),
+        _ => card.title.clone(),
+    };
+
+    div()
+        .h(sp(42.0))
+        .px(sp(9.5))
+        .rounded(sp(5.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(sp(4.5))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(sp(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(sp(5.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(sp(3.5))
+                                .h(sp(16.0))
+                                .rounded(sp(2.0))
+                                .bg(bar_color),
+                        )
+                        .child(
+                            div()
+                                .px(sp(4.5))
+                                .py(sp(0.5))
+                                .rounded(sp(3.0))
+                                .bg(badge_bg)
+                                .border_1()
+                                .border_color(badge_border)
+                                .text_size(sp(9.5))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(badge_fg)
+                                .child(badge_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(sp(12.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(hud.text_primary)
+                                .child(title_str),
+                        )
+                        .when(!card.detail.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .text_size(sp(10.5))
+                                    .text_color(detail_fg)
+                                    .child(card.detail.clone()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(sp(13.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(time_color)
+                        .child(format!("{:.1}s", card.remaining_secs)),
+                ),
+        )
+        .child(
+            div()
+                .h(sp(3.0))
+                .w_full()
+                .rounded(sp(2.0))
+                .bg(track_bg)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(progress))
+                        .bg(bar_color),
+                ),
+        )
+}
+
 fn format_split_hp_text(
     side: &str,
     hp_pct: f32,
@@ -3682,5 +3873,31 @@ mod tests {
             format_qi_cells(Some(1_000.0), Some(100.0), false),
             ("1000".to_string(), "---".to_string())
         );
+    }
+
+    #[test]
+    fn partitions_self_buffs_and_boss_debuffs_separately() {
+        let mk = |key: &str, is_boss: bool| ActiveBuffCard {
+            key: key.to_string(),
+            title: key.to_string(),
+            detail: String::new(),
+            remaining_secs: 10.0,
+            duration_secs: 15.0,
+            stacks: None,
+            accent_rgb: 0x52c4b8,
+            is_boss,
+            estimated: false,
+        };
+        let cards = vec![
+            mk("boss:bengjie", true),
+            mk("self:shuogu", false),
+            mk("boss:yishang", true),
+            mk("self:lin", false),
+        ];
+        let (self_cards, boss_cards) = partition_buff_cards(&cards);
+        let self_keys: Vec<&str> = self_cards.iter().map(|c| c.key.as_str()).collect();
+        let boss_keys: Vec<&str> = boss_cards.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(self_keys, vec!["self:shuogu", "self:lin"]);
+        assert_eq!(boss_keys, vec!["boss:bengjie", "boss:yishang"]);
     }
 }
