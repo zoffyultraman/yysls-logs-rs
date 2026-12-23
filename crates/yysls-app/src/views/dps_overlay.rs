@@ -593,7 +593,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
             DpsCombatantRow {
                 rank: 1,
                 actor_id: None,
-                name: "青衫剑客",
+                name: "青衫剑客".to_string(),
                 school_name: "积矩九剑".to_string(),
                 school_rgb: 0x6fb3e8,
                 total_damage: 11_420_000.0,
@@ -607,7 +607,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
             DpsCombatantRow {
                 rank: 2,
                 actor_id: None,
-                name: "长枪破阵",
+                name: "长枪破阵".to_string(),
                 school_name: "九曲惊神枪".to_string(),
                 school_rgb: 0xe8d06f,
                 total_damage: 9_850_000.0,
@@ -621,7 +621,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
             DpsCombatantRow {
                 rank: 3,
                 actor_id: None,
-                name: "陌刀断浪",
+                name: "陌刀断浪".to_string(),
                 school_name: "十方破阵".to_string(),
                 school_rgb: 0xe0703c,
                 total_damage: 8_910_000.0,
@@ -635,7 +635,7 @@ fn sample_demo_fight() -> ArchivedFightSnapshot {
             DpsCombatantRow {
                 rank: 4,
                 actor_id: None,
-                name: "青囊素问",
+                name: "青囊素问".to_string(),
                 school_name: "明川药典".to_string(),
                 school_rgb: 0x7fd68a,
                 total_damage: 1_940_000.0,
