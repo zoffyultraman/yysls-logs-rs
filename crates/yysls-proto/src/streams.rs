@@ -177,7 +177,7 @@ pub enum MonitorControlEvent {
     Buff(BuffEvent),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct DecodedRpcOutput {
     pub method_index: u16,
     pub statistics: Vec<StatisticRpc>,

@@ -85,7 +85,7 @@ pub enum CaptureServiceEvent {
         output: DecodedRpcOutput,
     },
     TransportGap {
-        bytes: usize,
+        bytes: u64,
         observed_at_ms: i64,
     },
     SessionEnded {
@@ -189,7 +189,7 @@ pub fn align_tcp_init_buffer(
         for p in &group {
             cipher.push(
                 TcpPacket {
-                    seq: p.seq_raw,
+                    seq: p.seq_raw as u64,
                     data: p.payload.clone(),
                     observed_at_ms: p.observed_at_ms,
                     frame: p.frame,
@@ -1058,7 +1058,7 @@ fn run_single_candidate_session(
                         if !t.payload.is_empty() {
                             handoff.cipher.push(
                                 TcpPacket {
-                                    seq: t.seq_raw,
+                                    seq: t.seq_raw as u64,
                                     data: t.payload,
                                     observed_at_ms: t.observed_at_ms,
                                     frame: t.frame,
@@ -1121,7 +1121,7 @@ fn run_single_candidate_session(
                                     &mut decoder,
                                     &plain,
                                     FragmentMeta {
-                                        seq: ch.sequence as u64,
+                                        seq: ch.offset,
                                         observed_at_ms: ch.observed_at_ms,
                                         frame: ch.frame,
                                     },
