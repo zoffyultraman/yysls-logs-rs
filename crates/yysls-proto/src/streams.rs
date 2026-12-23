@@ -14,7 +14,7 @@ use crate::msgpack_rpc::{
 };
 use crate::schema_dict::SchemaDictionary;
 use anyhow::{Result, bail};
-use prost_reflect::{DynamicMessage, Value};
+use prost_reflect::{DynamicMessage, ReflectMessage, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -917,7 +917,7 @@ impl ProtoDecoderWorker {
         }
         for actor in initial_actors {
             self.attr_generation += 1;
-            let gen = self.attr_generation;
+            let salt_gen = self.attr_generation;
             let mut salts = FxHashSet::default();
             for r in &rows {
                 if r.initial && r.actor == Some(actor) && r.field.as_deref() == Some("salt") {
@@ -935,7 +935,7 @@ impl ProtoDecoderWorker {
                 actor,
                 ActorAttrState {
                     salt,
-                    generation: gen,
+                    generation: salt_gen,
                 },
             );
         }
@@ -948,7 +948,7 @@ impl ProtoDecoderWorker {
                     continue;
                 }
                 self.attr_generation += 1;
-                let gen = self.attr_generation;
+                let salt_gen = self.attr_generation;
                 let new_salt = if r.oper == 7 {
                     r.value.as_ref().and_then(PropScalar::as_i64)
                 } else {
@@ -958,7 +958,7 @@ impl ProtoDecoderWorker {
                     actor,
                     ActorAttrState {
                         salt: new_salt,
-                        generation: gen,
+                        generation: salt_gen,
                     },
                 );
                 out.attribute_events.push(AttributeEvent {
@@ -966,7 +966,7 @@ impl ProtoDecoderWorker {
                     target_class: self.classes.get(&actor).cloned(),
                     attribute: None,
                     initial: false,
-                    salt_generation: Some(gen),
+                    salt_generation: Some(salt_gen),
                     salt_known: new_salt.is_some(),
                     status: "invalidated".to_string(),
                     value: None,

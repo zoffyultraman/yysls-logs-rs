@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use prost_reflect::prost::Message;
 use prost_reflect::prost_types::FileDescriptorProto;
-use prost_reflect::{Cardinality, DescriptorPool, DynamicMessage, MessageDescriptor, Value};
+use prost_reflect::{Cardinality, DescriptorPool, DynamicMessage, MessageDescriptor, ReflectMessage, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 
