@@ -474,7 +474,7 @@ fn matches_condition(
 
     // Scalar checks
     if obj.contains_key("unresolvedPredicate") {
-        has_unknown = true;
+        record(None);
     }
     if obj.contains_key("archerWeakpoint") {
         let flags = domain
