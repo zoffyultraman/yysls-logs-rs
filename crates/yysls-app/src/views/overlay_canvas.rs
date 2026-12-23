@@ -2414,25 +2414,44 @@ impl OverlayCanvasView {
             }
             _ => String::new(),
         };
-        let split_real_text = match (self.boss_live.real_hp, self.boss_live.real_hp_max) {
-            (Some(hp), Some(max)) if max > 0.0 => {
-                format!(
-                    "真 {real_pct:.1}% ({} / {})",
-                    format_exact_hp(hp),
-                    format_exact_hp(max)
-                )
+        let real_shield_disp =
+            calc_shield_display(self.boss_live.real_shield, self.boss_live.real_shield_max);
+        let fake_shield_disp =
+            calc_shield_display(self.boss_live.fake_shield, self.boss_live.fake_shield_max);
+        let has_any_shield =
+            real_shield_disp.is_some() || (split && fake_shield_disp.is_some());
+
+        let split_real_text = {
+            let base = match (self.boss_live.real_hp, self.boss_live.real_hp_max) {
+                (Some(hp), Some(max)) if max > 0.0 => {
+                    format!(
+                        "真 {real_pct:.1}% ({} / {})",
+                        format_exact_hp(hp),
+                        format_exact_hp(max)
+                    )
+                }
+                _ => format!("真 {real_pct:.1}%"),
+            };
+            match &real_shield_disp {
+                Some((spct, sexact)) => format!("{base} / {spct:.1}% ({sexact})"),
+                None => base,
             }
-            _ => format!("真 {real_pct:.1}%"),
         };
-        let split_fake_text = match (self.boss_live.fake_hp, self.boss_live.fake_hp_max) {
-            (Some(hp), Some(max)) if max > 0.0 => {
-                format!(
-                    "假 {fake_pct:.1}% ({} / {})",
-                    format_exact_hp(hp),
-                    format_exact_hp(max)
-                )
+        let split_fake_text = {
+            let base = match (self.boss_live.fake_hp, self.boss_live.fake_hp_max) {
+                (Some(hp), Some(max)) if max > 0.0 => {
+                    format!(
+                        "假 {fake_pct:.1}% ({} / {})",
+                        format_exact_hp(hp),
+                        format_exact_hp(max)
+                    )
+                }
+                _ => format!("假 {fake_pct:.1}%"),
+            };
+            match &fake_shield_disp {
+                Some((spct, sexact)) => format!("{base} / {spct:.1}% ({sexact})"),
+                None => base,
             }
-            _ => format!("假 {fake_pct:.1}%"),
         };
 
         let tick_entries = marker_entries.clone();
@@ -2626,6 +2645,8 @@ impl OverlayCanvasView {
                                 .border_1()
                                 .border_color(if approaching_marker {
                                     hud.alert_amber
+                                } else if has_any_shield {
+                                    rgba(0xFACC_15EE)
                                 } else if !locked {
                                     hud.accent_jade
                                 } else {
@@ -2651,6 +2672,7 @@ impl OverlayCanvasView {
                                     )
                                 })
                                 .when(!split, |el| {
+                                    let shield_active = real_shield_disp.is_some();
                                     el.child(
                                         div()
                                             .absolute()
@@ -2660,6 +2682,36 @@ impl OverlayCanvasView {
                                             .w(gpui::relative((real_pct / 100.0).clamp(0.0, 1.0)))
                                             .bg(rgb(self.theme.boss_hp_real_rgb())),
                                     )
+                                    // Golden-yellow Boss shield bar overlaid cleanly on top of the red HP bar
+                                    .when_some(real_shield_disp.as_ref(), |d, (spct, _)| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_0()
+                                                .w(gpui::relative((*spct / 100.0).clamp(0.0, 1.0)))
+                                                .bg(rgba(0xD493_12B8))
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .h(px(2.0))
+                                                        .bg(rgba(0xFDE0_47F0)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .right_0()
+                                                        .w(px(2.0))
+                                                        .bg(rgba(0xFEF0_8AFF)),
+                                                ),
+                                        )
+                                    })
                                     // Boss name anchored cleanly on the left when wide enough
                                     .when(show_left_name, |d| {
                                         d.child(
@@ -2670,13 +2722,22 @@ impl OverlayCanvasView {
                                                 .left(px(8.0))
                                                 .flex()
                                                 .items_center()
-                                                .text_size(px(name_font))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(hud.text_primary)
-                                                .child(self.boss_live.boss_name.clone()),
+                                                .child(
+                                                    div()
+                                                        .when(shield_active, |name_pill| {
+                                                            name_pill
+                                                                .px(px(5.0))
+                                                                .rounded(px(2.0))
+                                                                .bg(rgba(0x0B0E_1494))
+                                                        })
+                                                        .text_size(px(name_font))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(hud.text_primary)
+                                                        .child(self.boss_live.boss_name.clone()),
+                                                ),
                                         )
                                     })
-                                    // Percentage + exact HP value dead-center in the HP bar
+                                    // Percentage + exact HP (and `/ shield% (cur / max)` when active) dead-center
                                     .child(
                                         div()
                                             .relative()
@@ -2684,33 +2745,82 @@ impl OverlayCanvasView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .gap(px(6.0))
-                                            .font_family(MONO_FONT)
                                             .child(
                                                 div()
-                                                    .text_size(px(pct_font))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(if approaching_marker {
-                                                        hud.alert_amber
-                                                    } else {
-                                                        hud.accent_gold
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.5))
+                                                    .font_family(MONO_FONT)
+                                                    .when(shield_active, |scrim| {
+                                                        scrim
+                                                            .px(px(7.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(rgba(0x0B0E_14AA))
                                                     })
-                                                    .child(format!("{real_pct:.1}%")),
-                                            )
-                                            .when(!exact_hp_text.is_empty(), |d| {
-                                                d.child(
-                                                    div()
-                                                        .text_size(px(hp_font))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(hud.text_primary)
-                                                        .child(format!("({exact_hp_text})")),
-                                                )
-                                            }),
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(pct_font))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(if approaching_marker {
+                                                                hud.alert_amber
+                                                            } else {
+                                                                hud.accent_gold
+                                                            })
+                                                            .child(format!("{real_pct:.1}%")),
+                                                    )
+                                                    .when(!exact_hp_text.is_empty(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .text_size(px(hp_font))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(hud.text_primary)
+                                                                .child(format!(
+                                                                    "({exact_hp_text})"
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when_some(
+                                                        real_shield_disp.as_ref(),
+                                                        |d, (spct, sexact)| {
+                                                            d.child(
+                                                                div()
+                                                                    .text_size(px(pct_font))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(rgba(0xFDE0_47CC))
+                                                                    .child("/"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(pct_font))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(rgba(0xFDE0_47FF))
+                                                                    .child(format!("{spct:.1}%")),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(hp_font))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(rgba(0xFEF9_C3FF))
+                                                                    .child(format!("({sexact})")),
+                                                            )
+                                                        },
+                                                    ),
+                                            ),
                                     )
                                 })
                                 .when(split, |el| {
                                     let left_w = ((real_pct / 100.0) * 0.5).clamp(0.0, 0.5);
                                     let right_w = ((fake_pct / 100.0) * 0.5).clamp(0.0, 0.5);
+                                    let real_has_shield = real_shield_disp.is_some();
+                                    let fake_has_shield = fake_shield_disp.is_some();
                                     el.child(
                                         div()
                                             .absolute()
@@ -2729,6 +2839,66 @@ impl OverlayCanvasView {
                                             .w(gpui::relative(right_w))
                                             .bg(rgb(self.theme.boss_hp_fake_rgb())),
                                     )
+                                    .when_some(real_shield_disp.as_ref(), |d, (spct, _)| {
+                                        let sw = ((*spct / 100.0) * 0.5).clamp(0.0, 0.5);
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(gpui::relative(0.5 - sw))
+                                                .w(gpui::relative(sw))
+                                                .bg(rgba(0xD493_12B8))
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .h(px(2.0))
+                                                        .bg(rgba(0xFDE0_47F0)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .left_0()
+                                                        .w(px(2.0))
+                                                        .bg(rgba(0xFEF0_8AFF)),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(fake_shield_disp.as_ref(), |d, (spct, _)| {
+                                        let sw = ((*spct / 100.0) * 0.5).clamp(0.0, 0.5);
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(gpui::relative(0.5))
+                                                .w(gpui::relative(sw))
+                                                .bg(rgba(0xD493_12B8))
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .h(px(2.0))
+                                                        .bg(rgba(0xFDE0_47F0)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .right_0()
+                                                        .w(px(2.0))
+                                                        .bg(rgba(0xFEF0_8AFF)),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .absolute()
@@ -2753,14 +2923,30 @@ impl OverlayCanvasView {
                                                     .w(gpui::relative(0.5))
                                                     .flex()
                                                     .justify_center()
-                                                    .child(split_real_text),
+                                                    .child(
+                                                        div()
+                                                            .when(real_has_shield, |s| {
+                                                                s.px(px(6.0))
+                                                                    .rounded(px(3.0))
+                                                                    .bg(rgba(0x0B0E_14AA))
+                                                            })
+                                                            .child(split_real_text),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .w(gpui::relative(0.5))
                                                     .flex()
                                                     .justify_center()
-                                                    .child(split_fake_text),
+                                                    .child(
+                                                        div()
+                                                            .when(fake_has_shield, |s| {
+                                                                s.px(px(6.0))
+                                                                    .rounded(px(3.0))
+                                                                    .bg(rgba(0x0B0E_14AA))
+                                                            })
+                                                            .child(split_fake_text),
+                                                    ),
                                             ),
                                     )
                                 })
@@ -3179,6 +3365,16 @@ fn format_exact_hp(val: f64) -> String {
     out
 }
 
+fn calc_shield_display(cur: Option<f64>, max: Option<f64>) -> Option<(f32, String)> {
+    let (c, m) = (cur?, max?);
+    if !c.is_finite() || !m.is_finite() || c <= 0.5 || m <= 0.5 {
+        return None;
+    }
+    let pct = ((c / m).clamp(0.0, 1.0) * 100.0) as f32;
+    let exact = format!("{} / {}", format_exact_hp(c), format_exact_hp(m));
+    Some((pct, exact))
+}
+
 fn sample_demo_fight() -> ArchivedFightSnapshot {
     ArchivedFightSnapshot {
         id: "demo".to_string(),
@@ -3400,5 +3596,15 @@ mod tests {
         let items_on_old = build_fight_menu_items(Some(&f2), &history, Some(0));
         assert!(items_on_old[1].is_active);
         assert_eq!(next_cycled_fight_selection(&items_on_old), None);
+    }
+
+    #[test]
+    fn shield_display_matches_hp_exact_format_and_hides_when_broken() {
+        let (pct, exact) =
+            calc_shield_display(Some(1_608_921.0), Some(1_954_947.0)).expect("active shield");
+        assert!((pct - 82.3).abs() < 0.05);
+        assert_eq!(exact, "1,608,921 / 1,954,947");
+        assert_eq!(calc_shield_display(Some(0.0), Some(1_954_947.0)), None);
+        assert_eq!(calc_shield_display(None, Some(1_954_947.0)), None);
     }
 }

@@ -130,9 +130,13 @@ pub struct BossHpUiSnapshot {
     pub real_hp: Option<f64>,
     pub real_hp_max: Option<f64>,
     pub real_pct: f32,
+    pub real_shield: Option<f64>,
+    pub real_shield_max: Option<f64>,
     pub fake_hp: Option<f64>,
     pub fake_hp_max: Option<f64>,
     pub fake_pct: f32,
+    pub fake_shield: Option<f64>,
+    pub fake_shield_max: Option<f64>,
     pub qi_current: Option<f64>,
     pub qi_weak: bool,
     pub qi_remaining_secs: f32,
@@ -167,6 +171,67 @@ struct CooldownEstimateState {
 struct ActorHpState {
     hp: Option<f64>,
     hp_max: Option<f64>,
+    shield_total: Option<f64>,
+    shield_self: Option<f64>,
+    shield_max: Option<f64>,
+}
+
+impl ActorHpState {
+    fn observe_shield(&mut self, attr_name: &str, val: f64) {
+        if !val.is_finite() {
+            return;
+        }
+        let clean = val.max(0.0);
+        match attr_name {
+            "TOTAL_HP_SHIELD" => {
+                if clean <= 0.5 {
+                    self.shield_total = Some(0.0);
+                    self.shield_self = None;
+                    self.shield_max = None;
+                } else {
+                    self.shield_total = Some(clean);
+                    if self.shield_self.is_some_and(|s| s > clean) {
+                        self.shield_self = Some(clean);
+                    }
+                    self.shield_max = Some(self.shield_max.unwrap_or(0.0).max(clean));
+                }
+            }
+            "SELF_HP_SHIELD" => {
+                if clean <= 0.5 {
+                    self.shield_self = Some(0.0);
+                    if self.shield_total.unwrap_or(0.0) <= 0.5 {
+                        self.shield_max = None;
+                    }
+                } else {
+                    self.shield_self = Some(clean);
+                    let cur = self.shield_total.unwrap_or(0.0).max(clean);
+                    self.shield_max = Some(self.shield_max.unwrap_or(0.0).max(cur));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_shield(&mut self) {
+        self.shield_total = None;
+        self.shield_self = None;
+        self.shield_max = None;
+    }
+
+    fn active_shield(&self) -> (Option<f64>, Option<f64>) {
+        let cur = match (self.shield_total, self.shield_self) {
+            (Some(t), Some(s)) => t.max(s),
+            (Some(t), None) => t,
+            (None, Some(s)) => s,
+            (None, None) => 0.0,
+        };
+        if cur > 0.5 {
+            let max = self.shield_max.unwrap_or(cur).max(cur);
+            (Some(cur), Some(max))
+        } else {
+            (None, None)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -502,10 +567,20 @@ impl LiveOverlayEngine {
             }
         }
 
-        // 2. Attributes (Boss HP + rDPS W_DEF / resistances / shields)
+        // 2. Attributes (Boss HP + Yellow Shield + rDPS W_DEF / resistances / shields)
         for attr in &out.attribute_events {
             self.rdps.observe_attribute(attr);
-            if let (Some(actor), Some(attr_name), Some(val)) =
+            if attr.status == "invalidated" {
+                if let Some(actor) = attr.target_actor_hash {
+                    if let Some(st) = self.actor_hp.get_mut(&actor) {
+                        st.clear_shield();
+                    }
+                } else {
+                    for st in self.actor_hp.values_mut() {
+                        st.clear_shield();
+                    }
+                }
+            } else if let (Some(actor), Some(attr_name), Some(val)) =
                 (attr.target_actor_hash, attr.attribute.as_deref(), attr.value)
             {
                 if attr.status == "decoded-observation" && val.is_finite() {
@@ -513,6 +588,11 @@ impl LiveOverlayEngine {
                         self.actor_hp.entry(actor).or_default().hp = Some(val);
                     } else if attr_name == "HP_MAX" && val > 0.0 {
                         self.actor_hp.entry(actor).or_default().hp_max = Some(val);
+                    } else if matches!(attr_name, "SELF_HP_SHIELD" | "TOTAL_HP_SHIELD") {
+                        self.actor_hp
+                            .entry(actor)
+                            .or_default()
+                            .observe_shield(attr_name, val);
                     }
                 }
             }
@@ -631,6 +711,9 @@ impl LiveOverlayEngine {
                         self.actor_qi_damage.clear();
                         self.actor_school_totals.clear();
                         self.boss_qi = BossQiTracker::default();
+                        for st in self.actor_hp.values_mut() {
+                            st.clear_shield();
+                        }
                         self.last_rdps_snapshot = None;
                         self.current_fight_has_xueji = false;
                         self.battle_counter += 1;
@@ -838,6 +921,9 @@ impl LiveOverlayEngine {
                         self.actor_qi_damage.clear();
                         self.actor_school_totals.clear();
                         self.boss_qi = BossQiTracker::default();
+                        for st in self.actor_hp.values_mut() {
+                            st.clear_shield();
+                        }
                         self.last_rdps_snapshot = None;
                         self.current_fight_has_xueji = false;
                         if total_dmg > 0.0 && live.npc_no != 0 {
@@ -1584,6 +1670,12 @@ impl LiveOverlayEngine {
             None => (false, 0.0, 0.0),
         };
 
+        let (real_shield, real_shield_max) = real_state.active_shield();
+        let (fake_shield, fake_shield_max) = fake_state
+            .as_ref()
+            .map(ActorHpState::active_shield)
+            .unwrap_or((None, None));
+
         BossHpUiSnapshot {
             boss_name,
             has_live_boss,
@@ -1591,9 +1683,13 @@ impl LiveOverlayEngine {
             real_hp: real_state.hp,
             real_hp_max: real_state.hp_max,
             real_pct: real_pct_opt.unwrap_or(100.0),
+            real_shield,
+            real_shield_max,
             fake_hp: fake_state.as_ref().and_then(|s| s.hp),
             fake_hp_max: fake_state.as_ref().and_then(|s| s.hp_max),
             fake_pct: fake_pct_opt.unwrap_or(100.0),
+            fake_shield,
+            fake_shield_max,
             qi_current: self.boss_qi.current_qi,
             qi_weak,
             qi_remaining_secs: qi_rem,
@@ -1798,5 +1894,30 @@ mod tests {
         assert_eq!(rows[1].rank, 2);
         assert_eq!(rows[2].rank, 3);
         assert_eq!(rows[3].rank, 0);
+    }
+
+    #[test]
+    fn boss_yellow_shield_tracks_peak_drain_and_resets_cleanly() {
+        let mut st = ActorHpState::default();
+        assert_eq!(st.active_shield(), (None, None));
+
+        // Phase 1: SELF_HP_SHIELD only (e.g. 寄棺主)
+        st.observe_shield("SELF_HP_SHIELD", 1_954_946.8);
+        assert_eq!(st.active_shield(), (Some(1_954_946.8), Some(1_954_946.8)));
+        st.observe_shield("SELF_HP_SHIELD", 1_608_921.0);
+        assert_eq!(st.active_shield(), (Some(1_608_921.0), Some(1_954_946.8)));
+        // Shield breaks -> resets both current and peak
+        st.observe_shield("SELF_HP_SHIELD", 0.0);
+        assert_eq!(st.active_shield(), (None, None));
+
+        // Phase 2: Smaller fresh shield starts cleanly at 100% of new max
+        st.observe_shield("SELF_HP_SHIELD", 800_000.0);
+        assert_eq!(st.active_shield(), (Some(800_000.0), Some(800_000.0)));
+        // Shield grows / refreshes higher -> max updates upward
+        st.observe_shield("TOTAL_HP_SHIELD", 1_200_000.0);
+        assert_eq!(st.active_shield(), (Some(1_200_000.0), Some(1_200_000.0)));
+        // TOTAL_HP_SHIELD drops to 0 -> clears everything including self shield
+        st.observe_shield("TOTAL_HP_SHIELD", 0.0);
+        assert_eq!(st.active_shield(), (None, None));
     }
 }
