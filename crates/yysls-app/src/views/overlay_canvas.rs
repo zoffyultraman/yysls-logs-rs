@@ -2421,38 +2421,20 @@ impl OverlayCanvasView {
         let has_any_shield =
             real_shield_disp.is_some() || (split && fake_shield_disp.is_some());
 
-        let split_real_text = {
-            let base = match (self.boss_live.real_hp, self.boss_live.real_hp_max) {
-                (Some(hp), Some(max)) if max > 0.0 => {
-                    format!(
-                        "真 {real_pct:.1}% ({} / {})",
-                        format_exact_hp(hp),
-                        format_exact_hp(max)
-                    )
-                }
-                _ => format!("真 {real_pct:.1}%"),
-            };
-            match &real_shield_disp {
-                Some((spct, sexact)) => format!("{base} / {spct:.1}% ({sexact})"),
-                None => base,
-            }
-        };
-        let split_fake_text = {
-            let base = match (self.boss_live.fake_hp, self.boss_live.fake_hp_max) {
-                (Some(hp), Some(max)) if max > 0.0 => {
-                    format!(
-                        "假 {fake_pct:.1}% ({} / {})",
-                        format_exact_hp(hp),
-                        format_exact_hp(max)
-                    )
-                }
-                _ => format!("假 {fake_pct:.1}%"),
-            };
-            match &fake_shield_disp {
-                Some((spct, sexact)) => format!("{base} / {spct:.1}% ({sexact})"),
-                None => base,
-            }
-        };
+        let split_real_text = format_split_hp_text(
+            "真",
+            real_pct,
+            self.boss_live.real_hp,
+            self.boss_live.real_hp_max,
+            real_shield_disp.as_ref(),
+        );
+        let split_fake_text = format_split_hp_text(
+            "假",
+            fake_pct,
+            self.boss_live.fake_hp,
+            self.boss_live.fake_hp_max,
+            fake_shield_disp.as_ref(),
+        );
 
         let tick_entries = marker_entries.clone();
         let show_left_name = w_px >= 420.0;
@@ -2757,6 +2739,20 @@ impl OverlayCanvasView {
                                                             .rounded(px(3.0))
                                                             .bg(rgba(0x0B0E_14AA))
                                                     })
+                                                    .when(shield_active, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .font_family(
+                                                                    self.theme.font_family.clone(),
+                                                                )
+                                                                .text_size(px(hp_font))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(rgba(0xFECA_CAFF))
+                                                                .child("气血"),
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
                                                             .text_size(px(pct_font))
@@ -2792,6 +2788,20 @@ impl OverlayCanvasView {
                                                                     )
                                                                     .text_color(rgba(0xFDE0_47CC))
                                                                     .child("/"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(
+                                                                        self.theme
+                                                                            .font_family
+                                                                            .clone(),
+                                                                    )
+                                                                    .text_size(px(hp_font))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(rgba(0xFDE0_47FF))
+                                                                    .child("护盾"),
                                                             )
                                                             .child(
                                                                 div()
@@ -3375,6 +3385,25 @@ fn calc_shield_display(cur: Option<f64>, max: Option<f64>) -> Option<(f32, Strin
     Some((pct, exact))
 }
 
+fn format_split_hp_text(
+    side: &str,
+    hp_pct: f32,
+    hp: Option<f64>,
+    hp_max: Option<f64>,
+    shield: Option<&(f32, String)>,
+) -> String {
+    let hp_core = match (hp, hp_max) {
+        (Some(cur), Some(max)) if max > 0.0 => {
+            format!("{hp_pct:.1}% ({} / {})", format_exact_hp(cur), format_exact_hp(max))
+        }
+        _ => format!("{hp_pct:.1}%"),
+    };
+    match shield {
+        Some((spct, sexact)) => format!("{side} 气血 {hp_core} / 护盾 {spct:.1}% ({sexact})"),
+        None => format!("{side} {hp_core}"),
+    }
+}
+
 fn sample_demo_fight() -> ArchivedFightSnapshot {
     ArchivedFightSnapshot {
         id: "demo".to_string(),
@@ -3600,11 +3629,26 @@ mod tests {
 
     #[test]
     fn shield_display_matches_hp_exact_format_and_hides_when_broken() {
-        let (pct, exact) =
+        let shield =
             calc_shield_display(Some(1_608_921.0), Some(1_954_947.0)).expect("active shield");
-        assert!((pct - 82.3).abs() < 0.05);
-        assert_eq!(exact, "1,608,921 / 1,954,947");
+        assert!((shield.0 - 82.3).abs() < 0.05);
+        assert_eq!(shield.1, "1,608,921 / 1,954,947");
         assert_eq!(calc_shield_display(Some(0.0), Some(1_954_947.0)), None);
         assert_eq!(calc_shield_display(None, Some(1_954_947.0)), None);
+
+        assert_eq!(
+            format_split_hp_text(
+                "真",
+                42.5,
+                Some(26_500_000.0),
+                Some(62_331_505.0),
+                Some(&shield),
+            ),
+            "真 气血 42.5% (26,500,000 / 62,331,505) / 护盾 82.3% (1,608,921 / 1,954,947)"
+        );
+        assert_eq!(
+            format_split_hp_text("真", 100.0, Some(62_331_505.0), Some(62_331_505.0), None),
+            "真 100.0% (62,331,505 / 62,331,505)"
+        );
     }
 }
