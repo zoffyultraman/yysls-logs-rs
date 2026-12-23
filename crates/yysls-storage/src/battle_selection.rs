@@ -516,17 +516,21 @@ pub fn inspect_reader_battles(
 
     let mut loaded = Vec::new();
     for entry in entries {
-        let Some(path_key) = entry.get("path").and_then(|v| v.as_str()) else {
+        let Some(path_key) = entry
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+        else {
             continue;
         };
-        if !is_valid_battle_key(path_key) {
+        if !is_valid_battle_key(&path_key) {
             continue;
         }
         if let Some(battle) = reader.read_json(&format!("battles/{path_key}/battle.json"))? {
             if battle.get("clock").is_some() {
                 loaded.push(LoadedBattle {
                     entry,
-                    path_key: path_key.to_string(),
+                    path_key,
                     battle,
                 });
             }
