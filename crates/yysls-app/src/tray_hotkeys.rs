@@ -20,9 +20,9 @@ pub enum AppCommand {
     ToggleLock,
     ToggleWidgetVisible(WidgetKind),
     ResetLayout,
-    ToggleClickThroughMode,
     ReloadTheme,
     OpenUploaderWindow,
+    OpenNpcapDownload,
     PinSelfActor(yysls_types::ActorId),
     AddMonitorTarget { key: String, target: String },
     RemoveMonitorTarget { key: String, target: String },
@@ -64,10 +64,9 @@ impl TrayAndHotkeys {
         let item_show_buff = CheckMenuItem::new("显示 Buff 监控面板", true, show_buff, None);
         let item_show_boss = CheckMenuItem::new("显示 首领血条 / 真气条", true, show_boss, None);
         let item_reset_layout = MenuItem::new("重置 3 个面板默认位置", true, None);
-        let item_toggle_mode =
-            MenuItem::new("切换穿透模式（A: HitTest / B: Layered）", true, None);
         let item_reload_theme = MenuItem::new("重新加载 theme.json", true, None);
         let item_open_uploader = MenuItem::new("打开上传工作台", true, None);
+        let item_open_npcap = MenuItem::new("安装 / 更新 Npcap 驱动 (npcap.com)", true, None);
         let item_quit = MenuItem::new("退出 (Ctrl+Shift+F10)", true, None);
 
         let _ = menu.append(&item_lock);
@@ -78,9 +77,9 @@ impl TrayAndHotkeys {
         let _ = menu.append(&item_show_boss);
         let _ = menu.append(&item_reset_layout);
         let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&item_toggle_mode);
         let _ = menu.append(&item_reload_theme);
         let _ = menu.append(&item_open_uploader);
+        let _ = menu.append(&item_open_npcap);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
@@ -91,9 +90,9 @@ impl TrayAndHotkeys {
             show_buff: item_show_buff.id().clone(),
             show_boss: item_show_boss.id().clone(),
             reset_layout: item_reset_layout.id().clone(),
-            toggle_mode: item_toggle_mode.id().clone(),
             reload_theme: item_reload_theme.id().clone(),
             open_uploader: item_open_uploader.id().clone(),
+            open_npcap: item_open_npcap.id().clone(),
             quit: item_quit.id().clone(),
         };
 
@@ -111,12 +110,12 @@ impl TrayAndHotkeys {
                 Some(AppCommand::ToggleWidgetVisible(WidgetKind::BossHp))
             } else if ev.id == ids.reset_layout {
                 Some(AppCommand::ResetLayout)
-            } else if ev.id == ids.toggle_mode {
-                Some(AppCommand::ToggleClickThroughMode)
             } else if ev.id == ids.reload_theme {
                 Some(AppCommand::ReloadTheme)
             } else if ev.id == ids.open_uploader {
                 Some(AppCommand::OpenUploaderWindow)
+            } else if ev.id == ids.open_npcap {
+                Some(AppCommand::OpenNpcapDownload)
             } else if ev.id == ids.quit {
                 Some(AppCommand::Quit)
             } else {
@@ -205,9 +204,9 @@ struct MenuIds {
     show_buff: MenuId,
     show_boss: MenuId,
     reset_layout: MenuId,
-    toggle_mode: MenuId,
     reload_theme: MenuId,
     open_uploader: MenuId,
+    open_npcap: MenuId,
     quit: MenuId,
 }
 

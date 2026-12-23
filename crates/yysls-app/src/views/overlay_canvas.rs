@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use yysls_config::MonitorBuffCatalog;
 use yysls_storage::session_store::atomic_write_json;
-use yysls_types::{ClickThroughMode, OverlayTheme};
+use yysls_types::OverlayTheme;
 
 const MONO_FONT: &str = "Consolas";
 
@@ -171,7 +171,7 @@ pub struct OverlayCanvasView {
     active_drag: Option<ActiveDrag>,
 
     locked: bool,
-    click_mode: ClickThroughMode,
+    npcap_missing: bool,
     hud: HudTheme,
     theme: OverlayTheme,
     npcap_summary: String,
@@ -209,7 +209,7 @@ impl OverlayCanvasView {
         screen_h: f32,
         initial_layout: OverlayLayout,
         initial_locked: bool,
-        click_mode: ClickThroughMode,
+        npcap_missing: bool,
         theme: OverlayTheme,
         npcap_summary: String,
         digest_summary: String,
@@ -237,7 +237,7 @@ impl OverlayCanvasView {
             layout: initial_layout,
             active_drag: None,
             locked: initial_locked,
-            click_mode,
+            npcap_missing,
             hud: HudTheme::default(),
             theme,
             npcap_summary,
@@ -273,11 +273,6 @@ impl OverlayCanvasView {
             self.buff_editing = false;
             self.layout.save(&self.data_dir);
         }
-        cx.notify();
-    }
-
-    pub fn set_click_mode(&mut self, mode: ClickThroughMode, cx: &mut Context<Self>) {
-        self.click_mode = mode;
         cx.notify();
     }
 
@@ -420,7 +415,7 @@ impl OverlayCanvasView {
         let hud = self.hud;
         let tx_lock = self.cmd_tx.clone();
         let tx_reset = self.cmd_tx.clone();
-        let tx_mode = self.cmd_tx.clone();
+        let tx_npcap = self.cmd_tx.clone();
         let tx_up = self.cmd_tx.clone();
         let tx_quit = self.cmd_tx.clone();
         let tx_dps = self.cmd_tx.clone();
@@ -463,13 +458,16 @@ impl OverlayCanvasView {
                             ),
                     )
                     .child(
-                        hud_pill("进入战斗态 (Alt+L)", true, hud).on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
+                        // Fire ToggleLock on mouse_up so GPUI releases Win32 mouse capture cleanly
+                        // before switching into WS_EX_LAYERED | WS_EX_TRANSPARENT Combat Mode!
+                        hud_pill("进入战斗态 (Alt+L)", true, hud)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                                 cx.stop_propagation();
                                 let _ = tx_lock.send_blocking(AppCommand::ToggleLock);
-                            },
-                        ),
+                            }),
                     )
                     .child(
                         hud_pill("DPS", self.layout.show_dps, hud).on_mouse_down(
@@ -510,17 +508,26 @@ impl OverlayCanvasView {
                             let _ = tx_reset.send_blocking(AppCommand::ResetLayout);
                         },
                     ))
-                    .child(
-                        hud_pill(
-                            self.click_mode.label(),
-                            self.click_mode == ClickThroughMode::LayeredTransparent,
-                            hud,
+                    .when(self.npcap_missing, |bar| {
+                        bar.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .bg(rgba(0xF59E_0B33))
+                                .border_1()
+                                .border_color(hud.alert_amber)
+                                .text_color(hud.alert_amber)
+                                .child("下载 Npcap 驱动")
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = tx_npcap.send_blocking(AppCommand::OpenNpcapDownload);
+                                }),
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            cx.stop_propagation();
-                            let _ = tx_mode.send_blocking(AppCommand::ToggleClickThroughMode);
-                        }),
-                    )
+                    })
                     .child(hud_pill("上传工作台", false, hud).on_mouse_down(
                         MouseButton::Left,
                         move |_, _, cx| {
@@ -1805,47 +1812,50 @@ impl OverlayCanvasView {
                                             .w(gpui::relative((real_pct / 100.0).clamp(0.0, 1.0)))
                                             .bg(rgb(self.theme.boss_hp_real_rgb())),
                                     )
+                                    // Boss name anchored subtly on the left
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left(px(10.0))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(hud.text_primary)
+                                            .child(self.boss_live.boss_name.clone()),
+                                    )
+                                    // Percentage + exact HP value dead-center in the HP bar
                                     .child(
                                         div()
                                             .relative()
                                             .size_full()
-                                            .px(px(10.0))
                                             .flex()
                                             .items_center()
-                                            .justify_between()
+                                            .justify_center()
+                                            .gap(px(8.0))
+                                            .font_family(MONO_FONT)
                                             .child(
                                                 div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(hud.text_primary)
-                                                    .child(self.boss_live.boss_name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .font_family(MONO_FONT)
-                                                    .when(!exact_hp_text.is_empty(), |d| {
-                                                        d.child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .text_color(hud.text_primary)
-                                                                .child(exact_hp_text.clone()),
-                                                        )
+                                                    .text_size(px(12.5))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(if approaching_marker {
+                                                        hud.alert_amber
+                                                    } else {
+                                                        hud.accent_gold
                                                     })
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(if approaching_marker {
-                                                                hud.alert_amber
-                                                            } else {
-                                                                hud.accent_gold
-                                                            })
-                                                            .child(format!("{real_pct:.1}%")),
-                                                    ),
-                                            ),
+                                                    .child(format!("{real_pct:.1}%")),
+                                            )
+                                            .when(!exact_hp_text.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(hud.text_primary)
+                                                        .child(format!("({exact_hp_text})")),
+                                                )
+                                            }),
                                     )
                                 })
                                 .when(split, |el| {
@@ -1882,16 +1892,26 @@ impl OverlayCanvasView {
                                         div()
                                             .relative()
                                             .size_full()
-                                            .px(px(8.0))
                                             .flex()
                                             .items_center()
-                                            .justify_between()
                                             .font_family(MONO_FONT)
                                             .text_size(px(11.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(hud.text_primary)
-                                            .child(split_real_text)
-                                            .child(split_fake_text),
+                                            .child(
+                                                div()
+                                                    .w(gpui::relative(0.5))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .child(split_real_text),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(gpui::relative(0.5))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .child(split_fake_text),
+                                            ),
                                     )
                                 })
                                 // Threshold Marker Ticks

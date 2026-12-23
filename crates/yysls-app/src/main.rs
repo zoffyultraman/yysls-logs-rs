@@ -11,7 +11,10 @@ use crate::logging::{init_logging, log_line};
 use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys, WidgetKind};
 use crate::views::overlay_canvas::{OverlayCanvasView, OverlayLayout};
 use crate::views::uploader_window::UploaderWindowView;
-use crate::win32_overlay::{SingleInstanceGuard, Win32OverlayHandle, attach_fullscreen_overlay};
+use crate::win32_overlay::{
+    NPCAP_DOWNLOAD_URL, SingleInstanceGuard, Win32OverlayHandle, attach_fullscreen_overlay,
+    open_url_in_browser, prompt_install_npcap_async,
+};
 use chrono::Utc;
 use gpui::prelude::*;
 use gpui::{
@@ -102,6 +105,7 @@ fn main() {
     ));
 
     let npcap_report = yysls_capture::probe_npcap();
+    let npcap_missing = !npcap_report.dll_found;
     let npcap_summary = npcap_report.summary_line();
     log_line(&format!(
         "Npcap probe: found={} dll={:?} version={:?} admin_only={:?} elevated={} adapters={} err={:?}",
@@ -113,6 +117,9 @@ fn main() {
         npcap_report.adapters.len(),
         npcap_report.error
     ));
+    if npcap_missing {
+        prompt_install_npcap_async();
+    }
 
     let mut live_engine_opt = resources_dir
         .as_deref()
@@ -277,7 +284,7 @@ fn main() {
                             screen_h,
                             layout_win,
                             initial_locked,
-                            initial_mode,
+                            npcap_missing,
                             theme_win,
                             npcap_win,
                             digest_win,
@@ -324,7 +331,7 @@ fn main() {
                 let mut show_dps = initial_layout.show_dps;
                 let mut show_buff = initial_layout.show_buff;
                 let mut show_boss = initial_layout.show_boss_hp;
-                let mut click_mode = initial_mode;
+                let click_mode = initial_mode;
                 let mut last_logged_status = String::new();
 
                 while let Ok(msg) = ui_rx.recv().await {
@@ -465,17 +472,6 @@ fn main() {
                                         });
                                     }
                                 }
-                                AppCommand::ToggleClickThroughMode => {
-                                    click_mode = click_mode.toggle();
-                                    if let Some(h) = canvas_handle.borrow().as_ref() {
-                                        h.set_click_through(locked, click_mode);
-                                    }
-                                    if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                        cx.update(|cx| {
-                                            cv.update(cx, |v, cx| v.set_click_mode(click_mode, cx));
-                                        });
-                                    }
-                                }
                                 AppCommand::ReloadTheme => {
                                     let reloaded = OverlayTheme::load_from_path(&theme_path);
                                     if let Some(cv) = canvas_view_cell.borrow().clone() {
@@ -483,6 +479,9 @@ fn main() {
                                             cv.update(cx, |v, cx| v.set_theme(reloaded, cx));
                                         });
                                     }
+                                }
+                                AppCommand::OpenNpcapDownload => {
+                                    open_url_in_browser(NPCAP_DOWNLOAD_URL);
                                 }
                                 AppCommand::OpenUploaderWindow => {
                                     let summary = digest_for_uploader.clone();
