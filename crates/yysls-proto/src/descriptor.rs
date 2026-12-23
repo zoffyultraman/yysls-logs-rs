@@ -72,6 +72,10 @@ impl GateClientSchema {
         self.method_names.get(idx as usize).map(|s| s.as_str())
     }
 
+    pub fn method_descriptor(&self, idx: u16) -> Option<&MessageDescriptor> {
+        self.methods.get(idx as usize)
+    }
+
     /// Decode a complete RPC body (`u16LE methodIndex + protobuf payload`) and enforce
     /// `proto2` required field presence (`is_initialized`).
     pub fn decode_rpc_body(&self, body: &[u8]) -> Result<(u16, DynamicMessage)> {

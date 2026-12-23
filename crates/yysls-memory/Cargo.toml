@@ -1,0 +1,22 @@
+[package]
+name = "yysls-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+yysls-config = { path = "../yysls-config" }
+yysls-proto = { path = "../yysls-proto" }
+yysls-storage = { path = "../yysls-storage" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

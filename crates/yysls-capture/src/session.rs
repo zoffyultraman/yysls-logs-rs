@@ -1,0 +1,1202 @@
+//! Unified in-memory capture session orchestrator:
+//! 1. Discovers `yysls.exe` + TCP/UDP sockets + Npcap adapter routes (`yysls-memory`)
+//! 2. Resolves built-in or Ed25519-signed remote `ClientBuildProfile`
+//! 3. Runs continuous single-interface `LiveCaptureHandle` from initialization through live decode
+//!    with zero disk-journal handoff overhead and zero dropped early AOI/roster packets
+//! 4. Aligns midstream RC4 state via Rayon parallel search + `proto2` schema proof
+//! 5. Streams live `DecodedRpcOutput` events straight to subscribers (GPUI overlays & ledgers).
+
+use crate::l2_l4::{CapturedTcpPacket, CapturedUdpPacket, ParsedL4Packet};
+use crate::npcap_live::{CaptureEvent, LiveCaptureHandle};
+use crate::probe::probe_npcap;
+use anyhow::{Result, bail};
+use chrono::Utc;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use yysls_memory::candidates::{
+    CandidateSelector, ConnectionCandidate, RoutingHint, build_candidates, still_bound,
+};
+use yysls_memory::decoder_profiles::{ClientBuildCatalog, ClientBuildProfile, ProfileResolver};
+use yysls_memory::discover::{DiscoveredGame, DiscoveryStatus, discover_game};
+use yysls_memory::fingerprint::{
+    GameDataProfile, assert_same_game_data, read_game_data_profile, sha256_file,
+};
+use yysls_memory::state_reader::{Rc4SnapshotResult, StateReadFailure, TransportProtocol};
+use yysls_proto::descriptor::GateClientSchema;
+use yysls_proto::framing::{BlockStream, FragmentMeta};
+use yysls_proto::kcp::{KcpEnvelope, KcpStream, RemoteEndpoint, parse_segments, unwrap_datagram};
+use yysls_proto::rc4::{AlignConfig, AlignmentResult, Rc4State, align_late_state};
+use yysls_proto::schema_dict::SchemaDictionary;
+use yysls_proto::streams::{DecodedRpcOutput, ProtoDecoderWorker};
+use yysls_proto::tcp::{OrderedCipher, TcpPacket};
+
+const MAX_INIT_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+const PRE_SNAPSHOT_WAIT: Duration = Duration::from_secs(6);
+const POST_SNAPSHOT_WAIT_TCP: Duration = Duration::from_secs(12);
+const POST_SNAPSHOT_WAIT_KCP: Duration = Duration::from_secs(6);
+const GAP_TIMEOUT_MS: i64 = 3_000;
+
+#[derive(Debug, Clone)]
+pub enum CaptureStatusKind {
+    WaitingGame,
+    WaitingCharacter,
+    WaitingProfileAdaptation,
+    Initializing,
+    LiveReady,
+    Recovering,
+    Stopped,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureStatusUpdate {
+    pub kind: CaptureStatusKind,
+    pub message: String,
+    pub detail: String,
+    pub at_utc: String,
+    pub pid: Option<u32>,
+    pub transport: Option<TransportProtocol>,
+    pub interface: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveSessionMetadata {
+    pub session_id: String,
+    pub pid: u32,
+    pub client_build_sha256: String,
+    pub game_data: GameDataProfile,
+    pub transport: TransportProtocol,
+    pub capture_interface: String,
+    pub schema_preset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptureServiceEvent {
+    Status(CaptureStatusUpdate),
+    SessionStarted(LiveSessionMetadata),
+    Decoded {
+        ordinal: u64,
+        observed_at_ms: i64,
+        observed_at_utc: String,
+        output: DecodedRpcOutput,
+    },
+    TransportGap {
+        bytes: usize,
+        observed_at_ms: i64,
+    },
+    SessionEnded {
+        reason: String,
+    },
+}
+
+/// Pure-logic TCP initialization stream assembler + RC4 late-state aligner (unit-testable offline!).
+pub struct AlignedTcpHandoff {
+    pub alignment: AlignmentResult,
+    pub origin_seq: u64,
+    pub cipher: OrderedCipher,
+    pub block_stream: BlockStream,
+    pub remaining_packets: Vec<CapturedTcpPacket>,
+}
+
+pub fn align_tcp_init_buffer(
+    packets: &[CapturedTcpPacket],
+    snapshot: &Rc4SnapshotResult,
+    schema: &GateClientSchema,
+) -> Result<AlignedTcpHandoff> {
+    let mut payload_pkts: Vec<&CapturedTcpPacket> =
+        packets.iter().filter(|p| !p.payload.is_empty()).collect();
+    if payload_pkts.is_empty() {
+        bail!("candidate-no-data: 候选 TCP 连接没有收到有效载荷");
+    }
+
+    // Group by 4-tuple and attempt alignment on each contiguous group
+    let mut groups: BTreeMap<_, Vec<&CapturedTcpPacket>> = BTreeMap::new();
+    for p in payload_pkts.drain(..) {
+        groups
+            .entry((p.src_ip, p.src_port, p.dst_ip, p.dst_port))
+            .or_default()
+            .push(p);
+    }
+
+    for (_, mut group) in groups {
+        group.sort_by_key(|p| (p.seq_raw, p.observed_at_ms));
+        let origin = group[0].seq_raw as u64;
+        let mut end = origin;
+        let mut cipher_bytes: Vec<u8> = Vec::new();
+        let mut ok = true;
+
+        for p in &group {
+            let seq = unwrap_seq32(p.seq_raw, end);
+            if seq > end {
+                ok = false;
+                break;
+            }
+            let overlap = (end - seq).min(p.payload.len() as u64) as usize;
+            let start_off = (seq - origin) as usize;
+            if overlap > 0
+                && cipher_bytes.get(start_off..start_off + overlap) != Some(&p.payload[..overlap])
+            {
+                ok = false;
+                break;
+            }
+            cipher_bytes.extend_from_slice(&p.payload[overlap..]);
+            end += (p.payload.len() - overlap) as u64;
+        }
+        if !ok || cipher_bytes.len() < 64 {
+            continue;
+        }
+
+        let snap_ms = snapshot.snapshot_at_ms;
+        let min_cursor = group
+            .iter()
+            .filter(|p| p.observed_at_ms < snap_ms - 3_000)
+            .map(|p| (unwrap_seq32(p.seq_raw, end) - origin) as usize + p.payload.len())
+            .max()
+            .unwrap_or(0);
+        let max_cursor = group
+            .iter()
+            .filter(|p| p.observed_at_ms <= snap_ms + 3_000)
+            .map(|p| (unwrap_seq32(p.seq_raw, end) - origin) as usize + p.payload.len())
+            .max()
+            .unwrap_or(cipher_bytes.len());
+        if max_cursor < min_cursor {
+            continue;
+        }
+
+        let cfg = AlignConfig {
+            min_cursor,
+            max_cursor: max_cursor.min(cipher_bytes.len()),
+            max_prefix: 256,
+            ..Default::default()
+        };
+        let Ok(aligned) = align_late_state(&snapshot.rc4_state, &cipher_bytes, &cfg, schema) else {
+            continue;
+        };
+        if !aligned.unique || !aligned.round_trip_verified {
+            continue;
+        }
+        let Some(origin_state) = aligned.state_at_start.clone() else {
+            continue;
+        };
+
+        let mut cipher = OrderedCipher::new(origin_state, origin, true)?;
+        let mut bs = BlockStream::new();
+        // Feed every packet already captured so OrderedCipher & BlockStream reach the exact live frontier!
+        for p in &group {
+            cipher.push(
+                TcpPacket {
+                    seq: p.seq_raw,
+                    data: p.payload.clone(),
+                    observed_at_ms: p.observed_at_ms,
+                    frame: p.frame,
+                },
+                p.observed_at_ms,
+            )?;
+        }
+        let chunks = cipher.start(group.last().map(|p| p.observed_at_ms).unwrap_or(snap_ms))?;
+        let mut init_blocks_discarded = aligned.discarded_prefix_bytes.unwrap_or(0);
+        for ch in chunks {
+            let slice = if init_blocks_discarded > 0 {
+                let skip = init_blocks_discarded.min(ch.plain.len());
+                init_blocks_discarded -= skip;
+                &ch.plain[skip..]
+            } else {
+                &ch.plain[..]
+            };
+            if !slice.is_empty() {
+                let _ = bs.push(
+                    slice,
+                    FragmentMeta {
+                        seq: ch.seq,
+                        observed_at_ms: ch.observed_at_ms,
+                        frame: ch.frame,
+                    },
+                )?;
+            }
+        }
+
+        return Ok(AlignedTcpHandoff {
+            alignment: aligned,
+            origin_seq: origin,
+            cipher,
+            block_stream: bs,
+            remaining_packets: Vec::new(),
+        });
+    }
+
+    bail!("candidate-protocol-mismatch: 当前候选 TCP 连接未通过唯一游戏协议校验")
+}
+
+/// Pure-logic KCP initialization stream assembler + RC4 late-state aligner (unit-testable offline!).
+pub struct AlignedKcpHandoff {
+    pub alignment: AlignmentResult,
+    pub conversation: u32,
+    pub kcp_stream: KcpStream,
+    pub rc4_state: Rc4State,
+    pub block_stream: BlockStream,
+}
+
+pub fn align_kcp_init_buffer(
+    packets: &[CapturedUdpPacket],
+    envelope: KcpEnvelope,
+    remote: RemoteEndpoint,
+    snapshot: &Rc4SnapshotResult,
+    schema: &GateClientSchema,
+) -> Result<AlignedKcpHandoff> {
+    let mut by_conv: BTreeMap<u32, Vec<(i64, u64, yysls_proto::kcp::KcpSegment)>> = BTreeMap::new();
+    for p in packets {
+        let Ok(unwrapped) = unwrap_datagram(&p.payload, Some(remote), Some(envelope)) else {
+            continue;
+        };
+        let Ok(segs) = parse_segments(unwrapped.body) else {
+            continue;
+        };
+        for seg in segs {
+            by_conv
+                .entry(seg.conversation)
+                .or_default()
+                .push((p.observed_at_ms, p.frame, seg));
+        }
+    }
+
+    let mut matches: Vec<AlignedKcpHandoff> = Vec::new();
+    for (conv, mut segs) in by_conv {
+        if segs.len() < 3 {
+            continue;
+        }
+        let first_sn = segs.iter().map(|(_, _, s)| s.sequence).min().unwrap_or(0);
+        let mut ks = KcpStream::new(conv, first_sn, GAP_TIMEOUT_MS);
+        let mut ordered = Vec::new();
+        let mut failed = false;
+        for (ts, frame, seg) in segs.drain(..) {
+            match ks.push(seg, ts, frame, ts) {
+                Ok(chunks) => ordered.extend(chunks),
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed || ordered.len() < 3 {
+            continue;
+        }
+
+        let mut cipher_bytes = Vec::new();
+        let mut row_ends: Vec<(i64, usize)> = Vec::new();
+        for ch in &ordered {
+            cipher_bytes.extend_from_slice(&ch.data);
+            row_ends.push((ch.observed_at_ms, cipher_bytes.len()));
+        }
+        if cipher_bytes.len() < 64 {
+            continue;
+        }
+
+        let snap_ms = snapshot.snapshot_at_ms;
+        let min_cursor = row_ends
+            .iter()
+            .filter(|(t, _)| *t < snap_ms - 3_000)
+            .map(|(_, e)| *e)
+            .last()
+            .unwrap_or(0);
+        let max_cursor = row_ends
+            .iter()
+            .filter(|(t, _)| *t <= snap_ms + 3_000)
+            .map(|(_, e)| *e)
+            .last()
+            .unwrap_or(cipher_bytes.len());
+        if max_cursor < min_cursor {
+            continue;
+        }
+
+        let cfg = AlignConfig {
+            min_cursor,
+            max_cursor: max_cursor.min(cipher_bytes.len()),
+            max_prefix: 4096,
+            ..Default::default()
+        };
+        let Ok(aligned) = align_late_state(&snapshot.rc4_state, &cipher_bytes, &cfg, schema) else {
+            continue;
+        };
+        if !aligned.unique || !aligned.round_trip_verified {
+            continue;
+        }
+        let Some(mut live_rc4) = aligned.state_at_start.clone() else {
+            continue;
+        };
+        let plain = live_rc4.crypt(&cipher_bytes);
+        let mut bs = BlockStream::new();
+        let skip = aligned.discarded_prefix_bytes.unwrap_or(0).min(plain.len());
+        if skip < plain.len() {
+            let _ = bs.push(
+                &plain[skip..],
+                FragmentMeta {
+                    seq: 0,
+                    observed_at_ms: ordered.last().map(|c| c.observed_at_ms).unwrap_or(snap_ms),
+                    frame: ordered.last().map(|c| c.frame).unwrap_or(0),
+                },
+            )?;
+        }
+
+        matches.push(AlignedKcpHandoff {
+            alignment: aligned,
+            conversation: conv,
+            kcp_stream: ks,
+            rc4_state: live_rc4,
+            block_stream: bs,
+        });
+    }
+
+    if matches.len() != 1 {
+        bail!(
+            "{}",
+            if matches.is_empty() {
+                "candidate-protocol-mismatch: KCP 尚未得到唯一通过协议校验的状态"
+            } else {
+                "candidate-protocol-mismatch: KCP 有多个协议校验结果，未选择连接"
+            }
+        );
+    }
+
+    Ok(matches.pop().unwrap())
+}
+
+fn unwrap_seq32(raw: u32, reference: u64) -> u64 {
+    let base = reference & !0xffff_ffffu64;
+    let cand = base | (raw as u64);
+    let diff = cand as i64 - reference as i64;
+    if diff > (1i64 << 31) {
+        cand.saturating_sub(1u64 << 32)
+    } else if diff < -(1i64 << 31) {
+        cand.wrapping_add(1u64 << 32)
+    } else {
+        cand
+    }
+}
+
+/// Handle to the background automatic capture watcher & live decoder service.
+pub struct CaptureServiceHandle {
+    stop_flag: Arc<AtomicBool>,
+    rx: async_channel::Receiver<CaptureServiceEvent>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl CaptureServiceHandle {
+    pub fn start(resources_dir: PathBuf, data_dir: PathBuf) -> Result<Self> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let (tx, rx) = async_channel::bounded::<CaptureServiceEvent>(4096);
+
+        let join = std::thread::Builder::new()
+            .name("yysls-capture-service".to_string())
+            .spawn(move || {
+                run_capture_service_loop(&resources_dir, &data_dir, &stop_clone, &tx);
+            })?;
+
+        Ok(Self {
+            stop_flag,
+            rx,
+            join: Some(join),
+        })
+    }
+
+    pub fn receiver(&self) -> &async_channel::Receiver<CaptureServiceEvent> {
+        &self.rx
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for CaptureServiceHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn emit_status(
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+    kind: CaptureStatusKind,
+    message: impl Into<String>,
+    detail: impl Into<String>,
+    pid: Option<u32>,
+    transport: Option<TransportProtocol>,
+    interface: Option<String>,
+) {
+    let _ = tx.send_blocking(CaptureServiceEvent::Status(CaptureStatusUpdate {
+        kind,
+        message: message.into(),
+        detail: detail.into(),
+        at_utc: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        pid,
+        transport,
+        interface,
+    }));
+}
+
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) -> bool {
+    let deadline = Instant::now() + total;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(150)));
+    }
+    stop.load(Ordering::Relaxed)
+}
+
+fn run_capture_service_loop(
+    resources_dir: &Path,
+    data_dir: &Path,
+    stop: &AtomicBool,
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+) {
+    let Ok(catalog) = ClientBuildCatalog::load(resources_dir) else {
+        emit_status(
+            tx,
+            CaptureStatusKind::Error,
+            "加载客户端配置失败",
+            "无法读取 config/client-build.json",
+            None,
+            None,
+            None,
+        );
+        return;
+    };
+    let Ok(schema) = GateClientSchema::load_from_resources(resources_dir) else {
+        emit_status(
+            tx,
+            CaptureStatusKind::Error,
+            "加载协议描述失败",
+            "无法读取 proto.descriptor.bin",
+            None,
+            None,
+            None,
+        );
+        return;
+    };
+    let mut resolver = ProfileResolver::new(data_dir, resources_dir).ok();
+    let mut selector = CandidateSelector::new();
+    let hint_file = data_dir.join("validated-connection.json");
+    let mut last_hint: Option<RoutingHint> = std::fs::read(&hint_file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let mut cached_exe_hash: Option<(String, String)> = None;
+
+    emit_status(
+        tx,
+        CaptureStatusKind::WaitingGame,
+        "等待游戏启动",
+        "启动《燕云十六声》并进入角色后自动初始化采集。",
+        None,
+        None,
+        None,
+    );
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut game = match discover_game(None, None, None) {
+            DiscoveryStatus::WaitingGame => {
+                emit_status(
+                    tx,
+                    CaptureStatusKind::WaitingGame,
+                    "等待游戏启动",
+                    "未检测到 yysls.exe",
+                    None,
+                    None,
+                    None,
+                );
+                if sleep_interruptible(stop, Duration::from_secs(3)) {
+                    break;
+                }
+                continue;
+            }
+            DiscoveryStatus::AccessError(err) => {
+                emit_status(
+                    tx,
+                    CaptureStatusKind::Error,
+                    "游戏访问权限不足",
+                    err,
+                    None,
+                    None,
+                    None,
+                );
+                if sleep_interruptible(stop, Duration::from_secs(5)) {
+                    break;
+                }
+                continue;
+            }
+            DiscoveryStatus::Running(g) => g,
+        };
+
+        if game.flows.is_empty() && game.udp_endpoints.is_empty() {
+            emit_status(
+                tx,
+                CaptureStatusKind::WaitingCharacter,
+                "等待进入角色",
+                "尚无角色连接，进入角色后自动初始化。",
+                Some(game.pid),
+                None,
+                None,
+            );
+            if sleep_interruptible(stop, Duration::from_secs(4)) {
+                break;
+            }
+            continue;
+        }
+
+        // Compute & cache yysls.exe SHA-256
+        let exe_stamp = format!(
+            "{}|{}|{}",
+            game.pid,
+            game.process_start_filetime,
+            game.module_path.display()
+        );
+        let image_sha256 = match &cached_exe_hash {
+            Some((s, h)) if s == &exe_stamp => h.clone(),
+            _ => match sha256_file(&game.module_path) {
+                Ok(h) => {
+                    cached_exe_hash = Some((exe_stamp, h.clone()));
+                    h
+                }
+                Err(e) => {
+                    emit_status(
+                        tx,
+                        CaptureStatusKind::Recovering,
+                        "读取客户端指纹失败",
+                        e.to_string(),
+                        Some(game.pid),
+                        None,
+                        None,
+                    );
+                    if sleep_interruptible(stop, Duration::from_secs(5)) {
+                        break;
+                    }
+                    continue;
+                }
+            },
+        };
+
+        // Resolve profile (local catalog -> Ed25519 remote profile resolver)
+        let profile: ClientBuildProfile = if let Some(p) = catalog.get(&image_sha256) {
+            p.clone()
+        } else if let Some(ref mut res) = resolver {
+            match res.resolve(&image_sha256) {
+                Ok(Some(verified)) => verified.profile,
+                Ok(None) => {
+                    let label = catalog.label(&image_sha256).unwrap_or("");
+                    emit_status(
+                        tx,
+                        CaptureStatusKind::WaitingProfileAdaptation,
+                        "等待版本适配",
+                        format!("{label} 客户端 SHA-256: {image_sha256}"),
+                        Some(game.pid),
+                        None,
+                        None,
+                    );
+                    if sleep_interruptible(stop, Duration::from_secs(15)) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    emit_status(
+                        tx,
+                        CaptureStatusKind::WaitingProfileAdaptation,
+                        "远程解码配置校验失败",
+                        e.to_string(),
+                        Some(game.pid),
+                        None,
+                        None,
+                    );
+                    if sleep_interruptible(stop, Duration::from_secs(15)) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            if sleep_interruptible(stop, Duration::from_secs(15)) {
+                break;
+            }
+            continue;
+        };
+
+        let game_data = read_game_data_profile(&game.module_path);
+
+        // Pre-flight read-only connection readiness check
+        let readiness = match check_game_connection_win32(&game, &profile) {
+            Ok(r) => r,
+            Err(StateReadFailure::ConnectionNotReady(msg)) => {
+                emit_status(
+                    tx,
+                    CaptureStatusKind::WaitingCharacter,
+                    "等待进入角色",
+                    msg,
+                    Some(game.pid),
+                    None,
+                    None,
+                );
+                if sleep_interruptible(stop, Duration::from_secs(4)) {
+                    break;
+                }
+                continue;
+            }
+            Err(e) => {
+                emit_status(
+                    tx,
+                    CaptureStatusKind::Recovering,
+                    "连接状态校验失败",
+                    e.to_string(),
+                    Some(game.pid),
+                    None,
+                    None,
+                );
+                if sleep_interruptible(stop, Duration::from_secs(8)) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        if readiness.transport_protocol == TransportProtocol::Kcp {
+            if let DiscoveryStatus::Running(updated) = discover_game(
+                Some(game.pid),
+                Some(game.process_start_filetime),
+                readiness.remote_endpoint,
+            ) {
+                game = updated;
+            }
+        }
+
+        let candidates = build_candidates(
+            &game,
+            readiness.transport_protocol,
+            readiness.remote_endpoint,
+        );
+        if candidates.is_empty() {
+            emit_status(
+                tx,
+                CaptureStatusKind::Recovering,
+                "未匹配到唯一抓包网卡",
+                "已发现游戏连接，但无法唯一选定对应网卡或 UDP 端点。",
+                Some(game.pid),
+                Some(readiness.transport_protocol),
+                None,
+            );
+            if sleep_interruptible(stop, Duration::from_secs(5)) {
+                break;
+            }
+            continue;
+        }
+
+        let preferred_key = last_hint
+            .as_ref()
+            .and_then(|h| candidates.iter().find(|c| h.matches(c, &game, &image_sha256)))
+            .map(|c| c.key());
+        let ctx_key = format!(
+            "{}|{}|{}|{:?}|{:?}",
+            game.pid,
+            game.process_start_filetime,
+            image_sha256,
+            readiness.transport_protocol,
+            readiness.remote_endpoint
+        );
+        let Some(selected) = selector.next(&candidates, &ctx_key, preferred_key.as_deref()) else {
+            continue;
+        };
+
+        // Verify Npcap exposes the chosen interface
+        let probe = probe_npcap();
+        let available = probe.adapters.iter().any(|a| {
+            a.name
+                .eq_ignore_ascii_case(selected.candidate.interface())
+        });
+        if !available {
+            emit_status(
+                tx,
+                CaptureStatusKind::Error,
+                "Npcap 抓包网卡不可用",
+                probe.summary_line(),
+                Some(game.pid),
+                Some(selected.candidate.transport()),
+                Some(selected.candidate.interface().to_string()),
+            );
+            if sleep_interruptible(stop, Duration::from_secs(10)) {
+                break;
+            }
+            continue;
+        }
+
+        emit_status(
+            tx,
+            CaptureStatusKind::Initializing,
+            "正在初始化当前登录会话",
+            format!(
+                "发现 {} 条候选连接（优先级 tier={}），正在校验协议对齐…",
+                candidates.len(),
+                selected.tier
+            ),
+            Some(game.pid),
+            Some(selected.candidate.transport()),
+            Some(selected.candidate.interface().to_string()),
+        );
+
+        match run_single_candidate_session(
+            &game,
+            &image_sha256,
+            &game_data,
+            &profile,
+            &selected.candidate,
+            resources_dir,
+            &schema,
+            stop,
+            tx,
+        ) {
+            Ok(()) => {
+                // Save validated routing hint on clean session start/exit
+                let hint = RoutingHint {
+                    pid: game.pid,
+                    process_start_filetime: game.process_start_filetime,
+                    client_build_sha256: image_sha256,
+                    process_path: game.module_path.to_string_lossy().to_string(),
+                    candidate_key: selected.candidate.key(),
+                };
+                let _ = yysls_storage::session_store::atomic_write_json(&hint_file, &hint);
+                last_hint = Some(hint);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let is_cand_retry = msg.starts_with("candidate-");
+                emit_status(
+                    tx,
+                    CaptureStatusKind::Recovering,
+                    if is_cand_retry {
+                        "正在寻找游戏数据连接"
+                    } else {
+                        "等待采集恢复"
+                    },
+                    msg,
+                    Some(game.pid),
+                    Some(selected.candidate.transport()),
+                    Some(selected.candidate.interface().to_string()),
+                );
+                let pause = if is_cand_retry {
+                    Duration::from_millis(300)
+                } else {
+                    Duration::from_secs(8)
+                };
+                if sleep_interruptible(stop, pause) {
+                    break;
+                }
+            }
+        }
+    }
+
+    emit_status(
+        tx,
+        CaptureStatusKind::Stopped,
+        "采集已停止",
+        "本地记录已保留。",
+        None,
+        None,
+        None,
+    );
+}
+
+#[cfg(windows)]
+fn check_game_connection_win32(
+    game: &DiscoveredGame,
+    profile: &ClientBuildProfile,
+) -> Result<yysls_memory::state_reader::ConnectionReadiness, StateReadFailure> {
+    use yysls_memory::state_reader::{LuaStateReader, Win32ProcessReader};
+    let proc = Win32ProcessReader::open_readonly(game.pid)?;
+    let mut reader = LuaStateReader::new(proc, game.image_base, profile);
+    reader.check_connection()
+}
+
+#[cfg(not(windows))]
+fn check_game_connection_win32(
+    _game: &DiscoveredGame,
+    _profile: &ClientBuildProfile,
+) -> Result<yysls_memory::state_reader::ConnectionReadiness, StateReadFailure> {
+    Err(StateReadFailure::Other("Windows-only".to_string()))
+}
+
+#[cfg(windows)]
+fn snapshot_game_rc4_win32(
+    game: &DiscoveredGame,
+    profile: &ClientBuildProfile,
+) -> Result<Rc4SnapshotResult, StateReadFailure> {
+    use yysls_memory::state_reader::{LuaStateReader, Win32ProcessReader};
+    let proc = Win32ProcessReader::open_readonly(game.pid)?;
+    let mut reader = LuaStateReader::new(proc, game.image_base, profile);
+    reader.snapshot_rc4()
+}
+
+#[cfg(not(windows))]
+fn snapshot_game_rc4_win32(
+    _game: &DiscoveredGame,
+    _profile: &ClientBuildProfile,
+) -> Result<Rc4SnapshotResult, StateReadFailure> {
+    Err(StateReadFailure::Other("Windows-only".to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_candidate_session(
+    game: &DiscoveredGame,
+    image_sha256: &str,
+    game_data: &GameDataProfile,
+    profile: &ClientBuildProfile,
+    candidate: &ConnectionCandidate,
+    resources_dir: &Path,
+    schema: &GateClientSchema,
+    stop: &AtomicBool,
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+) -> Result<()> {
+    let bpf = candidate.bpf_filter()?;
+    let mut live_cap = LiveCaptureHandle::open(candidate.interface(), &bpf)?;
+    let rx = live_cap.receiver().clone();
+
+    // Phase A: Pre-snapshot buffering (6s)
+    let mut init_tcp: Vec<CapturedTcpPacket> = Vec::new();
+    let mut init_udp: Vec<CapturedUdpPacket> = Vec::new();
+    let mut buf_bytes = 0usize;
+
+    let drain_until = |deadline: Instant,
+                       init_tcp: &mut Vec<CapturedTcpPacket>,
+                       init_udp: &mut Vec<CapturedUdpPacket>,
+                       buf_bytes: &mut usize|
+     -> Result<()> {
+        while Instant::now() < deadline {
+            if stop.load(Ordering::Relaxed) {
+                bail!("采集已停止");
+            }
+            match rx.try_recv() {
+                Ok(CaptureEvent::Packet(pkt)) => {
+                    match pkt {
+                        ParsedL4Packet::Tcp(t) => {
+                            *buf_bytes += t.payload.len();
+                            init_tcp.push(t);
+                        }
+                        ParsedL4Packet::Udp(u) => {
+                            *buf_bytes += u.payload.len();
+                            init_udp.push(u);
+                        }
+                    }
+                    if *buf_bytes > MAX_INIT_BUFFER_BYTES {
+                        bail!("initialization buffer exceeded 32 MiB limit");
+                    }
+                }
+                Ok(CaptureEvent::Error(e)) => bail!("capture error: {e}"),
+                Ok(CaptureEvent::Closed) => bail!("capture closed unexpectedly"),
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(async_channel::TryRecvError::Closed) => bail!("capture channel closed"),
+            }
+        }
+        Ok(())
+    };
+
+    drain_until(
+        Instant::now() + PRE_SNAPSHOT_WAIT,
+        &mut init_tcp,
+        &mut init_udp,
+        &mut buf_bytes,
+    )?;
+
+    // Phase B: Take bounded read-only RC4 snapshot while capture stays open
+    let snapshot = snapshot_game_rc4_win32(game, profile).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if snapshot.transport_protocol != candidate.transport() {
+        bail!("初始化期间游戏传输协议发生切换，等待重新选择连接");
+    }
+
+    // Phase C: Post-snapshot buffering so alignment sees packets spanning snapshot time
+    let post_wait = match candidate {
+        ConnectionCandidate::Tcp { .. } => POST_SNAPSHOT_WAIT_TCP,
+        ConnectionCandidate::Kcp { .. } => POST_SNAPSHOT_WAIT_KCP,
+    };
+    drain_until(
+        Instant::now() + post_wait,
+        &mut init_tcp,
+        &mut init_udp,
+        &mut buf_bytes,
+    )?;
+
+    // Verify game data patch & bound socket didn't change during initialization
+    assert_same_game_data(game_data, &read_game_data_profile(&game.module_path))?;
+    if let DiscoveryStatus::Running(now) =
+        discover_game(Some(game.pid), Some(game.process_start_filetime), None)
+    {
+        if !still_bound(&now, candidate) {
+            bail!("初始化期间游戏连接改变");
+        }
+    } else {
+        bail!("初始化期间游戏已退出");
+    }
+
+    // Phase D: Align RC4 keystream & build live decoder worker
+    let dict = SchemaDictionary::load_for_build(
+        resources_dir,
+        Some(image_sha256),
+        game_data.manifest_sha256.as_deref(),
+    )
+    .or_else(|_| SchemaDictionary::load_for_build(resources_dir, None, None))?;
+    let schema_preset = dict.preset_count;
+    let live_schema = GateClientSchema::load_from_resources(resources_dir)?;
+    let resource_rules = yysls_domain::policy::DomainContext::load(resources_dir)
+        .map(|d| d.resource_change_rules())
+        .unwrap_or_default();
+    let mut decoder = ProtoDecoderWorker::new(live_schema, dict, resource_rules);
+
+    let session_id = format!(
+        "{:016x}",
+        Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
+    );
+    let _ = tx.send_blocking(CaptureServiceEvent::SessionStarted(LiveSessionMetadata {
+        session_id,
+        pid: game.pid,
+        client_build_sha256: image_sha256.to_string(),
+        game_data: game_data.clone(),
+        transport: candidate.transport(),
+        capture_interface: candidate.interface().to_string(),
+        schema_preset,
+    }));
+    emit_status(
+        tx,
+        CaptureStatusKind::LiveReady,
+        "采集已就绪",
+        format!(
+            "{:?} · {} · schema preset {}",
+            candidate.transport(),
+            candidate.interface(),
+            schema_preset
+        ),
+        Some(game.pid),
+        Some(candidate.transport()),
+        Some(candidate.interface().to_string()),
+    );
+
+    let mut ordinal: u64 = 0;
+    let mut last_health_check = Instant::now();
+
+    // Phase E: Seamless live streaming loop on the EXACT SAME `LiveCaptureHandle`!
+    match candidate {
+        ConnectionCandidate::Tcp { .. } => {
+            let mut handoff = align_tcp_init_buffer(&init_tcp, &snapshot, schema)?;
+            let mut queue: VecDeque<CaptureEvent> = VecDeque::new();
+            while let Ok(ev) = rx.try_recv() {
+                queue.push_back(ev);
+            }
+
+            while !stop.load(Ordering::Relaxed) {
+                let ev = if let Some(q) = queue.pop_front() {
+                    Ok(q)
+                } else {
+                    match rx.try_recv() {
+                        Ok(v) => Ok(v),
+                        Err(async_channel::TryRecvError::Empty) => {
+                            let now_ms = Utc::now().timestamp_millis();
+                            let (chunks, gaps) = handoff.cipher.tick(now_ms)?;
+                            for g in gaps {
+                                handoff.block_stream.resync();
+                                let gap_out = decoder.handle_transport_gap();
+                                let _ = tx.send_blocking(CaptureServiceEvent::TransportGap {
+                                    bytes: g.bytes,
+                                    observed_at_ms: now_ms,
+                                });
+                                emit_decoded(tx, &mut ordinal, now_ms, gap_out);
+                            }
+                            for ch in chunks {
+                                process_plain_chunk(
+                                    &mut handoff.block_stream,
+                                    &mut decoder,
+                                    &ch.plain,
+                                    FragmentMeta {
+                                        seq: ch.seq,
+                                        observed_at_ms: ch.observed_at_ms,
+                                        frame: ch.frame,
+                                    },
+                                    tx,
+                                    &mut ordinal,
+                                )?;
+                            }
+                            if last_health_check.elapsed() >= Duration::from_secs(2) {
+                                last_health_check = Instant::now();
+                                if let DiscoveryStatus::Running(now) = discover_game(
+                                    Some(game.pid),
+                                    Some(game.process_start_filetime),
+                                    None,
+                                ) {
+                                    if !still_bound(&now, candidate) {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(async_channel::TryRecvError::Closed) => break,
+                    }
+                };
+
+                match ev? {
+                    CaptureEvent::Packet(ParsedL4Packet::Tcp(t)) => {
+                        if t.rst() || t.fin() {
+                            break;
+                        }
+                        if !t.payload.is_empty() {
+                            handoff.cipher.push(
+                                TcpPacket {
+                                    seq: t.seq_raw,
+                                    data: t.payload,
+                                    observed_at_ms: t.observed_at_ms,
+                                    frame: t.frame,
+                                },
+                                t.observed_at_ms,
+                            )?;
+                            let chunks = handoff.cipher.drain(t.observed_at_ms)?;
+                            for ch in chunks {
+                                process_plain_chunk(
+                                    &mut handoff.block_stream,
+                                    &mut decoder,
+                                    &ch.plain,
+                                    FragmentMeta {
+                                        seq: ch.seq,
+                                        observed_at_ms: ch.observed_at_ms,
+                                        frame: ch.frame,
+                                    },
+                                    tx,
+                                    &mut ordinal,
+                                )?;
+                            }
+                        }
+                    }
+                    CaptureEvent::Error(e) => bail!("live TCP capture error: {e}"),
+                    CaptureEvent::Closed => break,
+                    _ => {}
+                }
+            }
+        }
+        ConnectionCandidate::Kcp {
+            envelope, remote, ..
+        } => {
+            let mut handoff =
+                align_kcp_init_buffer(&init_udp, *envelope, *remote, &snapshot, schema)?;
+            while !stop.load(Ordering::Relaxed) {
+                match rx.try_recv() {
+                    Ok(CaptureEvent::Packet(ParsedL4Packet::Udp(u))) => {
+                        let Ok(unwrapped) =
+                            unwrap_datagram(&u.payload, Some(*remote), Some(*envelope))
+                        else {
+                            continue;
+                        };
+                        let Ok(segs) = parse_segments(unwrapped.body) else {
+                            continue;
+                        };
+                        for seg in segs {
+                            if seg.conversation != handoff.conversation {
+                                continue;
+                            }
+                            let chunks = handoff.kcp_stream.push(
+                                seg,
+                                u.observed_at_ms,
+                                u.frame,
+                                u.observed_at_ms,
+                            )?;
+                            for ch in chunks {
+                                let plain = handoff.rc4_state.crypt(&ch.data);
+                                process_plain_chunk(
+                                    &mut handoff.block_stream,
+                                    &mut decoder,
+                                    &plain,
+                                    FragmentMeta {
+                                        seq: ch.sequence as u64,
+                                        observed_at_ms: ch.observed_at_ms,
+                                        frame: ch.frame,
+                                    },
+                                    tx,
+                                    &mut ordinal,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(CaptureEvent::Error(e)) => bail!("live KCP capture error: {e}"),
+                    Ok(CaptureEvent::Closed) => break,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        let now_ms = Utc::now().timestamp_millis();
+                        handoff.kcp_stream.tick(now_ms)?;
+                        if last_health_check.elapsed() >= Duration::from_secs(2) {
+                            last_health_check = Instant::now();
+                            if let DiscoveryStatus::Running(now) = discover_game(
+                                Some(game.pid),
+                                Some(game.process_start_filetime),
+                                Some(*remote),
+                            ) {
+                                if !still_bound(&now, candidate) {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(async_channel::TryRecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    live_cap.stop();
+    let _ = tx.send_blocking(CaptureServiceEvent::SessionEnded {
+        reason: "capture-ended".to_string(),
+    });
+    Ok(())
+}
+
+fn process_plain_chunk(
+    bs: &mut BlockStream,
+    decoder: &mut ProtoDecoderWorker,
+    plain: &[u8],
+    meta: FragmentMeta,
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+    ordinal: &mut u64,
+) -> Result<()> {
+    let (blocks, _) = bs.push(plain, meta)?;
+    for blk in blocks {
+        if let Ok(out) = decoder.decode_body(&blk.body) {
+            emit_decoded(tx, ordinal, blk.observed_at_ms, out);
+        }
+    }
+    Ok(())
+}
+
+fn emit_decoded(
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+    ordinal: &mut u64,
+    observed_at_ms: i64,
+    output: DecodedRpcOutput,
+) {
+    *ordinal += 1;
+    let observed_at_utc = chrono::DateTime::from_timestamp_millis(observed_at_ms)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_default();
+    let _ = tx.send_blocking(CaptureServiceEvent::Decoded {
+        ordinal: *ordinal,
+        observed_at_ms,
+        observed_at_utc,
+        output,
+    });
+}

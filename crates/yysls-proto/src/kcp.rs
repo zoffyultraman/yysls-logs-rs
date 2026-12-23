@@ -3,6 +3,7 @@
 //! Faithful Rust port of `resources/modules/acquisition/kcp-stream.cjs`.
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv4Addr;
 
@@ -11,13 +12,13 @@ pub const IKCP_CMD_ACK: u8 = 82;
 pub const IKCP_CMD_WASK: u8 = 83;
 pub const IKCP_CMD_WINS: u8 = 84;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KcpEnvelope {
     Direct,
     UuIpv4,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteEndpoint {
     pub address: Ipv4Addr,
     pub port: u16,

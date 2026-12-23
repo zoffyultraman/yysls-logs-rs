@@ -1,303 +1,245 @@
-//! Runtime dynamic Npcap (`wpcap.dll`) probe and adapter enumeration.
-//!
-//! Loading `wpcap.dll` dynamically via `libloading` avoids any compile-time Npcap SDK
-//! dependency and guarantees the application starts cleanly on machines that have not yet
-//! installed Npcap (allowing the in-app downloader & Authenticode verifier to run).
+pub mod l2_l4;
+pub mod npcap_live;
+pub mod probe;
+pub mod session;
 
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::path::PathBuf;
-
-#[derive(Debug, Clone)]
-pub struct NpcapAdapter {
-    pub name: String,
-    pub description: String,
-    pub is_loopback: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct NpcapProbeReport {
-    pub dll_found: bool,
-    pub dll_path: Option<String>,
-    pub lib_version: Option<String>,
-    pub admin_only: Option<bool>,
-    pub is_elevated: bool,
-    pub adapters: Vec<NpcapAdapter>,
-    pub error: Option<String>,
-}
-
-impl NpcapProbeReport {
-    pub fn summary_line(&self) -> String {
-        if !self.dll_found {
-            return "Npcap 未安装（未找到 wpcap.dll）".to_string();
-        }
-        if self.admin_only == Some(true) && !self.is_elevated {
-            return "Npcap 已安装（限制管理员访问，需提权重启）".to_string();
-        }
-        if let Some(err) = &self.error {
-            return format!("Npcap 检测异常: {err}");
-        }
-        format!(
-            "Npcap 就绪 · {} 个抓包网卡{}",
-            self.adapters.len(),
-            if self.is_elevated { " · 管理员" } else { "" }
-        )
-    }
-}
-
-#[repr(C)]
-struct PcapIf {
-    next: *mut PcapIf,
-    name: *const c_char,
-    description: *const c_char,
-    addresses: *mut c_void,
-    flags: u32,
-}
-
-const PCAP_IF_LOOPBACK: u32 = 0x0000_0001;
-
-pub fn probe_npcap() -> NpcapProbeReport {
-    let admin_only = query_npcap_admin_only();
-    let is_elevated = is_process_elevated();
-
-    let Some(dll_path) = locate_wpcap_dll() else {
-        return NpcapProbeReport {
-            dll_found: false,
-            dll_path: None,
-            lib_version: None,
-            admin_only,
-            is_elevated,
-            adapters: Vec::new(),
-            error: Some("System32\\Npcap\\wpcap.dll not found".to_string()),
-        };
-    };
-
-    let dll_path_str = dll_path.to_string_lossy().to_string();
-    unsafe {
-        let lib = match libloading::Library::new(&dll_path) {
-            Ok(l) => l,
-            Err(e) => {
-                return NpcapProbeReport {
-                    dll_found: true,
-                    dll_path: Some(dll_path_str),
-                    lib_version: None,
-                    admin_only,
-                    is_elevated,
-                    adapters: Vec::new(),
-                    error: Some(format!("failed to load wpcap.dll: {e}")),
-                };
-            }
-        };
-
-        let lib_version = lib
-            .get::<unsafe extern "C" fn() -> *const c_char>(b"pcap_lib_version\0")
-            .ok()
-            .and_then(|sym| {
-                let ptr = sym();
-                if ptr.is_null() {
-                    None
-                } else {
-                    Some(CStr::from_ptr(ptr).to_string_lossy().into_owned())
-                }
-            });
-
-        let findalldevs = match lib.get::<
-            unsafe extern "C" fn(*mut *mut PcapIf, *mut c_char) -> c_int,
-        >(b"pcap_findalldevs\0")
-        {
-            Ok(sym) => sym,
-            Err(e) => {
-                return NpcapProbeReport {
-                    dll_found: true,
-                    dll_path: Some(dll_path_str),
-                    lib_version,
-                    admin_only,
-                    is_elevated,
-                    adapters: Vec::new(),
-                    error: Some(format!("missing pcap_findalldevs: {e}")),
-                };
-            }
-        };
-
-        let freealldevs =
-            match lib.get::<unsafe extern "C" fn(*mut PcapIf)>(b"pcap_freealldevs\0") {
-                Ok(sym) => sym,
-                Err(e) => {
-                    return NpcapProbeReport {
-                        dll_found: true,
-                        dll_path: Some(dll_path_str),
-                        lib_version,
-                        admin_only,
-                        is_elevated,
-                        adapters: Vec::new(),
-                        error: Some(format!("missing pcap_freealldevs: {e}")),
-                    };
-                }
-            };
-
-        let mut head: *mut PcapIf = std::ptr::null_mut();
-        let mut errbuf = [0 as c_char; 512];
-        let rc = findalldevs(&mut head, errbuf.as_mut_ptr());
-        if rc != 0 {
-            let msg = CStr::from_ptr(errbuf.as_ptr())
-                .to_string_lossy()
-                .into_owned();
-            return NpcapProbeReport {
-                dll_found: true,
-                dll_path: Some(dll_path_str),
-                lib_version,
-                admin_only,
-                is_elevated,
-                adapters: Vec::new(),
-                error: Some(format!("pcap_findalldevs failed ({rc}): {msg}")),
-            };
-        }
-
-        let mut adapters = Vec::new();
-        let mut cur = head;
-        while !cur.is_null() {
-            let item = &*cur;
-            let name = if item.name.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(item.name).to_string_lossy().into_owned()
-            };
-            let description = if item.description.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(item.description)
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let is_loopback = (item.flags & PCAP_IF_LOOPBACK) != 0
-                || name.to_ascii_lowercase().contains("loopback");
-            if !name.is_empty() {
-                adapters.push(NpcapAdapter {
-                    name,
-                    description,
-                    is_loopback,
-                });
-            }
-            cur = item.next;
-        }
-        if !head.is_null() {
-            freealldevs(head);
-        }
-
-        NpcapProbeReport {
-            dll_found: true,
-            dll_path: Some(dll_path_str),
-            lib_version,
-            admin_only,
-            is_elevated,
-            adapters,
-            error: None,
-        }
-    }
-}
-
-fn locate_wpcap_dll() -> Option<PathBuf> {
-    if let Ok(sysroot) = std::env::var("SystemRoot") {
-        let npcap = PathBuf::from(&sysroot).join("System32\\Npcap\\wpcap.dll");
-        if npcap.is_file() {
-            return Some(npcap);
-        }
-        let sys32 = PathBuf::from(&sysroot).join("System32\\wpcap.dll");
-        if sys32.is_file() {
-            return Some(sys32);
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn query_npcap_admin_only() -> Option<bool> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
-        RegQueryValueExW,
-    };
-
-    let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Services\\npcap\\Parameters\0"
-        .encode_utf16()
-        .collect();
-    let value_name: Vec<u16> = "AdminOnly\0".encode_utf16().collect();
-
-    unsafe {
-        let mut hkey: HKEY = std::ptr::null_mut();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            subkey.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey,
-        ) != 0
-        {
-            return None;
-        }
-
-        let mut value_type: REG_VALUE_TYPE = 0;
-        let mut data: u32 = 0;
-        let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
-        let rc = RegQueryValueExW(
-            hkey,
-            value_name.as_ptr(),
-            std::ptr::null(),
-            &mut value_type,
-            (&mut data as *mut u32).cast::<u8>(),
-            &mut data_len,
-        );
-        RegCloseKey(hkey);
-
-        if rc == 0 && value_type == REG_DWORD {
-            Some(data != 0)
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn query_npcap_admin_only() -> Option<bool> {
-    None
-}
-
-#[cfg(windows)]
-fn is_process_elevated() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut ret_len = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut ret_len,
-        );
-        CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
-    }
-}
-
-#[cfg(not(windows))]
-fn is_process_elevated() -> bool {
-    false
-}
+pub use probe::{NpcapAdapter, NpcapProbeReport, is_process_elevated, locate_wpcap_dll, probe_npcap};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::l2_l4::{
+        CapturedTcpPacket, DLT_EN10MB, DLT_NULL, ParsedL4Packet, parse_link_layer_packet,
+    };
+    use crate::session::align_tcp_init_buffer;
+    use std::net::Ipv4Addr;
+    use yysls_memory::state_reader::{Rc4SnapshotResult, TransportProtocol};
+    use yysls_proto::descriptor::GateClientSchema;
+    use yysls_proto::rc4::Rc4State;
+
+    fn build_ipv4_tcp(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let total_len = (20 + 20 + payload.len()) as u16;
+        let mut ip = vec![0u8; 20];
+        ip[0] = 0x45; // IPv4, IHL=5
+        ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+        ip[9] = 6; // TCP
+        ip[12..16].copy_from_slice(&src);
+        ip[16..20].copy_from_slice(&dst);
+
+        let mut tcp = vec![0u8; 20];
+        tcp[0..2].copy_from_slice(&sport.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dport.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[12] = 0x50; // data offset = 5 (20B)
+        tcp[13] = 0x18; // PSH+ACK
+
+        ip.extend_from_slice(&tcp);
+        ip.extend_from_slice(payload);
+        ip
+    }
+
+    fn build_ipv4_udp(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16, payload: &[u8]) -> Vec<u8> {
+        let udp_len = (8 + payload.len()) as u16;
+        let total_len = (20 + udp_len) as u16;
+        let mut ip = vec![0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+        ip[9] = 17; // UDP
+        ip[12..16].copy_from_slice(&src);
+        ip[16..20].copy_from_slice(&dst);
+
+        let mut udp = vec![0u8; 8];
+        udp[0..2].copy_from_slice(&sport.to_be_bytes());
+        udp[2..4].copy_from_slice(&dport.to_be_bytes());
+        udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
+
+        ip.extend_from_slice(&udp);
+        ip.extend_from_slice(payload);
+        ip
+    }
 
     #[test]
-    fn probe_does_not_panic_without_npcap() {
+    fn parses_ethernet_vlan_pppoe_and_loopback_packets() {
+        let ipv4_tcp = build_ipv4_tcp([42, 186, 1, 2], 12345, [192, 168, 1, 10], 54321, 999, b"HELLO");
+
+        // 1. Plain Ethernet (DLT_EN10MB)
+        let mut eth = vec![0u8; 14];
+        eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        eth.extend_from_slice(&ipv4_tcp);
+        match parse_link_layer_packet(DLT_EN10MB, &eth, 1000, 1).unwrap() {
+            ParsedL4Packet::Tcp(t) => {
+                assert_eq!(t.src_ip, Ipv4Addr::new(42, 186, 1, 2));
+                assert_eq!(t.src_port, 12345);
+                assert_eq!(t.dst_port, 54321);
+                assert_eq!(t.seq_raw, 999);
+                assert_eq!(t.payload, b"HELLO");
+            }
+            _ => panic!("expected TCP"),
+        }
+
+        // 2. Ethernet + 802.1Q VLAN + PPPoE Session (0x8864) + PPP IPv4 (0x0021)
+        let mut pppoe = vec![0u8; 14];
+        pppoe[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        pppoe.extend_from_slice(&[0x00, 0x0a, 0x88, 0x64]); // VLAN 10 -> PPPoE Session
+        let ppp_payload_len = (2 + ipv4_tcp.len()) as u16;
+        pppoe.extend_from_slice(&[0x11, 0x00, 0x00, 0x01]); // ver/type, code=0, sid=1
+        pppoe.extend_from_slice(&ppp_payload_len.to_be_bytes());
+        pppoe.extend_from_slice(&0x0021u16.to_be_bytes()); // PPP IPv4
+        pppoe.extend_from_slice(&ipv4_tcp);
+        match parse_link_layer_packet(DLT_EN10MB, &pppoe, 2000, 2).unwrap() {
+            ParsedL4Packet::Tcp(t) => {
+                assert_eq!(t.payload, b"HELLO");
+                assert_eq!(t.seq_raw, 999);
+            }
+            _ => panic!("expected TCP over PPPoE"),
+        }
+
+        // 3. Npcap Loopback (DLT_NULL, 4-byte host-endian AF_INET=2) + UDP
+        let ipv4_udp = build_ipv4_udp([127, 0, 0, 1], 16666, [127, 0, 0, 1], 55000, b"KCPDATA");
+        let mut loop_pkt = Vec::new();
+        loop_pkt.extend_from_slice(&2u32.to_ne_bytes());
+        loop_pkt.extend_from_slice(&ipv4_udp);
+        match parse_link_layer_packet(DLT_NULL, &loop_pkt, 3000, 3).unwrap() {
+            ParsedL4Packet::Udp(u) => {
+                assert_eq!(u.src_ip, Ipv4Addr::new(127, 0, 0, 1));
+                assert_eq!(u.src_port, 16666);
+                assert_eq!(u.dst_port, 55000);
+                assert_eq!(u.payload, b"KCPDATA");
+            }
+            _ => panic!("expected UDP over DLT_NULL"),
+        }
+    }
+
+    #[test]
+    fn tcp_init_handoff_aligns_midstream_rc4_and_decodes_proto_frames() {
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, Value};
+
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+
+        // Dynamically build two valid populated proto2 RPC bodies across distinct methods
+        let mut sample_bodies: Vec<Vec<u8>> = Vec::new();
+        for mi in 0..schema.method_count() as u16 {
+            let Some(desc) = schema.method_descriptor(mi) else {
+                continue;
+            };
+            let mut msg = DynamicMessage::new(desc.clone());
+            let mut set_any = false;
+            let mut all_req_ok = true;
+            for f in desc.fields() {
+                if f.is_list() || f.is_map() {
+                    if f.cardinality() == prost_reflect::Cardinality::Required {
+                        all_req_ok = false;
+                    }
+                    continue;
+                }
+                let val = match f.kind() {
+                    Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => Some(Value::I32(1)),
+                    Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => Some(Value::I64(1)),
+                    Kind::Uint32 | Kind::Fixed32 => Some(Value::U32(1)),
+                    Kind::Uint64 | Kind::Fixed64 => Some(Value::U64(1)),
+                    Kind::Bool => Some(Value::Bool(true)),
+                    Kind::String => Some(Value::String("ok".to_string())),
+                    Kind::Bytes => Some(Value::Bytes(vec![1, 2, 3, 4].into())),
+                    _ => None,
+                };
+                if let Some(v) = val {
+                    msg.set_field(&f, v);
+                    set_any = true;
+                } else if f.cardinality() == prost_reflect::Cardinality::Required {
+                    all_req_ok = false;
+                }
+            }
+            if set_any && all_req_ok {
+                let mut body = mi.to_le_bytes().to_vec();
+                body.extend_from_slice(&msg.encode_to_vec());
+                if schema.decode_rpc_body(&body).is_ok() {
+                    sample_bodies.push(body);
+                    if sample_bodies.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(sample_bodies.len(), 2, "expected 2 populated IGateClient methods");
+
+        // Build 12 valid framed RPC records alternating across the 2 methods
+        let mut plain = Vec::new();
+        for idx in 0..12usize {
+            let body = &sample_bodies[idx % 2];
+            plain.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain.extend_from_slice(body);
+        }
+
+        let snap_cursor = plain.len() / 2;
+        let mut enc = Rc4State::init_from_key(b"tcp-handoff-alignment-test").unwrap();
+        let mut cipher = Vec::with_capacity(plain.len());
+        let mut snap_state = None;
+        for (idx, &b) in plain.iter().enumerate() {
+            if idx == snap_cursor {
+                snap_state = Some(enc.clone());
+            }
+            cipher.push(b ^ enc.step());
+        }
+
+        // Split into 3 TCP segments spanning the snapshot time
+        let s1 = cipher.len() / 3;
+        let s2 = (cipher.len() * 2) / 3;
+        let pkts = vec![
+            CapturedTcpPacket {
+                frame: 1,
+                observed_at_ms: 1000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 10_000,
+                flags: 0x18,
+                payload: cipher[0..s1].to_vec(),
+            },
+            CapturedTcpPacket {
+                frame: 2,
+                observed_at_ms: 5000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 10_000 + s1 as u32,
+                flags: 0x18,
+                payload: cipher[s1..s2].to_vec(),
+            },
+            CapturedTcpPacket {
+                frame: 3,
+                observed_at_ms: 8000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 10_000 + s2 as u32,
+                flags: 0x18,
+                payload: cipher[s2..].to_vec(),
+            },
+        ];
+
+        let snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Tcp,
+            remote_endpoint: None,
+            rc4_state: snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145b7ff98,
+            snapshot_at_ms: 5_500,
+            snapshot_at_utc: "2026-12-23T08:00:05.500Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let handoff = align_tcp_init_buffer(&pkts, &snapshot, &schema).unwrap();
+        assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
+        assert_eq!(handoff.origin_seq, 10_000);
+    }
+
+    #[test]
+    fn probe_npcap_runs_without_panicking() {
         let report = probe_npcap();
         let _ = report.summary_line();
     }
