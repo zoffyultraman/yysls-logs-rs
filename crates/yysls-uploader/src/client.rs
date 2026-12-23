@@ -482,6 +482,7 @@ impl UploadClient {
             });
         };
 
+        let cleanup_job_id = job.id.clone();
         let result: Result<UploadReceipt> = (|| {
             if job.status == "uploading" {
                 if chunk_bytes == 0 || chunk_bytes > 8 * 1024 * 1024 {
@@ -700,7 +701,7 @@ impl UploadClient {
         if result.is_err() && self.stop_flag.load(Ordering::Relaxed) {
             if self
                 .request_json(
-                    &format!("/api/imports/{}", job.id),
+                    &format!("/api/imports/{cleanup_job_id}"),
                     reqwest::Method::DELETE,
                     None,
                     None,
