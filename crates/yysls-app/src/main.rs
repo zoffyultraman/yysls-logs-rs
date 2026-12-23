@@ -12,8 +12,8 @@ use crate::logging::{init_logging, log_line};
 use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys, WidgetKind};
 use crate::updater::{
     CURRENT_VERSION, ReleaseUpdateInfo, UpdateUiState, check_latest_release,
-    download_and_stage_update, prompt_update_available_async, show_update_notice_async,
-    spawn_self_replace_and_relaunch,
+    download_and_stage_update, maybe_handle_updater_cli, prompt_update_available_async,
+    show_update_notice_async, spawn_self_replace_and_relaunch,
 };
 use crate::views::overlay_canvas::{OverlayCanvasView, OverlayLayout};
 use crate::views::uploader_window::UploaderWindowView;
@@ -47,6 +47,10 @@ enum UiLoopMsg {
 }
 
 fn main() {
+    if maybe_handle_updater_cli() {
+        return;
+    }
+
     init_logging();
 
     let is_uploader = std::env::args().any(|a| a == "--uploader" || a == "--generate-yylogs");

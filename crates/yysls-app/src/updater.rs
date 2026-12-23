@@ -9,10 +9,12 @@
 //! 1. Query `https://api.github.com/repos/zoffyultraman/yysls-logs-rs/releases/latest`
 //! 2. Compare SemVer `(major, minor, patch)` against `env!("CARGO_PKG_VERSION")`
 //! 3. Stream-download single-layer `yysls-logs-rs-win-x64.zip` and verify `.sha256` digest when present
-//! 4. Extract purely in Rust (with zip-slip protection) into `%TEMP%\yysls-logs-update\stage\`
+//! 4. Extract purely in Rust (with zip-slip protection) into `%TEMP%\yysls-logs-update-<pid>\stage\`
 //! 5. Validate staged `yysls-logs.exe` and `resources/config/rdps-simple-v1.json`
-//! 6. Launch hidden atomic self-replace script (`apply_update.cmd`), gracefully quit, replace files
-//!    (preserving custom `theme.json` & `%APPDATA%\YyslsLogs\*`), and auto-relaunch the new version!
+//! 6. Launch the staged `yysls-logs.exe --apply-update ...` GUI binary directly (zero `cmd.exe`,
+//!    zero `findstr`, zero black console window, native UTF-16 Windows paths), gracefully quit,
+//!    wait on parent PID via Win32 `WaitForSingleObject`, replace files (preserving custom
+//!    `theme.json` & `%APPDATA%\YyslsLogs\*`), relaunch the installed binary, and clean up temp!
 
 use crate::logging::log_line;
 use anyhow::{Context, Result, bail};
@@ -186,7 +188,7 @@ pub fn download_and_stage_update<F>(
 where
     F: FnMut(u8),
 {
-    let work_dir = std::env::temp_dir().join("yysls-logs-update");
+    let work_dir = std::env::temp_dir().join(format!("yysls-logs-update-{}", std::process::id()));
     if work_dir.exists() {
         let _ = fs::remove_dir_all(&work_dir);
     }
@@ -320,67 +322,51 @@ fn locate_staged_root(stage_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Spawn a detached hidden Windows updater script that waits for the current process to exit,
-/// replaces executables and `resources/` (preserving user `theme.json` & `%APPDATA%\YyslsLogs`),
-/// relaunches `yysls-logs.exe`, and cleans up the temp staging directory.
+/// Spawn the newly staged GUI executable (`%TEMP%\yysls-logs-update-<pid>\stage\yysls-logs.exe`)
+/// in `--apply-update` mode so the entire self-replacement runs in pure Rust with native UTF-16
+/// Windows APIs (`WaitForSingleObject` on parent PID, retry-safe file copy, zero `cmd.exe` /
+/// `findstr` pipe hangs, and zero black console windows).
 pub fn spawn_self_replace_and_relaunch(staged_root: &Path) -> Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
         let cur_exe = std::env::current_exe().context("无法获取当前程序路径")?;
         let install_dir = cur_exe
             .parent()
             .context("无法获取当前安装目录")?
             .to_path_buf();
+        let staged_exe = staged_root.join("yysls-logs.exe");
+        if !staged_exe.is_file() {
+            bail!("暂存目录中未找到新版 yysls-logs.exe");
+        }
         let pid = std::process::id();
-        let work_dir = std::env::temp_dir().join("yysls-logs-update");
-        let script_path = work_dir.join("apply_update.cmd");
+        let cleanup_dir = staged_root
+            .ancestors()
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("yysls-logs-update"))
+            })
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| staged_root.parent().unwrap_or(staged_root).to_path_buf());
 
-        let stage_str = staged_root.display().to_string();
-        let dst_str = install_dir.display().to_string();
-        let exe_str = cur_exe.display().to_string();
-        let work_str = work_dir.display().to_string();
-
-        // Use UTF-8 codepage so Chinese install paths and `yylogs上传器.exe` copy cleanly.
-        let script = format!(
-            "@echo off\r\n\
-             chcp 65001 >nul\r\n\
-             setlocal\r\n\
-             set \"PID={pid}\"\r\n\
-             set \"SRC={stage_str}\"\r\n\
-             set \"DST={dst_str}\"\r\n\
-             set \"EXE={exe_str}\"\r\n\
-             set /a TRIES=0\r\n\
-             :waitloop\r\n\
-             tasklist /FI \"PID eq %PID%\" 2>nul | findstr /R /C:\" %PID% \" >nul\r\n\
-             if errorlevel 1 goto do_copy\r\n\
-             set /a TRIES+=1\r\n\
-             if %TRIES% GEQ 20 goto do_copy\r\n\
-             ping -n 2 127.0.0.1 >nul\r\n\
-             goto waitloop\r\n\
-             :do_copy\r\n\
-             copy /Y \"%SRC%\\yysls-logs.exe\" \"%DST%\\yysls-logs.exe\" >nul\r\n\
-             if exist \"%SRC%\\yylogs上传器.exe\" copy /Y \"%SRC%\\yylogs上传器.exe\" \"%DST%\\yylogs上传器.exe\" >nul\r\n\
-             if exist \"%SRC%\\README.md\" copy /Y \"%SRC%\\README.md\" \"%DST%\\README.md\" >nul\r\n\
-             if not exist \"%DST%\\theme.json\" if exist \"%SRC%\\theme.json\" copy /Y \"%SRC%\\theme.json\" \"%DST%\\theme.json\" >nul\r\n\
-             robocopy \"%SRC%\\resources\" \"%DST%\\resources\" /E /NFL /NDL /NJH /NJS /NP >nul\r\n\
-             start \"\" \"%EXE%\"\r\n\
-             ping -n 2 127.0.0.1 >nul\r\n\
-             rmdir /S /Q \"{work_str}\" >nul 2>&1\r\n"
-        );
-        fs::write(&script_path, script.as_bytes()).context("写入热更新脚本失败")?;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new("cmd.exe")
-            .args(["/C", &script_path.display().to_string()])
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        std::process::Command::new(&staged_exe)
+            .arg("--apply-update")
+            .arg("--wait-pid")
+            .arg(pid.to_string())
+            .arg("--source")
+            .arg(staged_root.as_os_str())
+            .arg("--target")
+            .arg(install_dir.as_os_str())
+            .arg("--cleanup")
+            .arg(cleanup_dir.as_os_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
-            .context("启动热更新替换进程失败")?;
+            .context("启动新版热更新进程失败")?;
         log_line(&format!(
-            "Updater: launched self-replace script {}",
-            script_path.display()
+            "Updater: launched pure-Rust GUI helper {}",
+            staged_exe.display()
         ));
         Ok(())
     }
@@ -388,6 +374,235 @@ pub fn spawn_self_replace_and_relaunch(staged_root: &Path) -> Result<()> {
     {
         let _ = staged_root;
         bail!("self-update is only supported on Windows")
+    }
+}
+
+/// Inspect process CLI args before logging or single-instance mutex acquisition:
+/// - `--apply-update`: wait for old process PID to exit, copy staged files into install dir,
+///   relaunch installed `yysls-logs.exe --cleanup-update-dir ...`, and return `true` to exit.
+/// - `--cleanup-update-dir <dir>`: spawn background cleanup thread and return `false` to continue.
+pub fn maybe_handle_updater_cli() -> bool {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+
+    if args.iter().any(|a| a == "--apply-update") {
+        let wait_pid = arg_after(&args, "--wait-pid")
+            .and_then(|v| v.to_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let source = arg_after(&args, "--source").map(PathBuf::from);
+        let target = arg_after(&args, "--target").map(PathBuf::from);
+        let cleanup = arg_after(&args, "--cleanup").map(PathBuf::from);
+
+        if let (Some(src), Some(dst)) = (source, target) {
+            if let Err(e) = apply_update_and_relaunch(wait_pid, &src, &dst, cleanup.as_deref()) {
+                append_helper_log(&dst, &format!("Updater helper FAILED: {e:#}"));
+                show_blocking_error_dialog(
+                    "燕云 Logs · 自动热更新失败",
+                    &format!(
+                        "替换更新文件时发生错误：\n{e:#}\n\n请确认已退出旧版程序，或前往 GitHub Releases 手动解压覆盖。"
+                    ),
+                );
+            }
+        }
+        return true;
+    }
+
+    if let Some(dir) = arg_after(&args, "--cleanup-update-dir").map(PathBuf::from) {
+        let is_safe_temp = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("yysls-logs-update"));
+        if is_safe_temp {
+            std::thread::Builder::new()
+                .name("yysls-update-cleanup".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    for _ in 0..12 {
+                        if !dir.exists() || fs::remove_dir_all(&dir).is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                })
+                .ok();
+        }
+    }
+
+    false
+}
+
+fn arg_after<'a>(args: &'a [std::ffi::OsString], flag: &str) -> Option<&'a std::ffi::OsStr> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_os_str())
+}
+
+fn apply_update_and_relaunch(
+    wait_pid: u32,
+    source: &Path,
+    target: &Path,
+    cleanup: Option<&Path>,
+) -> Result<()> {
+    wait_for_pid_exit(wait_pid, 15_000);
+    apply_staged_files(source, target)?;
+    append_helper_log(
+        target,
+        &format!("Updater helper: applied v{CURRENT_VERSION} cleanly, relaunching..."),
+    );
+
+    let new_exe = target.join("yysls-logs.exe");
+    let mut cmd = std::process::Command::new(&new_exe);
+    cmd.current_dir(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(dir) = cleanup {
+        cmd.arg("--cleanup-update-dir").arg(dir.as_os_str());
+    }
+    cmd.spawn().context("重启新版 yysls-logs.exe 失败")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+        const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !handle.is_null() {
+            let _ = WaitForSingleObject(handle, timeout_ms);
+            CloseHandle(handle);
+        }
+    }
+    // Brief grace window for Windows/Defender to release executable file locks cleanly.
+    std::thread::sleep(Duration::from_millis(250));
+}
+
+#[cfg(not(windows))]
+fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
+
+/// Copy all staged update payload files into `target` with retry resilience while preserving
+/// user-customized `theme.json` and external `%APPDATA%\YyslsLogs\*` data.
+pub fn apply_staged_files(source: &Path, target: &Path) -> Result<()> {
+    fs::create_dir_all(target).context("无法创建目标安装目录")?;
+
+    // Main binary (required; retry up to ~7s for AV/OS file lock release)
+    copy_file_with_retry(
+        &source.join("yysls-logs.exe"),
+        &target.join("yysls-logs.exe"),
+        35,
+        200,
+    )
+    .context("替换 yysls-logs.exe 失败")?;
+
+    // Uploader shim (optional; don't abort whole upgrade if user left uploader open)
+    let src_uploader = source.join("yylogs上传器.exe");
+    if src_uploader.is_file() {
+        if let Err(e) = copy_file_with_retry(
+            &src_uploader,
+            &target.join("yylogs上传器.exe"),
+            6,
+            150,
+        ) {
+            append_helper_log(target, &format!("Updater helper warning (uploader): {e:#}"));
+        }
+    }
+
+    for doc in ["README.md", "LICENSE"] {
+        let src_doc = source.join(doc);
+        if src_doc.is_file() {
+            let _ = copy_file_with_retry(&src_doc, &target.join(doc), 5, 100);
+        }
+    }
+
+    // Preserve user's existing `theme.json`
+    let src_theme = source.join("theme.json");
+    let dst_theme = target.join("theme.json");
+    if src_theme.is_file() && !dst_theme.exists() {
+        let _ = copy_file_with_retry(&src_theme, &dst_theme, 5, 100);
+    }
+
+    // Sync `resources/` tree
+    let src_res = source.join("resources");
+    if src_res.is_dir() {
+        copy_dir_recursive(&src_res, &target.join("resources"))
+            .context("更新 resources 资源目录失败")?;
+    }
+
+    Ok(())
+}
+
+fn copy_file_with_retry(src: &Path, dst: &Path, attempts: u32, delay_ms: u64) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut last_err = None;
+    for attempt in 0..attempts.max(1) {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap().into())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            copy_file_with_retry(&from, &to, 10, 100)?;
+        }
+    }
+    Ok(())
+}
+
+fn append_helper_log(target_dir: &Path, msg: &str) {
+    let path = target_dir.join("yysls-logs.log");
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+fn show_blocking_error_dialog(title_str: &str, body_str: &str) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MB_ICONERROR, MB_OK, MB_TOPMOST, MessageBoxW,
+        };
+        let title: Vec<u16> = title_str
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let body: Vec<u16> = body_str
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_TOPMOST,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title_str, body_str);
     }
 }
 
@@ -533,5 +748,42 @@ mod tests {
         assert_eq!(root, stage);
         assert_eq!(fs::read(root.join("yysls-logs.exe")).unwrap(), b"MZ_FAKE_EXE");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_staged_files_replaces_binaries_and_preserves_user_theme() {
+        let base = std::env::temp_dir().join(format!(
+            "yysls_apply_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let src = base.join("stage");
+        let dst = base.join("install");
+        fs::create_dir_all(src.join("resources/config")).unwrap();
+        fs::create_dir_all(dst.join("resources/config")).unwrap();
+
+        fs::write(src.join("yysls-logs.exe"), b"NEW_EXE_1_0_2").unwrap();
+        fs::write(src.join("yylogs上传器.exe"), b"NEW_SHIM").unwrap();
+        fs::write(src.join("LICENSE"), b"GPL3").unwrap();
+        fs::write(src.join("README.md"), b"NEW_README").unwrap();
+        fs::write(src.join("theme.json"), b"{\"default\":true}").unwrap();
+        fs::write(src.join("resources/config/rdps-simple-v1.json"), b"{\"v\":2}").unwrap();
+
+        fs::write(dst.join("yysls-logs.exe"), b"OLD_EXE_1_0_0").unwrap();
+        fs::write(dst.join("theme.json"), b"{\"custom\":true}").unwrap();
+        fs::write(dst.join("resources/config/rdps-simple-v1.json"), b"{\"v\":1}").unwrap();
+
+        apply_staged_files(&src, &dst).unwrap();
+
+        assert_eq!(fs::read(dst.join("yysls-logs.exe")).unwrap(), b"NEW_EXE_1_0_2");
+        assert_eq!(fs::read(dst.join("yylogs上传器.exe")).unwrap(), b"NEW_SHIM");
+        assert_eq!(fs::read(dst.join("LICENSE")).unwrap(), b"GPL3");
+        assert_eq!(fs::read(dst.join("README.md")).unwrap(), b"NEW_README");
+        assert_eq!(fs::read(dst.join("theme.json")).unwrap(), b"{\"custom\":true}");
+        assert_eq!(
+            fs::read(dst.join("resources/config/rdps-simple-v1.json")).unwrap(),
+            b"{\"v\":2}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
