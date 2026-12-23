@@ -91,8 +91,7 @@ pub fn attach_fullscreen_overlay(
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows_sys::Win32::Graphics::Dwm::{
-            DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         };
         use windows_sys::Win32::UI::Shell::SetWindowSubclass;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -127,14 +126,6 @@ pub fn attach_fullscreen_overlay(
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
                 std::ptr::from_ref(&corner_pref).cast(),
                 std::mem::size_of_val(&corner_pref) as u32,
-            );
-
-            let nc_policy = DWMNCRP_DISABLED;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_NCRENDERING_POLICY as u32,
-                std::ptr::from_ref(&nc_policy).cast(),
-                std::mem::size_of_val(&nc_policy) as u32,
             );
 
             apply_click_through_style(hwnd, initial_locked, initial_mode);

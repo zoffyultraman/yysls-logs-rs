@@ -1969,12 +1969,9 @@ impl Render for OverlayCanvasView {
             .size_full()
             .font_family(font)
             .text_color(self.hud.text_primary)
-            // Completely transparent in combat mode; subtle scrim in config mode to clarify interaction
-            .bg(if locked {
-                rgba(0x0000_0000)
-            } else {
-                rgba(0x0508_0E26)
-            })
+            // Always 100% transparent canvas background in BOTH Combat & Config modes
+            // so the live game remains completely visible behind all 3 panels.
+            .bg(gpui::transparent_black())
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 this.handle_mouse_move(ev, cx);
             }))

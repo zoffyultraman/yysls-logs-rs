@@ -231,11 +231,11 @@ fn main() {
             let screen_w = f32::from(screen_bounds.size.width);
             let screen_h = f32::from(screen_bounds.size.height);
 
-            // Start in Config mode on first launch (no saved layout yet), and directly in
-            // full-screen Combat click-through mode once the user has saved their layout.
-            let (initial_layout, had_saved_layout) =
+            // Always start in Combat Mode (full-screen transparent & click-through) so launching
+            // NEVER blocks the game. Users press `Alt + L` anytime to enter Config Mode.
+            let (initial_layout, _) =
                 OverlayLayout::load_or_default(&data_dir, screen_w, screen_h);
-            let initial_locked = had_saved_layout;
+            let initial_locked = true;
             let initial_mode = ClickThroughMode::LayeredTransparent;
 
             let canvas_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
@@ -264,7 +264,7 @@ fn main() {
                     is_resizable: false,
                     is_minimizable: false,
                     window_background: WindowBackgroundAppearance::Transparent,
-                    window_decorations: Some(WindowDecorations::Client),
+                    window_decorations: Some(WindowDecorations::Server),
                     ..Default::default()
                 },
                 move |window, cx| {
@@ -296,7 +296,9 @@ fn main() {
                         *canvas_handle_win.borrow_mut() = Some(h);
                     }
                     *canvas_view_win.borrow_mut() = Some(view.clone());
-                    cx.new(|cx| Root::new(view, window, cx))
+                    // Override `gpui-component`'s default opaque theme background on `Root`
+                    // so the full-screen DirectComposition canvas stays 100% per-pixel transparent!
+                    cx.new(|cx| Root::new(view, window, cx).bg(gpui::transparent_black()))
                 },
             )
             .detach();
