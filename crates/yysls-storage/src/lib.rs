@@ -8,14 +8,17 @@ mod tests {
     use super::*;
     use crate::battle_selection::{export_filtered_reader_to_package, inspect_reader_battles};
     use crate::preparser::{ActivityLeadInsConfig, build_parsed_package_from_reader};
-    use crate::session_store::{IdentityCache, IdentityRecord, LedgerWriter};
+    use crate::session_store::{
+        IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, normalize_windows_path,
+    };
     use crate::yylogs_pack::{
-        PARSED_META_FILE, PARSED_MODE, SourceReader, UploadFormatLimits, create_upload_package,
-        open_package_index,
+        PARSED_META_FILE, PARSED_MODE, SourceReader, UploadFormatLimits, YylogsPackageBuilder,
+        create_upload_package, open_package_index, scan_jsonl_reader,
     };
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
     use yysls_domain::policy::DomainContext;
@@ -415,6 +418,165 @@ mod tests {
         assert!(cache2.recover(100_000, &[], true));
         assert_eq!(cache2.names["0123456789abcdef"].name, "燕云侠客");
         assert!(cache2.names["0123456789abcdef"].from_identity_cache);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn atomic_write_json_and_ledger_handle_bare_relative_paths() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let bare_json = PathBuf::from(format!(
+            ".yysls_bare_atomic_{}_{nanos}.json",
+            std::process::id()
+        ));
+        let bare_ledger = PathBuf::from(format!(
+            ".yysls_bare_ledger_{}_{nanos}.jsonl",
+            std::process::id()
+        ));
+
+        struct Cleanup(Vec<PathBuf>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let _guard = Cleanup(vec![bare_json.clone(), bare_ledger.clone()]);
+
+        atomic_write_json(&bare_json, &json!({ "v": 1 })).unwrap();
+        atomic_write_json(&bare_json, &json!({ "v": 2 })).unwrap();
+        let read_back: Value = serde_json::from_slice(&fs::read(&bare_json).unwrap()).unwrap();
+        assert_eq!(read_back["v"], 2);
+
+        let mut lw = LedgerWriter::new();
+        lw.append_line(&bare_ledger, r#"{"ok":true}"#).unwrap();
+        lw.close().unwrap();
+        assert_eq!(fs::read_to_string(&bare_ledger).unwrap(), "{\"ok\":true}\n");
+    }
+
+    #[test]
+    fn normalize_windows_path_strips_verbatim_and_unc_prefixes() {
+        assert_eq!(
+            normalize_windows_path(Path::new(r"\\?\C:\Users\test\logs")),
+            PathBuf::from(r"C:\Users\test\logs")
+        );
+        assert_eq!(
+            normalize_windows_path(Path::new(r"\\?\UNC\server\share\logs")),
+            PathBuf::from(r"\\server\share\logs")
+        );
+        assert_eq!(
+            normalize_windows_path(Path::new(r"\\?\unc\server\share\logs")),
+            PathBuf::from(r"\\server\share\logs")
+        );
+        assert_eq!(
+            normalize_windows_path(Path::new(r"\\?\中文目录\logs")),
+            PathBuf::from(r"中文目录\logs")
+        );
+        assert_eq!(
+            normalize_windows_path(Path::new(r"C:\normal\logs")),
+            PathBuf::from(r"C:\normal\logs")
+        );
+    }
+
+    #[test]
+    fn package_guards_duplicates_parsed_meta_raw_battle_bytes_and_line_caps() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let work = temp_test_dir("guards");
+
+        // 1. Duplicate case-insensitive member path rejected
+        let dup_pkg = work.join("dup.yylogs");
+        let mut builder = YylogsPackageBuilder::create(&dup_pkg, None, None, limits.clone()).unwrap();
+        builder
+            .write_member("battles/index.jsonl", |mw| mw.write_line(r#"{"path":"001"}"#))
+            .unwrap();
+        assert!(
+            builder
+                .write_member("BATTLES/INDEX.JSONL", |mw| mw.write_line(r#"{"path":"001"}"#))
+                .is_err()
+        );
+        drop(builder);
+
+        // 2. parsed-v1 package missing parsed/report-meta.json rejected by open_package_index
+        let bad_parsed = work.join("missing_meta.parsed.yylogs");
+        let mut pbuilder =
+            YylogsPackageBuilder::create(&bad_parsed, Some(PARSED_MODE), Some(1), limits.clone())
+                .unwrap();
+        pbuilder
+            .write_member("battles/index.jsonl", |mw| mw.write_line(r#"{"path":"001"}"#))
+            .unwrap();
+        pbuilder.finish(Vec::new()).unwrap();
+        assert!(open_package_index(&bad_parsed, &limits).is_err());
+
+        // 3. Oversized mid-file JSONL line rejected with small cap
+        let mut tiny_limits = limits.clone();
+        tiny_limits.jsonl_line_bytes = 32;
+        let oversized = format!("{{\"msg\":\"{}\"}}\n", "x".repeat(128));
+        let mut w = Vec::new();
+        assert!(
+            scan_jsonl_reader(
+                oversized.as_bytes(),
+                None,
+                true,
+                "test.jsonl",
+                &tiny_limits,
+                &mut w,
+                |_, _| Ok(true),
+            )
+            .is_err()
+        );
+
+        // 4. Duplicate index path deduplicated and battle.json raw byte order preserved
+        let cap = work.join("capture");
+        fs::create_dir_all(cap.join("battles/001")).unwrap();
+        // Deliberately non-alphabetical key order + UTF-8 BOM
+        let raw_battle_body = r#"{"z_first":1,"id":"b1","clock":{"startObservedAt":"2026-12-23T08:00:00.000Z","npcNo":120},"statistics":{"observedAt":"2026-12-23T08:00:10.000Z","timeCostSeconds":10.0,"actors":[]}}"#;
+        let expected_sha = hex::encode(Sha256::digest(raw_battle_body.as_bytes()));
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(raw_battle_body.as_bytes());
+        fs::write(cap.join("battles/001/battle.json"), &with_bom).unwrap();
+        fs::write(
+            cap.join("battles/index.jsonl"),
+            "{\"id\":\"b1\",\"path\":\"001\",\"rev\":1}\n{\"id\":\"b1\",\"path\":\"001\",\"rev\":2}\n",
+        )
+        .unwrap();
+
+        // Destination inside capture dir must be rejected
+        assert!(
+            create_upload_package(
+                &cap,
+                &cap.join("nested/out.yylogs"),
+                true,
+                limits.clone(),
+                |_, _, _| {}
+            )
+            .is_err()
+        );
+
+        let reader = SourceReader::open(&cap, true, limits.clone()).unwrap();
+        let filtered_pkg = work.join("dedup_raw.yylogs");
+        let filt = export_filtered_reader_to_package(
+            &reader,
+            &filtered_pkg,
+            &domain,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(filt.total_fights, 1);
+        assert_eq!(filt.selected_fights, 1);
+
+        let idx = open_package_index(&filtered_pkg, &limits).unwrap();
+        let stored_battle = idx
+            .read_member_bytes("battles/001/battle.json", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&stored_battle)), expected_sha);
 
         let _ = fs::remove_dir_all(&work);
     }

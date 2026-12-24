@@ -40,12 +40,20 @@ pub fn unwrap_datagram<'a>(
         Some(KcpEnvelope::UuIpv4) => true,
         Some(KcpEnvelope::Direct) => false,
         None => {
-            bytes.len() >= 34
+            if bytes.len() >= 34
                 && u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0
-                && !matches!(
+            {
+                if matches!(
                     bytes[4],
                     IKCP_CMD_PUSH | IKCP_CMD_ACK | IKCP_CMD_WASK | IKCP_CMD_WINS
-                )
+                ) {
+                    parse_segments(bytes).is_err() && parse_segments(&bytes[10..]).is_ok()
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
         }
     };
 
@@ -258,6 +266,8 @@ impl KcpStream {
 
         self.gap_since = if self.pending.is_empty() {
             None
+        } else if !emitted.is_empty() {
+            Some(now_ms)
         } else {
             Some(self.gap_since.unwrap_or(now_ms))
         };

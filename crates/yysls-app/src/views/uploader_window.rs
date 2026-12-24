@@ -39,6 +39,7 @@ use yysls_uploader::npcap_setup::{
 
 #[derive(Debug, Clone)]
 struct QueueEntry {
+    id: u64,
     file: PathBuf,
     label: String,
     mode: String,
@@ -58,7 +59,7 @@ enum UploaderEvent {
     Notice(String),
     Error(String),
     BattlesLoaded {
-        session_idx: usize,
+        session_dir: PathBuf,
         battles: Vec<BattleSummary>,
     },
     PackProgress {
@@ -68,13 +69,13 @@ enum UploaderEvent {
     },
     PackFinished(QueueEntry),
     UploadProgress {
-        idx: usize,
+        id: u64,
         stage: String,
         pct: f32,
         speed_bps: f64,
     },
     UploadFinished {
-        idx: usize,
+        id: u64,
         report_url: Option<String>,
         note: Option<String>,
         error: Option<String>,
@@ -113,6 +114,7 @@ pub struct UploaderWindowView {
 
     // Step 3: Upload queue
     queue: Vec<QueueEntry>,
+    next_queue_id: u64,
     upload_busy: bool,
     npcap_busy: bool,
 
@@ -181,6 +183,7 @@ impl UploaderWindowView {
             pack_busy: false,
             pack_progress_text: String::new(),
             queue: Vec::new(),
+            next_queue_id: 1,
             upload_busy: false,
             npcap_busy: false,
             ev_tx,
@@ -219,11 +222,15 @@ impl UploaderWindowView {
                 self.notice = format!("错误：{err}");
             }
             UploaderEvent::BattlesLoaded {
-                session_idx,
+                session_dir,
                 battles,
             } => {
-                self.loading_battles = false;
-                if self.selected_session == Some(session_idx) {
+                let still_selected = self
+                    .selected_session
+                    .and_then(|idx| self.sessions.get(idx))
+                    .is_some_and(|s| s.session_dir == session_dir);
+                if still_selected {
+                    self.loading_battles = false;
                     self.selected_fight_paths =
                         battles.iter().map(|b| b.path.clone()).collect();
                     self.notice = format!("已加载 {} 场战斗记录", battles.len());
@@ -233,31 +240,33 @@ impl UploaderWindowView {
             UploaderEvent::PackProgress { done, total, label } => {
                 self.pack_progress_text = format!("[{done}/{total}] {label}");
             }
-            UploaderEvent::PackFinished(entry) => {
+            UploaderEvent::PackFinished(mut entry) => {
                 self.pack_busy = false;
                 self.pack_progress_text.clear();
                 self.notice = format!("打包完成：{}", entry.label);
+                entry.id = self.next_queue_id;
+                self.next_queue_id = self.next_queue_id.saturating_add(1);
                 self.queue.push(entry);
             }
             UploaderEvent::UploadProgress {
-                idx,
+                id,
                 stage,
                 pct,
                 speed_bps,
             } => {
-                if let Some(item) = self.queue.get_mut(idx) {
+                if let Some(item) = self.queue.iter_mut().find(|q| q.id == id) {
                     item.status = stage;
                     item.progress_pct = pct;
                     item.speed_bps = speed_bps;
                 }
             }
             UploaderEvent::UploadFinished {
-                idx,
+                id,
                 report_url,
                 note,
                 error,
             } => {
-                if let Some(item) = self.queue.get_mut(idx) {
+                if let Some(item) = self.queue.iter_mut().find(|q| q.id == id) {
                     if let Some(err) = error {
                         item.status = "failed".to_string();
                         item.note = Some(err);
@@ -282,8 +291,20 @@ impl UploaderWindowView {
     }
 
     fn refresh_sessions(&mut self) {
+        let prev_dir = self
+            .selected_session
+            .and_then(|idx| self.sessions.get(idx))
+            .map(|s| s.session_dir.clone());
         self.roots = resolve_session_roots(&self.data_dir);
         self.sessions = scan_sessions(&self.roots);
+        self.selected_session = prev_dir.and_then(|dir| {
+            self.sessions.iter().position(|s| s.session_dir == dir)
+        });
+        if self.selected_session.is_none() {
+            self.battles.clear();
+            self.selected_fight_paths.clear();
+            self.loading_battles = false;
+        }
         self.npcap_summary = yysls_capture::probe_npcap().summary_line();
     }
 
@@ -362,6 +383,7 @@ impl UploaderWindowView {
         self.loading_battles = true;
         self.notice = format!("正在扫描会话 {} 的战斗场次…", sess.name);
 
+        let session_dir = sess.session_dir.clone();
         let tx = self.ev_tx.clone();
         std::thread::spawn(move || {
             let res: anyhow::Result<Vec<BattleSummary>> = (|| {
@@ -378,7 +400,7 @@ impl UploaderWindowView {
             match res {
                 Ok(battles) => {
                     let _ = tx.send_blocking(UploaderEvent::BattlesLoaded {
-                        session_idx: idx,
+                        session_dir,
                         battles,
                     });
                 }
@@ -402,6 +424,13 @@ impl UploaderWindowView {
         let Some(sess) = self.sessions.get(sess_idx).cloned() else {
             return;
         };
+        if sess.statistics_only {
+            self.notice =
+                "该会话仅包含恢复统计文件（缺少 battles/index.jsonl 完整录制），无法打包上传"
+                    .to_string();
+            cx.notify();
+            return;
+        }
         let Some(res_dir) = self.resources_dir.clone() else {
             return;
         };
@@ -488,6 +517,7 @@ impl UploaderWindowView {
                 );
 
                 Ok(QueueEntry {
+                    id: 0,
                     label: built
                         .path
                         .file_name()
@@ -528,12 +558,11 @@ impl UploaderWindowView {
             cx.notify();
             return;
         }
-        let jobs: Vec<(usize, PathBuf)> = self
+        let jobs: Vec<(u64, PathBuf)> = self
             .queue
             .iter()
-            .enumerate()
-            .filter(|(_, q)| q.status == "waiting" || q.status == "failed")
-            .map(|(i, q)| (i, q.file.clone()))
+            .filter(|q| q.status == "waiting" || q.status == "failed")
+            .map(|q| (q.id, q.file.clone()))
             .collect();
         if jobs.is_empty() {
             self.notice = "上传队列中没有待上传的文件".to_string();
@@ -549,7 +578,7 @@ impl UploaderWindowView {
         let settings = self.settings.clone();
 
         std::thread::spawn(move || {
-            for (idx, file) in jobs {
+            for (id, file) in jobs {
                 let tx_p = tx.clone();
                 match client.upload_file(&file, move |p| {
                     let pct = if p.total_bytes > 0 {
@@ -558,7 +587,7 @@ impl UploaderWindowView {
                         0.0
                     };
                     let _ = tx_p.send_blocking(UploaderEvent::UploadProgress {
-                        idx,
+                        id,
                         stage: p.stage,
                         pct,
                         speed_bps: p.speed_bps,
@@ -569,7 +598,7 @@ impl UploaderWindowView {
                             &file, false, &data_dir, &roots, &settings,
                         );
                         let _ = tx.send_blocking(UploaderEvent::UploadFinished {
-                            idx,
+                            id,
                             report_url: Some(receipt.url),
                             note: cleanup.note.or(Some(format!("报告 ID: {}", receipt.id))),
                             error: None,
@@ -577,7 +606,7 @@ impl UploaderWindowView {
                     }
                     Err(e) => {
                         let _ = tx.send_blocking(UploaderEvent::UploadFinished {
-                            idx,
+                            id,
                             report_url: None,
                             note: None,
                             error: Some(e.to_string()),
@@ -814,7 +843,10 @@ impl Render for UploaderWindowView {
                                                             .text_size(px(10.5))
                                                             .child(format!(
                                                                 "{} ({})",
-                                                                &task.id[..task.id.len().min(10)],
+                                                                task.id
+                                                                    .chars()
+                                                                    .take(10)
+                                                                    .collect::<String>(),
                                                                 task.status
                                                             ))
                                                             .child(

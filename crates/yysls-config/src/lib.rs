@@ -185,6 +185,9 @@ impl MonitorBuffCatalog {
 
     /// Search by Chinese display name substring OR numeric buff ID prefix.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&FoldedBuffEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let q = query.trim();
         if q.is_empty() {
             return self.entries.iter().take(limit).collect();
@@ -377,6 +380,9 @@ mod tests {
         assert!(!hits.is_empty(), "expected matches for 烁鼓");
         let id_hits = cat.search("10208233", 10);
         assert!(!id_hits.is_empty(), "expected match for 10208233");
+        assert!(cat.search("烁鼓", 0).is_empty());
+        assert!(cat.search("10208233", 0).is_empty());
+        assert!(cat.search("", 0).is_empty());
     }
 
     #[test]

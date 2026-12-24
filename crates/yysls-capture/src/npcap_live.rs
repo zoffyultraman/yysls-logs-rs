@@ -1,7 +1,7 @@
 //! Dynamic `libloading` live packet capture engine over `wpcap.dll` (zero Npcap SDK dependency).
 
 use crate::l2_l4::{ParsedL4Packet, parse_link_layer_packet};
-use crate::probe::locate_wpcap_dll;
+use crate::probe::{load_wpcap_library, locate_wpcap_dll};
 use anyhow::{Context, Result, bail};
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::sync::Arc;
@@ -63,7 +63,7 @@ impl PcapApi {
     fn load() -> Result<Self> {
         let dll = locate_wpcap_dll().context("未找到 Npcap (wpcap.dll)")?;
         unsafe {
-            let lib = libloading::Library::new(&dll)
+            let lib = load_wpcap_library(&dll)
                 .with_context(|| format!("failed to load {}", dll.display()))?;
             let pcap_create = *lib.get(b"pcap_create\0")?;
             let pcap_set_snaplen = *lib.get(b"pcap_set_snaplen\0")?;
@@ -184,8 +184,9 @@ impl LiveCaptureHandle {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let (tx, rx) = async_channel::bounded::<CaptureEvent>(8192);
+        let api_for_thread = Arc::clone(&api);
 
-        let join = std::thread::Builder::new()
+        let join = match std::thread::Builder::new()
             .name("yysls-npcap-rx".to_string())
             .spawn(move || {
                 let handle = handle_addr as PcapHandle;
@@ -194,7 +195,7 @@ impl LiveCaptureHandle {
                 while !stop_clone.load(Ordering::Relaxed) {
                     let mut hdr: *mut PcapPkthdr = std::ptr::null_mut();
                     let mut data: *const c_uchar = std::ptr::null();
-                    let rc = unsafe { (api.pcap_next_ex)(handle, &mut hdr, &mut data) };
+                    let rc = unsafe { (api_for_thread.pcap_next_ex)(handle, &mut hdr, &mut data) };
                     if rc == 1 && !hdr.is_null() && !data.is_null() {
                         frame_no += 1;
                         let (ts_ms, slice) = unsafe {
@@ -214,18 +215,26 @@ impl LiveCaptureHandle {
                     } else if rc == -2 {
                         break;
                     } else {
-                        let msg = unsafe { api.last_err(handle) };
+                        let msg = unsafe { api_for_thread.last_err(handle) };
                         let _ = tx.send_blocking(CaptureEvent::Error(msg));
                         break;
                     }
                 }
 
                 unsafe {
-                    (api.pcap_breakloop)(handle);
-                    (api.pcap_close)(handle);
+                    (api_for_thread.pcap_breakloop)(handle);
+                    (api_for_thread.pcap_close)(handle);
                 }
                 let _ = tx.send_blocking(CaptureEvent::Closed);
-            })?;
+            }) {
+            Ok(j) => j,
+            Err(e) => {
+                unsafe {
+                    (api.pcap_close)(handle_addr as PcapHandle);
+                }
+                return Err(e.into());
+            }
+        };
 
         Ok(Self {
             stop_flag,

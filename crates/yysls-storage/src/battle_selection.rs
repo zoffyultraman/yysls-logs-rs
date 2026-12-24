@@ -4,9 +4,9 @@
 
 use crate::yylogs_pack::{
     PARSED_META_FILE, PARSED_MODE, PackageBuildResult, RecoveryWarning, SIDECARS, SourceReader,
-    YylogsPackageBuilder, is_valid_battle_key, scan_jsonl_reader,
+    YylogsPackageBuilder, is_valid_battle_key, scan_jsonl_reader, strip_utf8_bom,
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -23,6 +23,18 @@ pub fn parse_iso_ms(iso: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(iso)
         .ok()
         .map(|dt| dt.timestamp_millis())
+}
+
+fn duration_sec_to_ms_saturated(dur_sec: f64) -> Option<i64> {
+    if !dur_sec.is_finite() || dur_sec < 0.0 {
+        return None;
+    }
+    let ms = (dur_sec * 1000.0).round();
+    if !ms.is_finite() || ms >= i64::MAX as f64 {
+        Some(i64::MAX)
+    } else {
+        Some(ms as i64)
+    }
 }
 
 pub fn format_local_clock(ms: i64) -> String {
@@ -371,10 +383,15 @@ pub fn summarize_battle(
         .and_then(|v| v.as_f64())
         .filter(|&s| s.is_finite() && s > 0.0);
     let reception_sec = match (start_ms, end_ms) {
-        (Some(s), Some(e)) if e >= s => (e - s) as f64 / 1000.0,
+        (Some(s), Some(e)) if e >= s => e.saturating_sub(s) as f64 / 1000.0,
         _ => 0.0,
     };
-    let duration_sec = server_sec.unwrap_or(reception_sec).max(0.0).round() as u64;
+    let raw_dur = server_sec.unwrap_or(reception_sec);
+    let duration_sec = if raw_dur.is_finite() && raw_dur > 0.0 {
+        raw_dur.round().clamp(0.0, u64::MAX as f64) as u64
+    } else {
+        0
+    };
     let players = battle
         .pointer("/statistics/actors")
         .and_then(|v| v.as_array())
@@ -436,15 +453,27 @@ pub fn inspect_reader_battles(
                             .and_then(|v| v.as_str())
                     })
                     .map(|s| s.to_string());
-                let server_sec = f.get("serverDurationSec").and_then(|v| v.as_f64());
+                let server_sec = f
+                    .get("serverDurationSec")
+                    .and_then(|v| v.as_f64())
+                    .filter(|&s| s.is_finite() && s > 0.0);
                 let fallback_sec = match (
-                    f.get("startTime").and_then(|v| v.as_f64()),
-                    f.get("endTime").and_then(|v| v.as_f64()),
+                    f.get("startTime")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite()),
+                    f.get("endTime")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite()),
                 ) {
-                    (Some(s), Some(e)) => (e - s) / 1000.0,
+                    (Some(s), Some(e)) if e >= s => (e - s) / 1000.0,
                     _ => 0.0,
                 };
-                let duration_sec = server_sec.unwrap_or(fallback_sec).max(0.0).round() as u64;
+                let raw_dur = server_sec.unwrap_or(fallback_sec);
+                let duration_sec = if raw_dur.is_finite() && raw_dur > 0.0 {
+                    raw_dur.round().clamp(0.0, u64::MAX as f64) as u64
+                } else {
+                    0
+                };
                 let players = match f.get("players") {
                     Some(Value::Array(a)) => a.len(),
                     Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
@@ -514,7 +543,8 @@ pub fn inspect_reader_battles(
         Ok(true)
     })?;
 
-    let mut loaded = Vec::new();
+    let mut loaded: Vec<LoadedBattle> = Vec::new();
+    let mut path_to_idx: HashMap<String, usize> = HashMap::new();
     for entry in entries {
         let Some(path_key) = entry
             .get("path")
@@ -528,11 +558,18 @@ pub fn inspect_reader_battles(
         }
         if let Some(battle) = reader.read_json(&format!("battles/{path_key}/battle.json"))? {
             if battle.get("clock").is_some() {
-                loaded.push(LoadedBattle {
+                let norm_key = path_key.to_ascii_lowercase();
+                let item = LoadedBattle {
                     entry,
                     path_key,
                     battle,
-                });
+                };
+                if let Some(&prev_idx) = path_to_idx.get(&norm_key) {
+                    loaded[prev_idx] = item;
+                } else {
+                    path_to_idx.insert(norm_key, loaded.len());
+                    loaded.push(item);
+                }
             }
         }
     }
@@ -602,11 +639,12 @@ pub fn inspect_recovered_statistics_battles(
                 .and_then(|v| v.as_str())
                 .and_then(parse_iso_ms)
                 .unwrap_or(0);
-            let tc = first
+            let tc_ms = first
                 .get("timeCostSeconds")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let start_ms = obs_ms - (tc * 1000.0).round() as i64;
+                .and_then(duration_sec_to_ms_saturated)
+                .unwrap_or(0);
+            let start_ms = obs_ms.saturating_sub(tc_ms);
             let start_iso = chrono::DateTime::from_timestamp_millis(start_ms)
                 .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
                 .unwrap_or_default();
@@ -668,7 +706,11 @@ pub fn inspect_recovered_statistics_battles(
                 let same_sid = sid == first.pointer("/source/sessionId").and_then(|v| v.as_str());
                 let same_npc = npc == first.get("npcNo").and_then(|v| v.as_i64());
                 let same_tc = tc == first.get("timeCostSeconds").and_then(|v| v.as_f64());
-                let next_seq = seq == prev.get("sequence").and_then(|v| v.as_i64()).map(|n| n + 1);
+                let next_seq = seq
+                    == prev
+                        .get("sequence")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|n| n.checked_add(1));
                 if !(same_sid && same_npc && same_tc && next_seq) {
                     flush(&mut pending, &mut rows);
                 }
@@ -863,8 +905,14 @@ where
             }
             Ok(true)
         })?;
-        raw_hit_windows.push((start_ms - 10_000, max_end_ms + 5_000));
-        raw_buff_windows.push((start_ms - 65_000, max_end_ms + 5_000));
+        raw_hit_windows.push((
+            start_ms.saturating_sub(10_000),
+            max_end_ms.saturating_add(5_000),
+        ));
+        raw_buff_windows.push((
+            start_ms.saturating_sub(65_000),
+            max_end_ms.saturating_add(5_000),
+        ));
     }
     let hit_windows = merge_intervals(raw_hit_windows);
     let buff_windows = merge_intervals(raw_buff_windows);
@@ -908,8 +956,11 @@ where
             }
             if rel.starts_with("battles/") {
                 if rel.ends_with(".json") {
-                    if let Some(obj) = reader.read_json(rel)? {
-                        mw.write_bytes(serde_json::to_string(&obj)?.as_bytes())?;
+                    if let Some(raw) = reader.read_raw_json_bytes(rel)? {
+                        let stripped = strip_utf8_bom(&raw);
+                        let _: Value = serde_json::from_slice(stripped)
+                            .with_context(|| format!("invalid json in {rel}"))?;
+                        mw.write_bytes(stripped)?;
                     }
                 } else {
                     reader.each_jsonl(rel, None, &mut warnings, |_, text| {
@@ -1157,7 +1208,8 @@ where
                     let keep_by_span = t_ms.is_some_and(|t| match dur {
                         Some(d) if d == -1.0 => true,
                         Some(d) if d.is_finite() && d > 0.0 => {
-                            overlaps_ranges(t, t + (d * 1000.0).round() as i64, &buff_windows)
+                            let dur_ms = duration_sec_to_ms_saturated(d).unwrap_or(0);
+                            overlaps_ranges(t, t.saturating_add(dur_ms), &buff_windows)
                         }
                         _ => false,
                     });

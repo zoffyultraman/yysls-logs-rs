@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use yysls_storage::session_store::atomic_write_json;
+use yysls_storage::session_store::{atomic_write_json, normalize_windows_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploaderSettings {
@@ -88,10 +88,81 @@ struct LineageStore {
 }
 
 fn normalize_key(file: &Path) -> String {
-    fs::canonicalize(file)
-        .unwrap_or_else(|_| file.to_path_buf())
-        .to_string_lossy()
-        .to_ascii_lowercase()
+    let unprefixed = normalize_windows_path(file);
+    let resolved = normalize_windows_path(&fs::canonicalize(&unprefixed).unwrap_or(unprefixed));
+    let s = resolved.to_string_lossy();
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+fn has_parent_dir_component(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn normalized_path_components(p: &Path) -> Vec<String> {
+    let unprefixed = normalize_windows_path(p);
+    let resolved = normalize_windows_path(&fs::canonicalize(&unprefixed).unwrap_or(unprefixed));
+    resolved
+        .components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().to_string();
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s
+            }
+        })
+        .collect()
+}
+
+fn normalized_path_eq(a: &Path, b: &Path) -> bool {
+    let ca = normalized_path_components(a);
+    let cb = normalized_path_components(b);
+    !ca.is_empty() && ca == cb
+}
+
+fn path_starts_with_normalized(child: &Path, parent: &Path) -> bool {
+    let c_parts = normalized_path_components(child);
+    let p_parts = normalized_path_components(parent);
+    !p_parts.is_empty()
+        && c_parts.len() >= p_parts.len()
+        && c_parts[..p_parts.len()] == p_parts[..]
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259; // STATUS_PENDING
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    Path::new("/proc").join(pid.to_string()).exists()
 }
 
 fn mtime_ms(meta: &fs::Metadata) -> i64 {
@@ -122,17 +193,24 @@ pub fn record_package_lineage(
         });
     if store.entries.len() > 500 {
         let remove_count = store.entries.len() - 400;
-        let keys: Vec<String> = store.entries.keys().take(remove_count).cloned().collect();
-        for k in keys {
+        let mut by_age: Vec<(i64, String)> = store
+            .entries
+            .iter()
+            .map(|(k, v)| (v.recorded_at, k.clone()))
+            .collect();
+        by_age.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, k) in by_age.into_iter().take(remove_count) {
             store.entries.remove(&k);
         }
     }
+    let norm_session_dir = normalize_windows_path(session_dir);
+    let norm_original_capture = normalize_windows_path(original_capture);
     store.entries.insert(
         normalize_key(pkg_file),
         PackageLineageEntry {
             session_id: session_id.to_string(),
-            session_dir: session_dir.to_string_lossy().to_string(),
-            original_capture: original_capture.to_string_lossy().to_string(),
+            session_dir: norm_session_dir.to_string_lossy().to_string(),
+            original_capture: norm_original_capture.to_string_lossy().to_string(),
             full_session,
             size: st.len(),
             mtime_ms: mtime_ms(&st),
@@ -140,6 +218,22 @@ pub fn record_package_lineage(
         },
     );
     let _ = atomic_write_json(&path, &store);
+}
+
+fn remove_package_lineage_by_key(data_dir: &Path, key: &str) {
+    let path = data_dir.join("package-lineage.json");
+    let Ok(raw) = fs::read(&path) else {
+        return;
+    };
+    let Ok(mut store) = serde_json::from_slice::<LineageStore>(&raw) else {
+        return;
+    };
+    if store.schema_version != 1 {
+        return;
+    }
+    if store.entries.remove(key).is_some() {
+        let _ = atomic_write_json(&path, &store);
+    }
 }
 
 pub fn lookup_package_lineage(data_dir: &Path, pkg_file: &Path) -> Option<PackageLineageEntry> {
@@ -185,15 +279,33 @@ fn is_session_active(data_dir: &Path, session_dir: &Path, original_capture: &Pat
         return true;
     }
     let svc_path = data_dir.join("service.json");
-    if let Ok(raw) = fs::read(&svc_path) {
-        if let Ok(svc) = serde_json::from_slice::<Value>(&raw) {
-            if let Some(latest) = svc.get("latestPath").and_then(|v| v.as_str()) {
-                let s_low = session_dir.to_string_lossy().to_ascii_lowercase();
-                let l_low = latest.to_ascii_lowercase();
-                if l_low.starts_with(&s_low) {
-                    return true;
-                }
-            }
+    match fs::symlink_metadata(&svc_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true, // fail closed on I/O or permission error
+        Ok(_) => {}
+    }
+    let Ok(raw) = fs::read(&svc_path) else {
+        return true; // fail closed when service.json exists but cannot be read
+    };
+    let Ok(svc) = serde_json::from_slice::<Value>(&raw) else {
+        return true; // fail closed when service.json is corrupt or partially written
+    };
+    if let Some(pid) = svc
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u32::try_from(p).ok())
+    {
+        if !is_process_alive(pid) {
+            return false;
+        }
+    }
+    if let Some(latest) = svc
+        .get("latestPath")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        if path_starts_with_normalized(Path::new(latest), session_dir) {
+            return true;
         }
     }
     false
@@ -216,6 +328,7 @@ pub fn cleanup_after_completed_upload(
         return out;
     }
     let lineage = lookup_package_lineage(data_dir, file);
+    let pkg_key = normalize_key(file);
     let is_yylogs = file
         .extension()
         .and_then(|e| e.to_str())
@@ -226,7 +339,10 @@ pub fn cleanup_after_completed_upload(
     if let Ok(st) = fs::symlink_metadata(file) {
         if st.is_file() && !st.file_type().is_symlink() {
             match fs::remove_file(file) {
-                Ok(()) => out.package_deleted = true,
+                Ok(()) => {
+                    out.package_deleted = true;
+                    remove_package_lineage_by_key(data_dir, &pkg_key);
+                }
                 Err(e) => {
                     out.note = Some(format!("删除本地上传包失败：{e}"));
                     return out;
@@ -241,24 +357,25 @@ pub fn cleanup_after_completed_upload(
                 out.note = Some("已清理上传包；因生成时仅勾选部分场次，保留原始会话".to_string());
                 return out;
             }
-            let sdir = PathBuf::from(&lin.session_dir);
-            let ocap = PathBuf::from(&lin.original_capture);
+            let sdir = normalize_windows_path(Path::new(&lin.session_dir));
+            let ocap = normalize_windows_path(Path::new(&lin.original_capture));
+            if has_parent_dir_component(&sdir) || has_parent_dir_component(&ocap) {
+                out.note = Some("已清理上传包；会话路径包含非法上级目录引用，已跳过清理".to_string());
+                return out;
+            }
             if is_session_active(data_dir, &sdir, &ocap) {
                 out.note =
                     Some("已清理上传包；原始会话仍在采集或未结束，已自动保护".to_string());
                 return out;
             }
-            let valid_root = sdir.parent().is_some_and(|p| {
-                let p_low = p.to_string_lossy().to_ascii_lowercase();
-                roots
-                    .iter()
-                    .any(|r| r.to_string_lossy().to_ascii_lowercase() == p_low)
-            });
+            let valid_root = sdir
+                .parent()
+                .is_some_and(|p| roots.iter().any(|r| normalized_path_eq(p, r)));
             if valid_root
                 && sdir.join("capture").is_dir()
-                && !fs::symlink_metadata(&sdir)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(true)
+                && fs::symlink_metadata(&sdir)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
                 && !has_symlink_inside(&sdir)
             {
                 if fs::remove_dir_all(&sdir).is_ok() {

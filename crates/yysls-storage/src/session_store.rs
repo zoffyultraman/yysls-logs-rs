@@ -7,10 +7,44 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Strip Windows extended-length verbatim path prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``).
+pub fn normalize_windows_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(after_prefix) = s.strip_prefix(r"\\?\") {
+        if after_prefix.len() >= 4
+            && after_prefix.is_char_boundary(4)
+            && after_prefix[..4].eq_ignore_ascii_case(r"UNC\")
+        {
+            PathBuf::from(format!(r"\\{}", &after_prefix[4..]))
+        } else {
+            PathBuf::from(after_prefix)
+        }
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn probe_dir_writable(dir: &Path) -> bool {
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".yylogs-write-probe-{}-{seq}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 pub const IDENTITY_SOURCES: [&str; 5] = [
     "wire.match.players_data.nickname",
@@ -32,17 +66,17 @@ pub fn default_data_dir() -> PathBuf {
 
 /// Default portable combat logs directory right inside the program's directory: `<exe_dir>\logs`.
 /// Automatically created if missing; falls back to `%APPDATA%\YyslsLogs\sessions` only if the
-/// executable folder cannot be resolved or created.
+/// executable folder cannot be resolved, created, or written to.
 pub fn portable_logs_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let logs_dir = dir.join("logs");
-            if fs::create_dir_all(&logs_dir).is_ok() {
+            let logs_dir = normalize_windows_path(&dir.join("logs"));
+            if fs::create_dir_all(&logs_dir).is_ok() && probe_dir_writable(&logs_dir) {
                 return logs_dir;
             }
         }
     }
-    let fallback = default_data_dir().join("sessions");
+    let fallback = normalize_windows_path(&default_data_dir().join("sessions"));
     let _ = fs::create_dir_all(&fallback);
     fallback
 }
@@ -53,13 +87,19 @@ pub fn portable_logs_dir() -> PathBuf {
 ///    (deduplicated so older recordings remain discoverable in the Uploader Workbench).
 pub fn resolve_session_roots(data_dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
     let mut push_unique = |p: PathBuf| {
-        let key = p.to_string_lossy().to_ascii_lowercase();
-        if !out
-            .iter()
-            .any(|existing| existing.to_string_lossy().to_ascii_lowercase() == key)
-        {
-            out.push(p);
+        let norm = normalize_windows_path(&p);
+        let canon = normalize_windows_path(
+            &fs::canonicalize(&norm).unwrap_or_else(|_| norm.clone()),
+        );
+        let key = canon
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if !seen_keys.iter().any(|existing| existing == &key) {
+            seen_keys.push(key);
+            out.push(norm);
         }
     };
 
@@ -113,7 +153,9 @@ pub fn select_capture_location(data_dir: &Path, folder: &Path) -> Result<PathBuf
     }
     let _ = fs::remove_file(&probe);
 
-    let selected = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let norm_folder = normalize_windows_path(folder);
+    let selected =
+        normalize_windows_path(&fs::canonicalize(&norm_folder).unwrap_or(norm_folder));
     let loc_file = data_dir.join("capture-location.json");
     let previous = match load_capture_locations(data_dir) {
         Ok(list) => list,
@@ -130,7 +172,8 @@ pub fn select_capture_location(data_dir: &Path, folder: &Path) -> Result<PathBuf
     let sel_lower = selected.to_string_lossy().to_ascii_lowercase();
     let mut roots = vec![selected.to_string_lossy().to_string()];
     for item in previous {
-        let s = item.to_string_lossy().to_string();
+        let norm = normalize_windows_path(&item);
+        let s = norm.to_string_lossy().to_string();
         if s.to_ascii_lowercase() != sel_lower {
             roots.push(s);
         }
@@ -444,7 +487,7 @@ impl IdentityCache {
         if valid_rows.len() > 10_000 {
             valid_rows = valid_rows.split_off(valid_rows.len() - 10_000);
         }
-        if let Some(parent) = version_file.parent() {
+        if let Some(parent) = version_file.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         atomic_write_json(
@@ -457,28 +500,64 @@ impl IdentityCache {
     }
 }
 
-/// Atomic JSON writer using sibling temp file + rename.
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Atomic JSON writer using unique sibling temp file + non-destructive rename with Windows retry.
 pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = path.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os: OsString = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     let bytes = serde_json::to_vec(value)?;
+    let mut guard = TempFileGuard::new(tmp.clone());
     {
-        let mut f = File::create(&tmp)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_data().ok();
     }
-    if fs::rename(&tmp, path).is_err() {
-        // Windows fallback when destination already exists
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path)?;
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => {
+                guard.disarm();
+                return Ok(());
+            }
+            Err(e) => {
+                let retryable = matches!(e.kind(), std::io::ErrorKind::PermissionDenied)
+                    || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                last_err = Some(e);
+                if !retryable || attempt == 7 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
-    Ok(())
+    Err(last_err.unwrap().into())
 }
 
 /// Buffered multi-file JSONL append writer (64 KiB buffer per file, matching `ledger-writer.cjs`).
@@ -501,7 +580,7 @@ impl LedgerWriter {
 
     pub fn append_line(&mut self, path: &Path, line: &str) -> Result<()> {
         if !self.files.contains_key(path) {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
             let f = OpenOptions::new().create(true).append(true).open(path)?;
@@ -522,16 +601,24 @@ impl LedgerWriter {
     }
 
     pub fn flush(&mut self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
         for w in self.files.values_mut() {
-            w.flush()?;
+            if let Err(e) = w.flush() {
+                if first_err.is_none() {
+                    first_err = Some(e.into());
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub fn close(&mut self) -> Result<()> {
-        self.flush()?;
+        let res = self.flush();
         self.files.clear();
-        Ok(())
+        res
     }
 }
 

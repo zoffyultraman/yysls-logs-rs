@@ -89,20 +89,13 @@ impl OrderedCipher {
         mut packet: TcpPacket,
         now_ms: i64,
     ) -> Result<(Vec<DecryptedChunk>, Vec<TcpGapEvent>)> {
-        if let Some(next) = self.next {
-            let mut seq = packet.seq as i128;
-            let next_i = next as i128;
-            while seq < next_i - 0x8000_0000i128 {
-                seq += 0x1_0000_0000i128;
-            }
-            while seq > next_i + 0x8000_0000i128 {
-                seq -= 0x1_0000_0000i128;
-            }
-            if seq < 0 {
-                bail!("wrapped TCP sequence became negative");
-            }
-            packet.seq = seq as u64;
+        let reference = self.next.unwrap_or(self.origin);
+        let delta = (packet.seq as u32).wrapping_sub(reference as u32) as i32 as i128;
+        let unwrapped = (reference as i128) + delta;
+        if unwrapped < 0 {
+            bail!("wrapped TCP sequence became negative");
         }
+        packet.seq = unwrapped as u64;
         if packet.seq < self.origin {
             bail!(
                 "TCP sequence {} precedes session cipher origin {}",
@@ -225,6 +218,7 @@ impl OrderedCipher {
             }
 
             let plain = self.rc4.crypt(add);
+            self.next = Some(next);
             out.push(DecryptedChunk {
                 plain,
                 seq: start_seq,

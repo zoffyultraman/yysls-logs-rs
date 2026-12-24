@@ -302,7 +302,10 @@ pub fn open_package_index(file: &Path, limits: &UploadFormatLimits) -> Result<Yy
     if total_raw > limits.expanded_package_bytes {
         bail!("压缩包解压总大小超出上限");
     }
-    if !by_path.contains_key("battles/index.jsonl") || cursor != file_size {
+    if !by_path.contains_key("battles/index.jsonl")
+        || (is_parsed && !by_path.contains_key(PARSED_META_FILE))
+        || cursor != file_size
+    {
         bail!("压缩包不完整");
     }
 
@@ -317,6 +320,41 @@ pub fn open_package_index(file: &Path, limits: &UploadFormatLimits) -> Result<Yy
     })
 }
 
+struct BoundedMemberReader<R> {
+    inner: R,
+    max_bytes: u64,
+    read_so_far: u64,
+    rel: String,
+}
+
+impl<R: Read> Read for BoundedMemberReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining_plus_one = self
+            .max_bytes
+            .saturating_add(1)
+            .saturating_sub(self.read_so_far);
+        if remaining_plus_one == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("成员解压超出声明大小: {}", self.rel),
+            ));
+        }
+        let to_read = (buf.len() as u64).min(remaining_plus_one) as usize;
+        let n = self.inner.read(&mut buf[..to_read])?;
+        self.read_so_far = self.read_so_far.saturating_add(n as u64);
+        if self.read_so_far > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("成员解压超出声明大小: {}", self.rel),
+            ));
+        }
+        Ok(n)
+    }
+}
+
 impl YylogsPackageIndex {
     pub fn read_member_bytes(&self, rel: &str, verify_sha256: bool) -> Result<Option<Vec<u8>>> {
         let Some(indexed) = self.by_path.get(rel) else {
@@ -326,7 +364,7 @@ impl YylogsPackageIndex {
         f.seek(SeekFrom::Start(indexed.offset))?;
         let limited = f.take(indexed.entry.size);
         let mut decoder = GzDecoder::new(limited);
-        let max_out = indexed.entry.raw_size.max(1024);
+        let max_out = indexed.entry.raw_size;
         let mut out = Vec::with_capacity(indexed.entry.raw_size.min(4 * 1024 * 1024) as usize);
         let mut chunk = [0u8; 32 * 1024];
         loop {
@@ -334,7 +372,7 @@ impl YylogsPackageIndex {
             if n == 0 {
                 break;
             }
-            if (out.len() + n) as u64 > max_out {
+            if (out.len() as u64).saturating_add(n as u64) > max_out {
                 bail!("成员解压超出声明大小: {rel}");
             }
             out.extend_from_slice(&chunk[..n]);
@@ -362,7 +400,13 @@ impl YylogsPackageIndex {
         let mut f = File::open(&self.file)?;
         f.seek(SeekFrom::Start(indexed.offset))?;
         let limited = f.take(indexed.entry.size);
-        Ok(Some(Box::new(GzDecoder::new(limited))))
+        let bounded = BoundedMemberReader {
+            inner: GzDecoder::new(limited),
+            max_bytes: indexed.entry.raw_size,
+            read_so_far: 0,
+            rel: rel.to_string(),
+        };
+        Ok(Some(Box::new(bounded)))
     }
 
     pub fn assert_unchanged(&self) -> Result<()> {
@@ -397,6 +441,24 @@ pub fn max_jsonl_line_bytes(file_label: &str, limits: &UploadFormatLimits) -> us
     }
 }
 
+fn drain_until_newline_or_eof<R: BufRead>(br: &mut R) -> Result<(bool, usize)> {
+    let mut extra = 0usize;
+    loop {
+        let chunk = br.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok((false, extra));
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let consume = pos + 1;
+            br.consume(consume);
+            return Ok((true, extra.saturating_add(consume)));
+        }
+        let len = chunk.len();
+        br.consume(len);
+        extra = extra.saturating_add(len);
+    }
+}
+
 /// Streaming JSONL scanner matching `scanJsonlStream` in `battle-selection.cjs`.
 pub fn scan_jsonl_reader<R, F>(
     reader: R,
@@ -412,17 +474,31 @@ where
     F: FnMut(Value, &str) -> Result<bool>,
 {
     let max_line = max_jsonl_line_bytes(file_label, limits);
+    let cap = (max_line as u64).saturating_add(2);
     let needle = raw_includes.map(|s| s.as_bytes());
     let mut br = BufReader::with_capacity(64 * 1024, reader);
     let mut buf = Vec::with_capacity(4096);
 
     loop {
         buf.clear();
-        let n = br.read_until(b'\n', &mut buf)?;
+        let n = (&mut br).take(cap).read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
         let has_newline = buf.last() == Some(&b'\n');
+        if !has_newline && (buf.len() as u64) == cap {
+            if recover_tail {
+                let (found_nl, extra) = drain_until_newline_or_eof(&mut br)?;
+                if !found_nl {
+                    warnings.push(RecoveryWarning {
+                        file: file_label.to_string(),
+                        discarded_incomplete_tail_bytes: buf.len().saturating_add(extra),
+                    });
+                    break;
+                }
+            }
+            bail!("日志单行过大：{file_label}");
+        }
         let is_tail = !has_newline;
         let raw_len = buf.len();
 
@@ -608,51 +684,73 @@ impl SourceReader {
         }
     }
 
-    pub fn read_json(&self, rel: &str) -> Result<Option<Value>> {
+    pub fn read_raw_json_bytes(&self, rel: &str) -> Result<Option<Vec<u8>>> {
         match self {
-            Self::Package { index, .. } => {
-                let Some(raw) = index.read_member_bytes(rel, false)? else {
-                    return Ok(None);
-                };
-                let parsed: Value = serde_json::from_slice(strip_utf8_bom(&raw))
-                    .with_context(|| format!("invalid json in package member {rel}"))?;
-                Ok(Some(parsed))
-            }
+            Self::Package { index, .. } => index.read_member_bytes(rel, false),
             Self::CaptureDir { limits, .. } => {
                 let Some((full, is_gz)) = self.resolve_capture_file(rel) else {
                     return Ok(None);
                 };
                 self.pin_stat(&full)?;
+                let cap = limits.json_bytes.saturating_add(1);
                 let raw = if is_gz {
                     let f = File::open(&full)?;
                     let mut dec = GzDecoder::new(f);
                     let mut out = Vec::new();
-                    dec.take(limits.json_bytes + 1).read_to_end(&mut out)?;
+                    dec.take(cap).read_to_end(&mut out)?;
                     out
                 } else {
-                    fs::read(&full)?
+                    let meta = fs::metadata(&full)?;
+                    if meta.len() > limits.json_bytes {
+                        bail!("JSON文件过大：{rel}");
+                    }
+                    let f = File::open(&full)?;
+                    let mut out = Vec::new();
+                    f.take(cap).read_to_end(&mut out)?;
+                    out
                 };
                 if raw.len() as u64 > limits.json_bytes {
                     bail!("JSON文件过大：{rel}");
                 }
-                let parsed: Value = serde_json::from_slice(strip_utf8_bom(&raw))
-                    .with_context(|| format!("元数据不完整：{rel}"))?;
-                Ok(Some(parsed))
+                Ok(Some(raw))
             }
         }
+    }
+
+    pub fn read_json(&self, rel: &str) -> Result<Option<Value>> {
+        let Some(raw) = self.read_raw_json_bytes(rel)? else {
+            return Ok(None);
+        };
+        let ctx = if self.is_package() {
+            format!("invalid json in package member {rel}")
+        } else {
+            format!("元数据不完整：{rel}")
+        };
+        let parsed: Value = serde_json::from_slice(strip_utf8_bom(&raw)).with_context(|| ctx)?;
+        Ok(Some(parsed))
     }
 
     pub fn open_stream(&self, rel: &str) -> Result<Option<(Box<dyn Read>, bool)>> {
         match self {
             Self::Package { index, .. } => Ok(index.open_member_reader(rel)?.map(|r| (r, false))),
-            Self::CaptureDir { recover_tail, .. } => {
+            Self::CaptureDir {
+                recover_tail,
+                limits,
+                ..
+            } => {
                 let Some((full, is_gz)) = self.resolve_capture_file(rel) else {
                     return Ok(None);
                 };
                 self.pin_stat(&full)?;
                 let f = File::open(&full)?;
                 if is_gz {
-                    Ok(Some((Box::new(GzDecoder::new(f)), false)))
+                    let bounded = BoundedMemberReader {
+                        inner: GzDecoder::new(f),
+                        max_bytes: limits.expanded_file_bytes,
+                        read_so_far: 0,
+                        rel: rel.to_string(),
+                    };
+                    Ok(Some((Box::new(bounded), false)))
                 } else {
                     Ok(Some((Box::new(f), *recover_tail)))
                 }
@@ -728,6 +826,7 @@ pub struct YylogsPackageBuilder {
     work_dir: PathBuf,
     payload_path: PathBuf,
     manifest: PackageManifest,
+    seen_lower: BTreeSet<String>,
     limits: UploadFormatLimits,
     total_raw_bytes: u64,
 }
@@ -766,17 +865,16 @@ impl YylogsPackageBuilder {
         if destination.exists() {
             bail!("Destination already exists: {}", destination.display());
         }
-        if let Some(parent) = destination.parent() {
+        if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let work_dir = destination.with_extension(format!(
-            "work-{}-{nanos}",
-            std::process::id()
-        ));
+        let mut work_os = destination.as_os_str().to_os_string();
+        work_os.push(format!(".work-{}-{nanos}", std::process::id()));
+        let work_dir = PathBuf::from(work_os);
         fs::create_dir_all(&work_dir)?;
         let payload_path = work_dir.join("payload");
         File::create(&payload_path)?;
@@ -792,6 +890,7 @@ impl YylogsPackageBuilder {
                 parser_version,
                 files: Vec::new(),
             },
+            seen_lower: BTreeSet::new(),
             limits,
             total_raw_bytes: 0,
         })
@@ -801,6 +900,10 @@ impl YylogsPackageBuilder {
     where
         F: FnOnce(&mut MemberStreamWriter<'_>) -> Result<()>,
     {
+        let lower = rel_path.to_ascii_lowercase();
+        if self.seen_lower.contains(&lower) {
+            bail!("重复的上传包成员路径: {rel_path}");
+        }
         if self.manifest.files.len() >= self.limits.file_count {
             bail!("分析文件数量超过上传包上限。");
         }
@@ -851,6 +954,7 @@ impl YylogsPackageBuilder {
             std::io::copy(&mut src, &mut dst)?;
         }
         fs::remove_file(&member_path)?;
+        self.seen_lower.insert(lower);
         self.manifest.files.push(entry.clone());
         Ok(entry)
     }
@@ -907,6 +1011,73 @@ impl Drop for YylogsPackageBuilder {
     }
 }
 
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_path_via_existing_ancestor(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let cleaned = lexical_clean(&abs);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = cleaned.as_path();
+    loop {
+        if cur.exists() {
+            let mut resolved = crate::session_store::normalize_windows_path(
+                &fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf()),
+            );
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return crate::session_store::normalize_windows_path(&resolved);
+        }
+        let Some(name) = cur.file_name() else {
+            return crate::session_store::normalize_windows_path(&cleaned);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return crate::session_store::normalize_windows_path(&cleaned);
+        };
+        cur = parent;
+    }
+}
+
+fn path_is_same_or_inside(candidate: &Path, base: &Path) -> bool {
+    let to_comps = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy().to_string();
+                if cfg!(windows) {
+                    s.to_ascii_lowercase()
+                } else {
+                    s
+                }
+            })
+            .collect()
+    };
+    let cand_comps = to_comps(candidate);
+    let base_comps = to_comps(base);
+    !base_comps.is_empty()
+        && cand_comps.len() >= base_comps.len()
+        && cand_comps[..base_comps.len()] == base_comps[..]
+}
+
 /// Full-capture raw `.yylogs` packer (1:1 port of `upload-package.cjs`).
 pub fn create_upload_package<F>(
     capture_dir: &Path,
@@ -918,8 +1089,14 @@ pub fn create_upload_package<F>(
 where
     F: FnMut(usize, usize, &str),
 {
-    let capture = fs::canonicalize(capture_dir).unwrap_or_else(|_| capture_dir.to_path_buf());
-    if destination == capture || destination.starts_with(&capture) {
+    let norm_capture = crate::session_store::normalize_windows_path(capture_dir);
+    let capture = crate::session_store::normalize_windows_path(
+        &fs::canonicalize(&norm_capture).unwrap_or(norm_capture),
+    );
+    let resolved_dest = resolve_path_via_existing_ancestor(
+        &crate::session_store::normalize_windows_path(destination),
+    );
+    if path_is_same_or_inside(&resolved_dest, &capture) {
         bail!("Package must be outside capture");
     }
     if destination.exists() {
@@ -956,7 +1133,10 @@ where
         let mut input_bytes = 0u64;
         builder.write_member(rel, |mw| {
             if recover_tail && rel.ends_with(".json") {
-                let raw = fs::read(full_path)?;
+                let mut raw = Vec::new();
+                File::open(full_path)?
+                    .take(limits.json_bytes.saturating_add(1))
+                    .read_to_end(&mut raw)?;
                 input_bytes = raw.len() as u64;
                 if input_bytes > limits.json_bytes {
                     bail!("JSON文件过大：{rel}");
@@ -969,16 +1149,33 @@ where
                 let mut br = BufReader::with_capacity(64 * 1024, f);
                 let mut line = Vec::with_capacity(4096);
                 let max_line = limits.jsonl_line_bytes as usize;
+                let cap = (max_line as u64).saturating_add(2);
                 loop {
                     line.clear();
-                    let n = br.read_until(b'\n', &mut line)?;
+                    let n = (&mut br).take(cap).read_until(b'\n', &mut line)?;
                     if n == 0 {
                         break;
                     }
                     input_bytes += n as u64;
                     let has_nl = line.last() == Some(&b'\n');
+                    if !has_nl && (line.len() as u64) == cap {
+                        let (found_nl, extra) = drain_until_newline_or_eof(&mut br)?;
+                        input_bytes += extra as u64;
+                        if !found_nl {
+                            warnings.push(RecoveryWarning {
+                                file: rel.clone(),
+                                discarded_incomplete_tail_bytes: line.len().saturating_add(extra),
+                            });
+                            break;
+                        }
+                        bail!("日志单行过大：{rel}");
+                    }
                     let body = if has_nl {
-                        &line[..line.len() - 1]
+                        let mut b = &line[..line.len() - 1];
+                        if b.ends_with(b"\r") {
+                            b = &b[..b.len() - 1];
+                        }
+                        b
                     } else {
                         &line[..]
                     };

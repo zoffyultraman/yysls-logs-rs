@@ -3291,10 +3291,15 @@ fn hud_pill_scaled(
 }
 
 fn format_duration(secs: f64) -> String {
-    let total = secs.max(0.0);
-    let mins = (total / 60.0).floor() as u64;
-    let rem = total - (mins as f64) * 60.0;
-    format!("{mins:02}:{rem:04.1}")
+    let clean = if secs.is_finite() {
+        secs.max(0.0)
+    } else {
+        0.0
+    };
+    let tenths = (clean * 10.0).round() as u64;
+    let mins = tenths / 600;
+    let rem = tenths % 600;
+    format!("{mins:02}:{:02}.{}", rem / 10, rem % 10)
 }
 
 fn format_compact(val: f64) -> String {
@@ -3915,6 +3920,16 @@ mod tests {
             format_qi_cells(Some(1_000.0), Some(100.0), false),
             ("1000".to_string(), "---".to_string())
         );
+    }
+
+    #[test]
+    fn format_duration_rounds_tenths_before_splitting_minutes() {
+        assert_eq!(format_duration(0.0), "00:00.0");
+        assert_eq!(format_duration(-3.5), "00:00.0");
+        assert_eq!(format_duration(59.94), "00:59.9");
+        assert_eq!(format_duration(59.96), "01:00.0");
+        assert_eq!(format_duration(119.99), "02:00.0");
+        assert_eq!(format_duration(165.3), "02:45.3");
     }
 
     #[test]

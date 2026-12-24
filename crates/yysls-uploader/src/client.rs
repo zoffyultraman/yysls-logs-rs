@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use yysls_storage::session_store::atomic_write_json;
 use yysls_storage::yylogs_pack::{
@@ -163,6 +163,31 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadPhase {
+    Idle,
+    Uploading,
+    Committing,
+}
+
+struct UploadControl {
+    phase: UploadPhase,
+    poll_done: bool,
+}
+
+pub(crate) fn percent_encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// Thread-safe resumable uploader client targeting `https://yylogs.dreemurr.net`.
 pub struct UploadClient {
     origin: String,
@@ -170,7 +195,8 @@ pub struct UploadClient {
     http: Client,
     auth: Mutex<SessionAuth>,
     stop_flag: Arc<AtomicBool>,
-    committing_flag: Arc<AtomicBool>,
+    control: Mutex<UploadControl>,
+    control_cvar: Condvar,
     limits: UploadFormatLimits,
 }
 
@@ -199,7 +225,11 @@ impl UploadClient {
                 user: None,
             }),
             stop_flag: Arc::new(AtomicBool::new(false)),
-            committing_flag: Arc::new(AtomicBool::new(false)),
+            control: Mutex::new(UploadControl {
+                phase: UploadPhase::Idle,
+                poll_done: true,
+            }),
+            control_cvar: Condvar::new(),
             limits,
         })
     }
@@ -209,8 +239,10 @@ impl UploadClient {
     }
 
     pub fn stop(&self) {
-        if !self.committing_flag.load(Ordering::SeqCst) {
+        let ctrl = self.control.lock().unwrap();
+        if ctrl.phase != UploadPhase::Committing {
             self.stop_flag.store(true, Ordering::SeqCst);
+            self.control_cvar.notify_all();
         }
     }
 
@@ -369,7 +401,7 @@ impl UploadClient {
             bail!("服务器正在分析，请等待完成");
         }
         self.request_json(
-            &format!("/api/imports/{id}"),
+            &format!("/api/imports/{}", percent_encode_uri_component(id)),
             reqwest::Method::DELETE,
             None,
             None,
@@ -400,8 +432,12 @@ impl UploadClient {
         let Some(user) = self.current_user() else {
             bail!("请先登录");
         };
-        self.stop_flag.store(false, Ordering::SeqCst);
-        self.committing_flag.store(false, Ordering::SeqCst);
+        {
+            let mut ctrl = self.control.lock().unwrap();
+            ctrl.phase = UploadPhase::Uploading;
+            ctrl.poll_done = false;
+            self.stop_flag.store(false, Ordering::SeqCst);
+        }
 
         let pack = inspect_upload_package(file, &self.limits)?;
         let mut state = self.load_state();
@@ -411,7 +447,7 @@ impl UploadClient {
         let mut job: Option<RemoteUploadTask> = None;
         if let Some(prev_id) = state.get(&state_key) {
             match self.request_json(
-                &format!("/api/imports/{prev_id}"),
+                &format!("/api/imports/{}", percent_encode_uri_component(prev_id)),
                 reqwest::Method::GET,
                 None,
                 None,
@@ -483,7 +519,9 @@ impl UploadClient {
         };
 
         let cleanup_job_id = job.id.clone();
+        let mut committed = false;
         let result: Result<UploadReceipt> = (|| {
+            let job_id_enc = percent_encode_uri_component(&job.id);
             if job.status == "uploading" {
                 if chunk_bytes == 0 || chunk_bytes > 8 * 1024 * 1024 {
                     bail!("服务器分块设置无效");
@@ -491,25 +529,36 @@ impl UploadClient {
                 let total_chunks = pack.payload_bytes.div_ceil(chunk_bytes) as usize;
                 let cursor = AtomicUsize::new(0);
                 let failure: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-                let poll_done = AtomicBool::new(false);
+                {
+                    let mut ctrl = self.control.lock().unwrap();
+                    ctrl.poll_done = false;
+                }
 
                 emit("uploading", None);
 
                 std::thread::scope(|s| {
-                    // Background 3s ACK poller
-                    let job_id_poll = job.id.clone();
+                    // Background 3s ACK poller woken immediately via Condvar when workers finish or stop triggers
+                    let job_id_poll = job_id_enc.clone();
                     let recv_poll = Arc::clone(&received);
                     let emit_ref = &emit;
-                    let poll_done_ref = &poll_done;
-                    s.spawn(move || {
-                        while !poll_done_ref.load(Ordering::Relaxed)
-                            && !self.stop_flag.load(Ordering::Relaxed)
-                        {
-                            std::thread::sleep(Duration::from_millis(DEFAULT_POLL_MS));
-                            if poll_done_ref.load(Ordering::Relaxed)
-                                || self.stop_flag.load(Ordering::Relaxed)
+                    let poller = s.spawn(move || {
+                        loop {
                             {
-                                break;
+                                let guard = self.control.lock().unwrap();
+                                if guard.poll_done || self.stop_flag.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let (guard, _) = self
+                                    .control_cvar
+                                    .wait_timeout_while(
+                                        guard,
+                                        Duration::from_millis(DEFAULT_POLL_MS),
+                                        |c| !c.poll_done && !self.stop_flag.load(Ordering::SeqCst),
+                                    )
+                                    .unwrap();
+                                if guard.poll_done || self.stop_flag.load(Ordering::SeqCst) {
+                                    break;
+                                }
                             }
                             if let Ok(v) = self.request_json(
                                 &format!("/api/imports/{job_id_poll}"),
@@ -537,13 +586,14 @@ impl UploadClient {
                     });
 
                     // 3 concurrent chunk uploader workers
+                    let mut workers = Vec::with_capacity(DEFAULT_CONCURRENCY);
                     for _ in 0..DEFAULT_CONCURRENCY {
-                        let job_id = job.id.clone();
+                        let job_id = job_id_enc.clone();
                         let recv_w = Arc::clone(&received);
                         let cursor_ref = &cursor;
                         let failure_ref = &failure;
                         let emit_ref = &emit;
-                        s.spawn(move || {
+                        workers.push(s.spawn(move || {
                             let Ok(mut fh) = File::open(file) else {
                                 *failure_ref.lock().unwrap() =
                                     Some(anyhow::anyhow!("无法打开上传包文件"));
@@ -630,15 +680,34 @@ impl UploadClient {
                                     return;
                                 }
                             }
-                        });
+                        }));
+                    }
+
+                    // Join all workers INSIDE scope, then signal Condvar so poller exits immediately
+                    let mut worker_panicked = false;
+                    for w in workers {
+                        if w.join().is_err() {
+                            worker_panicked = true;
+                        }
+                    }
+                    {
+                        let mut ctrl = self.control.lock().unwrap();
+                        ctrl.poll_done = true;
+                        self.control_cvar.notify_all();
+                    }
+                    let _ = poller.join();
+                    if worker_panicked {
+                        let mut f = failure.lock().unwrap();
+                        if f.is_none() {
+                            *f = Some(anyhow::anyhow!("上传工作线程异常退出"));
+                        }
                     }
                 });
 
-                poll_done.store(true, Ordering::SeqCst);
                 if let Some(err) = failure.into_inner().unwrap() {
                     return Err(err);
                 }
-                if self.stop_flag.load(Ordering::Relaxed) {
+                if self.stop_flag.load(Ordering::SeqCst) {
                     bail!("已停止上传");
                 }
 
@@ -648,9 +717,16 @@ impl UploadClient {
                     bail!("压缩包发生变化");
                 }
 
-                self.committing_flag.store(true, Ordering::SeqCst);
+                {
+                    let mut ctrl = self.control.lock().unwrap();
+                    if self.stop_flag.load(Ordering::SeqCst) {
+                        bail!("已停止上传");
+                    }
+                    ctrl.phase = UploadPhase::Committing;
+                }
+                committed = true;
                 self.request_json(
-                    &format!("/api/imports/{}/commit", job.id),
+                    &format!("/api/imports/{job_id_enc}/commit"),
                     reqwest::Method::POST,
                     Some(&json!({})),
                     None,
@@ -658,22 +734,24 @@ impl UploadClient {
                 job.status = "committing".to_string();
             }
 
-            self.committing_flag
-                .store(job.status == "committing", Ordering::SeqCst);
-            emit("committing", None);
-
-            while job.status == "committing" {
-                if self.stop_flag.load(Ordering::Relaxed) {
-                    bail!("已停止上传");
+            if job.status == "committing" {
+                {
+                    let mut ctrl = self.control.lock().unwrap();
+                    ctrl.phase = UploadPhase::Committing;
                 }
-                std::thread::sleep(Duration::from_secs(1));
-                let v = self.request_json(
-                    &format!("/api/imports/{}", job.id),
-                    reqwest::Method::GET,
-                    None,
-                    None,
-                )?;
-                job = serde_json::from_value(v)?;
+                committed = true;
+                emit("committing", None);
+
+                while job.status == "committing" {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let v = self.request_json(
+                        &format!("/api/imports/{}", percent_encode_uri_component(&job.id)),
+                        reqwest::Method::GET,
+                        None,
+                        None,
+                    )?;
+                    job = serde_json::from_value(v)?;
+                }
             }
 
             if job.status != "complete" {
@@ -683,13 +761,25 @@ impl UploadClient {
                         .unwrap_or_else(|| "服务器解析失败".to_string())
                 );
             }
+            committed = true;
 
             state.remove(&state_key);
             self.save_state(&state);
-            emit("complete", Some(job.id.clone()));
+            on_progress(UploadProgress {
+                file: file.to_path_buf(),
+                stage: "complete".to_string(),
+                done_bytes: pack.payload_bytes,
+                total_bytes: pack.payload_bytes,
+                speed_bps: 0.0,
+                report_id: Some(job.id.clone()),
+            });
 
             let report_id = job.code.unwrap_or_else(|| job.id.clone());
-            let url = format!("{}/?report={}", self.origin, job.id);
+            let url = format!(
+                "{}/?report={}",
+                self.origin,
+                percent_encode_uri_component(&job.id)
+            );
             Ok(UploadReceipt {
                 id: report_id,
                 url,
@@ -697,11 +787,19 @@ impl UploadClient {
             })
         })();
 
-        self.committing_flag.store(false, Ordering::SeqCst);
-        if result.is_err() && self.stop_flag.load(Ordering::Relaxed) {
+        {
+            let mut ctrl = self.control.lock().unwrap();
+            ctrl.phase = UploadPhase::Idle;
+            ctrl.poll_done = true;
+            self.control_cvar.notify_all();
+        }
+        if result.is_err() && !committed && self.stop_flag.load(Ordering::SeqCst) {
             if self
                 .request_json(
-                    &format!("/api/imports/{cleanup_job_id}"),
+                    &format!(
+                        "/api/imports/{}",
+                        percent_encode_uri_component(&cleanup_job_id)
+                    ),
                     reqwest::Method::DELETE,
                     None,
                     None,

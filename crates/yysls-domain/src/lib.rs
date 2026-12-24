@@ -562,4 +562,340 @@ mod tests {
         let (dur, _) = frozen.duration_seconds(191_000, true);
         assert!((dur.unwrap() - 61.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn boss_qi_tracker_resets_checks_clock_skew_and_tracks_instances() {
+        let mut qi = combat_model::BossQiTracker::default();
+        qi.observe_qi(Some(0.0), Some(true), 10_000);
+        assert!(qi.weak);
+        assert_eq!(qi.remaining_weak_secs(9_500), None);
+        assert_eq!(qi.remaining_weak_secs(10_000), Some((10.0, 0.0)));
+
+        qi.observe_extension_buff_instance("inst_a", 200172, 10);
+        assert_eq!(qi.extension_stacks, 10);
+        assert_eq!(qi.remaining_weak_secs(10_000), Some((12.0, 2.0)));
+
+        // > 1 distinct active extension instance -> ambiguous -> None.
+        qi.observe_extension_buff_instance("inst_b", 200173, 5);
+        assert_eq!(qi.extension_stacks, 0);
+        assert_eq!(qi.remaining_weak_secs(10_000), None);
+
+        qi.remove_extension_buff_instance("inst_a");
+        assert_eq!(qi.extension_stacks, 5);
+        assert_eq!(qi.remaining_weak_secs(10_000), Some((11.0, 1.0)));
+
+        qi.clear_extension_buffs();
+        assert_eq!(qi.extension_stacks, 0);
+        assert_eq!(qi.remaining_weak_secs(10_000), Some((10.0, 0.0)));
+
+        // Legacy forwarding helper still works and clamps to max stacks (10 for 200173).
+        qi.observe_extension_buff(200173, 15);
+        assert_eq!(qi.extension_stacks, 10);
+        assert_eq!(qi.remaining_weak_secs(10_000), Some((12.0, 2.0)));
+
+        // AOI leave (`weak: None`) resets tracker completely.
+        qi.observe_qi(None, None, 11_000);
+        assert!(!qi.weak);
+        assert_eq!(qi.weak_started_ms, None);
+        assert_eq!(qi.extension_stacks, 0);
+        assert_eq!(qi.remaining_weak_secs(11_000), None);
+
+        // Invalid negative/NaN current_qi also resets weak state.
+        qi.observe_qi(Some(0.0), Some(true), 20_000);
+        assert!(qi.weak);
+        qi.observe_qi(Some(-1.0), Some(true), 21_000);
+        assert!(!qi.weak);
+        assert_eq!(qi.current_qi, None);
+    }
+
+    #[test]
+    fn combat_model_prevalidates_clock_archives_fresh_clock_and_bounds_missing_tc() {
+        let mut cm = combat_model::CombatModel::new();
+        let p1 = ActorId(1);
+        let mk = |dmg: f64| ActorStatisticRow {
+            id_hash: p1,
+            damage: dmg,
+            heal: 0.0,
+            absorb_dmg: 0.0,
+        };
+
+        // Mismatched clock (wrong npc_no) must NOT set saw_clean_start or copy space_hash!
+        let bad_clk = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 999,
+            start_ms: 9_000,
+            end_ms: None,
+            space_hash: Some(ActorId(0xbeef)),
+        };
+        cm.ingest("s1", 151, 0.0, 10_000, &[mk(500_000.0)], Some(bad_clk));
+        let cur = cm.current.as_ref().unwrap();
+        assert!(!cur.saw_clean_start);
+        assert_eq!(cur.space_hash, None);
+        assert_eq!(cur.duration_seconds(11_000, true).0, None);
+
+        // Mark ended at t=20_000 without authoritative_seconds: tc at +15s must be rejected!
+        cm.mark_clock_ended(20_000);
+        cm.ingest("s1", 151, 10.0, 35_000, &[mk(500_000.0)], None);
+        assert_eq!(cm.current.as_ref().unwrap().authoritative_seconds, None);
+
+        // Delayed tc at +8s (within 10s bound) is accepted.
+        cm.ingest("s1", 151, 10.0, 28_000, &[mk(500_000.0)], None);
+        assert_eq!(cm.current.as_ref().unwrap().authoritative_seconds, Some(10.0));
+
+        // Fresh active EncounterClock for same npc_no without zero packet archives previous pull!
+        let fresh_clk = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 151,
+            start_ms: 50_000,
+            end_ms: None,
+            space_hash: Some(ActorId(0x2222)),
+        };
+        cm.ingest("s1", 151, 0.0, 52_000, &[mk(600_000.0)], Some(fresh_clk));
+        assert_eq!(cm.history.len(), 1);
+        let pull2 = cm.current.as_ref().unwrap();
+        assert!(!pull2.finalized);
+        assert_eq!(pull2.space_hash, Some(ActorId(0x2222)));
+        assert!((pull2.duration_seconds(52_000, true).0.unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rdps_monitor_invalidate_overflow_expiry_and_gap_natural_expiration() {
+        use crate::gap_reconstruction::{FrozenJumpSnapshot, GapWindow, reconstruct_gap_jump};
+        use rustc_hash::FxHashMap;
+
+        let domain = load_domain();
+        let mut stream = SimpleRdpsStream::new(Arc::clone(&domain), None);
+        let dps = ActorId(0x101);
+        let healer = ActorId(0x102);
+        let outsider = ActorId(0x103);
+        let boss = ActorId(0x201);
+        let space = ActorId(0x301);
+
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800004),
+                custom_value_id: Some(228000042),
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+        };
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-23T08:00:00.000Z",
+            1_000_000,
+        );
+
+        // Huge finite duration_seconds (1e18) must not overflow or expire immediately.
+        stream.observe_buff(
+            &BuffEvent {
+                kind: "apply_candidate".to_string(),
+                raw_operation: Some(11),
+                target_actor_hash: Some(dps),
+                target_class: Some("Avatar".to_string()),
+                initial: false,
+                bag: Some("ac_buffs".to_string()),
+                buff_instance_hash: Some("huge".to_string()),
+                buff_no: Some(1058032),
+                level: Some(1),
+                charge_level: Some(1),
+                duration: Some(1e19),
+                duration_seconds: Some(1e18),
+                raw_start_timestamp: Some(10.0),
+                start_timestamp_seconds: None,
+                source_actor_hash: Some(healer),
+                source_changed: false,
+                resource_change_remaining: None,
+                resource_change_success: None,
+            },
+            1_000_100,
+        );
+        assert_eq!(stream.buff_history().len(), 1);
+        assert_eq!(stream.buff_history()[0].end_ms, i64::MAX / 2);
+
+        // Bag-scoped monitor invalidation removes `ac_buffs` and closes its history interval.
+        stream.observe_monitor_invalidate(Some(dps), Some("ac_buffs"), 1_000_200);
+        assert_eq!(stream.buff_history()[0].end_ms, 1_000_200);
+
+        // Outsider provider on a gap jump with no captured hits records gap_target_unknown & gap:provider_not_in_roster.
+        stream.observe_buff(
+            &BuffEvent {
+                kind: "apply_candidate".to_string(),
+                raw_operation: Some(11),
+                target_actor_hash: Some(dps),
+                target_class: Some("Avatar".to_string()),
+                initial: false,
+                bag: Some("ac_buffs".to_string()),
+                buff_instance_hash: Some("ext".to_string()),
+                buff_no: Some(1058032),
+                level: Some(1),
+                charge_level: Some(1),
+                duration: Some(150.0),
+                duration_seconds: Some(15.0),
+                raw_start_timestamp: Some(20.0),
+                start_timestamp_seconds: None,
+                source_actor_hash: Some(outsider),
+                source_changed: false,
+                resource_change_remaining: None,
+                resource_change_success: None,
+            },
+            1_000_300,
+        );
+        stream.observe_statistic(
+            149,
+            &[ActorStatisticRow {
+                id_hash: dps,
+                damage: 0.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+            "2026-12-23T08:00:00.400Z",
+            1_000_400,
+            Some(1),
+        );
+        stream.observe_statistic(
+            149,
+            &[ActorStatisticRow {
+                id_hash: dps,
+                damage: 5000.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+            "2026-12-23T08:00:01.000Z",
+            1_001_000,
+            Some(2),
+        );
+        let snap = stream.snapshot();
+        assert!(snap.reasons.iter().any(|r| r == "gap_target_unknown"));
+        assert!(snap.reasons.iter().any(|r| r == "gap:provider_not_in_roster"));
+
+        // Direct test of gap_reconstruction detecting natural buff expiration even with equal revisions.
+        let prev_jump = Arc::new(FrozenJumpSnapshot {
+            game_data_manifest_sha256: None,
+            schema_preset: Some(10487),
+            effects: Arc::new(vec![ActiveEffect {
+                buff_no: 1058032,
+                level: 1,
+                charge_level: 1,
+                buff_instance_hash: "b1".to_string(),
+                target_actor_hash: dps,
+                source_actor_hash: Some(healer),
+                ambiguous_stack_owner: false,
+                resource_change_success: None,
+            }]),
+            revisions: Arc::new(FxHashMap::default()),
+            attributes: Arc::new(FxHashMap::default()),
+            weak: Arc::new(FxHashMap::default()),
+        });
+        let cur_jump = Arc::new(FrozenJumpSnapshot {
+            game_data_manifest_sha256: None,
+            schema_preset: Some(10487),
+            effects: Arc::new(Vec::new()),
+            revisions: Arc::new(FxHashMap::default()),
+            attributes: Arc::new(FxHashMap::default()),
+            weak: Arc::new(FxHashMap::default()),
+        });
+        let win = GapWindow {
+            from_ms: Some(1000),
+            to_ms: 2000,
+            missing: 5000.0,
+            transport_record_ordinal: Some(2),
+            jump: cur_jump,
+            previous_jump: Some(prev_jump),
+        };
+        let (res, changed) =
+            reconstruct_gap_jump(&domain, &win, dps, Some(boss), 5000.0, None).unwrap();
+        assert!(changed);
+        assert!(
+            res.issues
+                .iter()
+                .any(|i| i == "buff_changed_in_statistic_interval")
+        );
+
+        // Verify `salt_update` invalidation preserves boss identity in `identity_context`
+        // while `observed_aoi_leave` prunes it.
+        let mut boss_stream = SimpleRdpsStream::new(Arc::clone(&domain), None);
+        let boss_ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(251),
+            dungeon_game_id: Some(594),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(18500021),
+                custom_value_id: Some(185000212),
+                serial_id: Some(1),
+                dungeon_serial_id: 1,
+            }],
+            preset: 10487,
+        };
+        boss_stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: boss_ctx,
+            },
+            "2026-12-23T08:00:00.000Z",
+            1_000_000,
+        );
+        boss_stream.observe_statistic(
+            150,
+            &[ActorStatisticRow {
+                id_hash: dps,
+                damage: 1000.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+            "2026-12-23T08:00:01.000Z",
+            1_001_000,
+            Some(1),
+        );
+        assert!(boss_stream.has_identity_npc(boss));
+        assert_eq!(boss_stream.actor_is_boss(boss), Some(true));
+
+        // Mid-fight `salt_update` invalidation must keep boss in `identity_context` & `is_boss`.
+        boss_stream.observe_attribute(&AttributeEvent {
+            target_actor_hash: Some(boss),
+            target_class: Some("Npc".to_string()),
+            attribute: None,
+            initial: false,
+            salt_generation: Some(2),
+            salt_known: true,
+            status: "invalidated".to_string(),
+            value: None,
+            reason: Some("salt_update".to_string()),
+        });
+        assert!(boss_stream.has_identity_npc(boss));
+        assert_eq!(boss_stream.actor_is_boss(boss), Some(true));
+
+        // AOI leave invalidation MUST prune boss from `identity_context` & clear `is_boss`.
+        boss_stream.observe_attribute(&AttributeEvent {
+            target_actor_hash: Some(boss),
+            target_class: Some("Npc".to_string()),
+            attribute: None,
+            initial: false,
+            salt_generation: None,
+            salt_known: false,
+            status: "invalidated".to_string(),
+            value: None,
+            reason: Some("observed_aoi_leave".to_string()),
+        });
+        assert!(!boss_stream.has_identity_npc(boss));
+        assert_eq!(boss_stream.actor_is_boss(boss), None);
+    }
 }

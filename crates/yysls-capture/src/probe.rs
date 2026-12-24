@@ -1,7 +1,8 @@
 //! Runtime dynamic Npcap (`wpcap.dll`) probe and adapter enumeration.
 
+use anyhow::Result;
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct NpcapAdapter {
@@ -65,6 +66,22 @@ pub fn locate_wpcap_dll() -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+pub(crate) unsafe fn load_wpcap_library(dll_path: &Path) -> Result<libloading::Library> {
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    let lib = unsafe { libloading::os::windows::Library::load_with_flags(dll_path, flags) }
+        .map(Into::into)?;
+    Ok(lib)
+}
+
+#[cfg(not(windows))]
+pub(crate) unsafe fn load_wpcap_library(dll_path: &Path) -> Result<libloading::Library> {
+    let lib = unsafe { libloading::Library::new(dll_path) }?;
+    Ok(lib)
+}
+
 pub fn probe_npcap() -> NpcapProbeReport {
     let admin_only = query_npcap_admin_only();
     let is_elevated = is_process_elevated();
@@ -83,7 +100,7 @@ pub fn probe_npcap() -> NpcapProbeReport {
 
     let dll_path_str = dll_path.to_string_lossy().to_string();
     unsafe {
-        let lib = match libloading::Library::new(&dll_path) {
+        let lib = match load_wpcap_library(&dll_path) {
             Ok(l) => l,
             Err(e) => {
                 return NpcapProbeReport {

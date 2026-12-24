@@ -116,6 +116,45 @@ pub fn compute_gap_windows(
     windows
 }
 
+type EffectSignatureTuple<'a> = (
+    ActorId,
+    &'a str,
+    u32,
+    Option<ActorId>,
+    i64,
+    i64,
+    bool,
+    Option<bool>,
+);
+
+fn relevant_effect_signature<'a>(
+    effects: &'a [ActiveEffect],
+    source_actor_hash: ActorId,
+    target_actor_hash: Option<ActorId>,
+) -> Vec<EffectSignatureTuple<'a>> {
+    let mut sig: Vec<EffectSignatureTuple<'a>> = effects
+        .iter()
+        .filter(|e| {
+            e.target_actor_hash == source_actor_hash
+                || target_actor_hash == Some(e.target_actor_hash)
+        })
+        .map(|e| {
+            (
+                e.target_actor_hash,
+                e.buff_instance_hash.as_str(),
+                e.buff_no,
+                e.source_actor_hash,
+                e.charge_level,
+                e.level,
+                e.ambiguous_stack_owner,
+                e.resource_change_success,
+            )
+        })
+        .collect();
+    sig.sort_unstable();
+    sig
+}
+
 pub fn reconstruct_gap_jump(
     domain: &DomainContext,
     window: &GapWindow,
@@ -136,12 +175,29 @@ pub fn reconstruct_gap_jump(
         .collect();
 
     let buff_changed = if let Some(prev) = &window.previous_jump {
-        let rev_diff = prev.revisions.get(&source_actor_hash)
-            != window.jump.revisions.get(&source_actor_hash)
+        let rev_diff = prev.revisions.get(&source_actor_hash).copied().unwrap_or(0)
+            != window
+                .jump
+                .revisions
+                .get(&source_actor_hash)
+                .copied()
+                .unwrap_or(0)
             || target_actor_hash
-                .map(|t| prev.revisions.get(&t) != window.jump.revisions.get(&t))
+                .map(|t| {
+                    prev.revisions.get(&t).copied().unwrap_or(0)
+                        != window.jump.revisions.get(&t).copied().unwrap_or(0)
+                })
                 .unwrap_or(false);
         rev_diff
+            || relevant_effect_signature(
+                prev.effects.as_slice(),
+                source_actor_hash,
+                target_actor_hash,
+            ) != relevant_effect_signature(
+                window.jump.effects.as_slice(),
+                source_actor_hash,
+                target_actor_hash,
+            )
     } else {
         false
     };

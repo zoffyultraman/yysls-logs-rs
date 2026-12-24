@@ -5,12 +5,11 @@
 //! ordinal-sorted historical rDPS replay.
 
 use crate::battle_selection::{
-    LoadedBattle, battle_difficulty_json, inspect_reader_battles, parse_identity_context,
-    parse_iso_ms, resolve_battle_name,
+    LoadedBattle, inspect_reader_battles, parse_identity_context, parse_iso_ms, resolve_battle_name,
 };
 use crate::yylogs_pack::{
     PARSED_META_FILE, PARSED_MODE, PackageBuildResult, REPORT_SCHEMA_VERSION, RecoveryWarning,
-    SourceReader, YylogsPackageBuilder,
+    SourceReader, YylogsPackageBuilder, strip_utf8_bom,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -32,6 +31,7 @@ const PRE_START_MS: i64 = 5_000;
 const POST_END_MS: i64 = 1_500;
 const SECTION_CHUNK_SIZE: usize = 256;
 const MAX_SECTION_LINE_BYTES: usize = 256 * 1024;
+const MAX_REPLAY_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub const SPILL_FIELDS: [&str; 8] = [
     "series",
@@ -342,7 +342,9 @@ fn settled_candidate(battle: &Value, row: &Value) -> Option<Value> {
         return None;
     }
     let tc = row.get("timeCostSeconds").and_then(|v| v.as_f64())?;
-    if !(tc > 0.0) || row.get("timeCostSeconds") != battle.pointer("/statistics/timeCostSeconds") {
+    if !(tc.is_finite() && tc > 0.0)
+        || row.get("timeCostSeconds") != battle.pointer("/statistics/timeCostSeconds")
+    {
         return None;
     }
     let exp_actors = a.get("actors").and_then(|v| v.as_array())?;
@@ -410,7 +412,7 @@ fn observed_settlement_candidate(
         return None;
     }
     let tc = row.get("timeCostSeconds").and_then(|v| v.as_f64())?;
-    if !(tc > 0.0)
+    if !(tc.is_finite() && tc > 0.0)
         || row.get("npcNo") != battle.pointer("/clock/npcNo")
         || clock.get("startObservedAt") != battle.pointer("/clock/startObservedAt")
         || clock.pointer("/source/sessionId") != battle.pointer("/source/sessionId")
@@ -880,7 +882,7 @@ struct JsonlMergeCursor {
     previous_ord: Option<u64>,
     readers: Vec<BufReader<Box<dyn Read>>>,
     reader_idx: usize,
-    line_buf: String,
+    line_buf: Vec<u8>,
     current: Option<(u64, Value)>,
 }
 
@@ -903,7 +905,7 @@ impl JsonlMergeCursor {
             previous_ord: None,
             readers: vec![BufReader::with_capacity(64 * 1024, stream)],
             reader_idx: 0,
-            line_buf: String::new(),
+            line_buf: Vec::with_capacity(4096),
             current: None,
         };
         cursor.advance()?;
@@ -933,7 +935,7 @@ impl JsonlMergeCursor {
             previous_ord: None,
             readers,
             reader_idx: 0,
-            line_buf: String::new(),
+            line_buf: Vec::with_capacity(4096),
             current: None,
         };
         cursor.advance()?;
@@ -942,20 +944,84 @@ impl JsonlMergeCursor {
 
     fn advance(&mut self) -> Result<()> {
         self.current = None;
+        let cap = (MAX_REPLAY_LINE_BYTES as u64).saturating_add(2);
         while self.reader_idx < self.readers.len() {
             self.line_buf.clear();
-            let n = self.readers[self.reader_idx].read_line(&mut self.line_buf)?;
+            let n = (&mut self.readers[self.reader_idx])
+                .take(cap)
+                .read_until(b'\n', &mut self.line_buf)?;
             if n == 0 {
                 self.reader_idx += 1;
                 continue;
             }
-            let trimmed = self.line_buf.trim();
-            if trimmed.is_empty() {
+            let has_nl = self.line_buf.last() == Some(&b'\n');
+            if !has_nl && (self.line_buf.len() as u64) == cap {
+                let mut found_nl = false;
+                loop {
+                    let chunk = self.readers[self.reader_idx].fill_buf()?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                        self.readers[self.reader_idx].consume(pos + 1);
+                        found_nl = true;
+                        break;
+                    }
+                    let len = chunk.len();
+                    self.readers[self.reader_idx].consume(len);
+                }
+                if found_nl {
+                    bail!("invalid-projection-order: line exceeds cap");
+                }
+                self.reader_idx += 1;
                 continue;
             }
-            let Ok(row) = serde_json::from_str::<Value>(trimmed) else {
-                // Incomplete tail line at EOF
+            let mut slice = self.line_buf.as_slice();
+            if slice.ends_with(b"\n") {
+                slice = &slice[..slice.len() - 1];
+            }
+            if slice.ends_with(b"\r") {
+                slice = &slice[..slice.len() - 1];
+            }
+            if slice.len() > MAX_REPLAY_LINE_BYTES {
+                if !has_nl {
+                    self.reader_idx += 1;
+                    continue;
+                }
+                bail!("invalid-projection-order: line exceeds cap");
+            }
+            while let Some(&b) = slice.first() {
+                if b <= 32 {
+                    slice = &slice[1..];
+                } else {
+                    break;
+                }
+            }
+            while let Some(&b) = slice.last() {
+                if b <= 32 {
+                    slice = &slice[..slice.len() - 1];
+                } else {
+                    break;
+                }
+            }
+            if slice.is_empty() {
                 continue;
+            }
+            let text = match std::str::from_utf8(slice) {
+                Ok(s) => s,
+                Err(_) if !has_nl => {
+                    self.reader_idx += 1;
+                    continue;
+                }
+                Err(e) => bail!("invalid-projection-order: invalid UTF-8: {e}"),
+            };
+            let row: Value = match serde_json::from_str(text) {
+                Ok(v) => v,
+                Err(_) if !has_nl => {
+                    self.reader_idx += 1;
+                    continue;
+                }
+                Err(e) => bail!("invalid-projection-order: corrupt JSON: {e}"),
             };
             let Some(ord) = extract_ordinal(&row) else {
                 bail!("invalid-projection-order: missing ordinal");
@@ -1050,13 +1116,19 @@ fn compute_historical_attribution(
                 return Ok(true);
             };
             let dur = r.get("durationSeconds").and_then(|v| v.as_f64());
-            let valid_dur = dur.is_some_and(|d| d > 0.0) || (dur == Some(-1.0) && is_personal);
+            let valid_dur = dur.is_some_and(|d| d.is_finite() && d > 0.0)
+                || (dur == Some(-1.0) && is_personal);
             if valid_dur {
                 any_observed = true;
                 let end = if dur == Some(-1.0) {
                     i64::MAX
                 } else {
-                    start + (dur.unwrap_or(0.0) * 1000.0).round() as i64
+                    let dur_ms = dur
+                        .map(|d| (d * 1000.0).round())
+                        .filter(|m| m.is_finite())
+                        .map(|m| if m >= i64::MAX as f64 { i64::MAX } else { m as i64 })
+                        .unwrap_or(i64::MAX);
+                    start.saturating_add(dur_ms)
                 };
                 for c in &candidates {
                     let id = c.battle.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1269,7 +1341,53 @@ fn compute_historical_attribution(
                                 {
                                     let snap = stream.snapshot();
                                     if snap.status == "estimated" {
-                                        let snap_val = serde_json::to_value(&snap)?;
+                                        let mut snap_val = serde_json::to_value(&snap)?;
+                                        if let Some(obj) = snap_val.as_object_mut() {
+                                            if let Some(src) = target_b.battle.get("source") {
+                                                obj.insert("source".to_string(), src.clone());
+                                            } else {
+                                                obj.insert(
+                                                    "source".to_string(),
+                                                    json!({ "sessionId": session_id }),
+                                                );
+                                            }
+                                            let diff_obj = if snap.difficulty == "challenge" {
+                                                let b_start = target_b
+                                                    .battle
+                                                    .pointer("/clock/startObservedAt")
+                                                    .and_then(|v| v.as_str())
+                                                    .and_then(parse_iso_ms)
+                                                    .unwrap_or(0);
+                                                let roster: Vec<String> = snap
+                                                    .actors
+                                                    .iter()
+                                                    .map(|a| a.id.to_string())
+                                                    .collect();
+                                                let obs = observed_difficulty_from_intervals(
+                                                    stream.buff_history(),
+                                                    b_start,
+                                                    obs_ms,
+                                                    &roster,
+                                                    domain,
+                                                );
+                                                if obs.get("mode").and_then(|v| v.as_str())
+                                                    == Some("challenge")
+                                                {
+                                                    obs
+                                                } else {
+                                                    json!({
+                                                        "mode": "challenge",
+                                                        "basis": "observed-blood-sacrifice"
+                                                    })
+                                                }
+                                            } else {
+                                                json!({
+                                                    "mode": "normal",
+                                                    "basis": "user-default-without-blood-sacrifice"
+                                                })
+                                            };
+                                            obj.insert("difficulty".to_string(), diff_obj);
+                                        }
                                         let point = json!({
                                             "observedAt": snap.through_observed_at,
                                             "status": snap.status,
@@ -1311,9 +1429,14 @@ fn compute_historical_attribution(
                     .unwrap_or("")
                     .to_string();
                 if let Some(res) = results.get(&bid) {
-                    let digest = hex::encode(Sha256::digest(
-                        serde_json::to_string(&item.battle)?.as_bytes(),
-                    ));
+                    let battle_rel = format!("battles/{}/battle.json", item.path_key);
+                    let digest = if let Ok(Some(raw)) = reader.read_raw_json_bytes(&battle_rel) {
+                        hex::encode(Sha256::digest(strip_utf8_bom(&raw)))
+                    } else {
+                        hex::encode(Sha256::digest(
+                            serde_json::to_string(&item.battle)?.as_bytes(),
+                        ))
+                    };
                     let rev = json!({
                         "kind": "saved-decoded-record-replay",
                         "battleObjectSha256": digest,
@@ -1438,19 +1561,79 @@ where
         .copied()
         .max()
         .unwrap_or(t0);
-    let rel_ms = |iso: &str| -> Option<i64> { parse_iso_ms(iso).map(|ms| ms - t0) };
+    let rel_ms = |iso: &str| -> Option<i64> { parse_iso_ms(iso).map(|ms| ms.saturating_sub(t0)) };
 
     on_progress(2, 10, "正在本地核算团辅与破核归因…");
     let hist = compute_historical_attribution(reader, domain, &chosen, &mut warnings)?;
     let saved_revs = reader.read_json("attribution-revisions.json")?;
     let mut merged_revs: HashMap<String, Value> = HashMap::new();
-    if let Some(revs) = saved_revs
-        .as_ref()
-        .and_then(|v| v.get("revisions"))
-        .and_then(|v| v.as_object())
-    {
-        for (k, v) in revs {
-            merged_revs.insert(k.clone(), v.clone());
+    let chosen_by_id: HashMap<&str, &LoadedBattle> = chosen
+        .iter()
+        .filter_map(|x| x.battle.get("id").and_then(|v| v.as_str()).map(|id| (id, *x)))
+        .collect();
+    if let Some(doc) = saved_revs.as_ref() {
+        if doc.get("schemaVersion").and_then(|v| v.as_u64()) == Some(1) {
+            if let Some(revs) = doc.get("revisions").and_then(|v| v.as_object()) {
+                for (k, v) in revs {
+                    let Some(loaded) = chosen_by_id.get(k.as_str()) else {
+                        continue;
+                    };
+                    let Some(res_obj) = v
+                        .get("result")
+                        .and_then(|r| r.as_object())
+                        .filter(|m| !m.is_empty())
+                    else {
+                        continue;
+                    };
+                    if res_obj.get("status").and_then(|s| s.as_str()) != Some("estimated") {
+                        continue;
+                    }
+                    if let Some(sha_val) = v.get("battleObjectSha256").filter(|s| !s.is_null()) {
+                        let Some(expected_sha) = sha_val.as_str() else {
+                            continue;
+                        };
+                        let canonical_sha = serde_json::to_string(&loaded.battle)
+                            .ok()
+                            .map(|s| hex::encode(Sha256::digest(s.as_bytes())));
+                        let raw_sha = reader
+                            .read_raw_json_bytes(&format!("battles/{}/battle.json", loaded.path_key))
+                            .ok()
+                            .flatten()
+                            .map(|b| hex::encode(Sha256::digest(strip_utf8_bom(&b))));
+                        let sha_ok = canonical_sha
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(expected_sha))
+                            || raw_sha
+                                .as_deref()
+                                .is_some_and(|r| r.eq_ignore_ascii_case(expected_sha));
+                        if !sha_ok {
+                            continue;
+                        }
+                    }
+                    if let Some(rev_npc) = res_obj.get("npcNo").filter(|n| !n.is_null()) {
+                        if loaded.battle.pointer("/clock/npcNo") != Some(rev_npc) {
+                            continue;
+                        }
+                    }
+                    if let Some(rev_anchor) =
+                        res_obj.get("encounterAnchor").filter(|a| !a.is_null())
+                    {
+                        if loaded.battle.pointer("/clock/startObservedAt") != Some(rev_anchor) {
+                            continue;
+                        }
+                    }
+                    if let Some(rev_sid) = res_obj
+                        .get("source")
+                        .and_then(|s| s.get("sessionId"))
+                        .filter(|s| !s.is_null())
+                    {
+                        if loaded.battle.pointer("/source/sessionId") != Some(rev_sid) {
+                            continue;
+                        }
+                    }
+                    merged_revs.insert(k.clone(), v.clone());
+                }
+            }
         }
     }
     for (k, v) in hist.revisions {
@@ -1639,7 +1822,7 @@ where
             .and_then(|v| v.as_str())
             .and_then(rel_ms)
             .unwrap_or(last_seen);
-        let (preview_name, _, _) = resolve_battle_name(b, domain);
+        let (preview_name, _, resolved_diff) = resolve_battle_name(b, domain);
 
         let mut npcs = Vec::new();
         let mut npc_hashes = HashSet::new();
@@ -1700,11 +1883,11 @@ where
                 .pointer("/clock/identityContext/dungeonGameId")
                 .cloned()
                 .unwrap_or(Value::Null),
-            difficulty: battle_difficulty_json(b, None, domain),
+            difficulty: resolved_diff,
             name: preview_name,
             start_time,
             end_time,
-            reception_duration_ms: end_time - start_time,
+            reception_duration_ms: end_time.saturating_sub(start_time),
             server_duration_sec,
             timing_basis: b
                 .pointer("/clock/timingBasis")
@@ -1736,15 +1919,15 @@ where
         if !fights.is_empty() {
             let h = *hint;
             if h < fights.len()
-                && t >= fights[h].start_time - pre
-                && t <= fights[h].end_time + POST_END_MS
+                && t >= fights[h].start_time.saturating_sub(pre)
+                && t <= fights[h].end_time.saturating_add(POST_END_MS)
                 && max_end_before[h].saturating_add(POST_END_MS) < t
             {
                 return Some(h);
             }
             if h + 1 < fights.len()
-                && t >= fights[h + 1].start_time - pre
-                && t <= fights[h + 1].end_time + POST_END_MS
+                && t >= fights[h + 1].start_time.saturating_sub(pre)
+                && t <= fights[h + 1].end_time.saturating_add(POST_END_MS)
                 && max_end_before[h + 1].saturating_add(POST_END_MS) < t
             {
                 *hint = h + 1;
@@ -1752,7 +1935,8 @@ where
             }
         }
         for (i, f) in fights.iter().enumerate() {
-            if t >= f.start_time - pre && t <= f.end_time + POST_END_MS {
+            if t >= f.start_time.saturating_sub(pre) && t <= f.end_time.saturating_add(POST_END_MS)
+            {
                 *hint = i;
                 return Some(i);
             }
@@ -1944,10 +2128,12 @@ where
 
     let bh = rdps_timeline.buff_history();
     for f in &mut fights {
+        let abs_start = t0.saturating_add(f.start_time);
+        let abs_end = t0.saturating_add(f.end_time);
         let obs_diff = observed_difficulty_from_intervals(
             bh,
-            t0 + f.start_time,
-            t0 + f.end_time,
+            abs_start,
+            abs_end,
             &f.players,
             domain,
         );
@@ -1964,26 +2150,29 @@ where
         f.activity_states = activity_tracker
             .pairs
             .iter()
-            .filter(|p| p.start >= t0 + f.start_time && p.end <= t0 + f.end_time)
+            .filter(|p| p.start >= abs_start && p.end <= abs_end)
             .map(|p| {
                 let mut rel_p = p.clone();
-                rel_p.start -= t0;
-                rel_p.end -= t0;
+                rel_p.start = rel_p.start.saturating_sub(t0);
+                rel_p.end = rel_p.end.saturating_sub(t0);
                 serde_json::to_value(rel_p).unwrap_or(Value::Null)
             })
             .collect();
 
         f.rdps_buff_intervals = bh
             .iter()
-            .filter(|iv| iv.start_ms < t0 + f.end_time && iv.end_ms > t0 + f.start_time)
+            .filter(|iv| iv.start_ms < abs_end && iv.end_ms > abs_start)
             .map(|iv| {
                 let mut val = serde_json::to_value(iv).unwrap_or(Value::Null);
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert(
                         "start".to_string(),
-                        json!(f.start_time.max(iv.start_ms - t0)),
+                        json!(f.start_time.max(iv.start_ms.saturating_sub(t0))),
                     );
-                    obj.insert("end".to_string(), json!(f.end_time.min(iv.end_ms - t0)));
+                    obj.insert(
+                        "end".to_string(),
+                        json!(f.end_time.min(iv.end_ms.saturating_sub(t0))),
+                    );
                 }
                 val
             })
@@ -2133,8 +2322,11 @@ where
                 return Ok(());
             }
             if member_rel.starts_with("battles/") && member_rel.ends_with("/battle.json") {
-                if let Some(obj) = reader.read_json(member_rel)? {
-                    mw.write_bytes(serde_json::to_string(&obj)?.as_bytes())?;
+                if let Some(raw) = reader.read_raw_json_bytes(member_rel)? {
+                    let stripped = strip_utf8_bom(&raw);
+                    let _: Value = serde_json::from_slice(stripped)
+                        .with_context(|| format!("invalid json in {member_rel}"))?;
+                    mw.write_bytes(stripped)?;
                 }
                 return Ok(());
             }

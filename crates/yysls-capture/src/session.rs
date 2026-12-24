@@ -40,7 +40,7 @@ use yysls_proto::kcp::{
 use yysls_proto::rc4::{AlignConfig, AlignmentResult, Rc4State, align_late_state};
 use yysls_proto::schema_dict::SchemaDictionary;
 use yysls_proto::streams::{DecodedRpcOutput, ProtoDecoderWorker};
-use yysls_proto::tcp::{OrderedCipher, TcpPacket};
+use yysls_proto::tcp::{DecryptedChunk, OrderedCipher, TcpGapEvent, TcpPacket};
 
 const MAX_INIT_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 const PRE_SNAPSHOT_WAIT: Duration = Duration::from_secs(6);
@@ -130,16 +130,30 @@ pub fn align_tcp_init_buffer(
             .push(p);
     }
 
-    for (_, mut group) in groups {
-        group.sort_by_key(|p| (p.seq_raw, p.observed_at_ms));
-        let origin = group[0].seq_raw as u64;
+    for (_, group) in groups {
+        let ref_raw = group
+            .iter()
+            .min_by_key(|p| (p.observed_at_ms, p.frame))
+            .unwrap()
+            .seq_raw;
+        let mut rel_group: Vec<(i64, &CapturedTcpPacket)> = group
+            .into_iter()
+            .map(|p| ((p.seq_raw.wrapping_sub(ref_raw) as i32) as i64, p))
+            .collect();
+        rel_group.sort_by_key(|(rel, p)| (*rel, p.observed_at_ms, p.frame));
+        let min_rel = rel_group[0].0;
+        let origin = rel_group[0].1.seq_raw as u64;
+        let ordered_group: Vec<(u64, &CapturedTcpPacket)> = rel_group
+            .into_iter()
+            .map(|(rel, p)| (origin + (rel - min_rel) as u64, p))
+            .collect();
+
         let mut end = origin;
         let mut cipher_bytes: Vec<u8> = Vec::new();
         let mut ok = true;
 
-        for p in &group {
-            let seq = unwrap_seq32(p.seq_raw, end);
-            if seq > end {
+        for &(seq, p) in &ordered_group {
+            if seq < origin || seq > end {
                 ok = false;
                 break;
             }
@@ -159,16 +173,16 @@ pub fn align_tcp_init_buffer(
         }
 
         let snap_ms = snapshot.snapshot_at_ms;
-        let min_cursor = group
+        let min_cursor = ordered_group
             .iter()
-            .filter(|p| p.observed_at_ms < snap_ms - 3_000)
-            .map(|p| (unwrap_seq32(p.seq_raw, end) - origin) as usize + p.payload.len())
+            .filter(|(_, p)| p.observed_at_ms < snap_ms - 3_000)
+            .map(|&(seq, p)| (seq - origin) as usize + p.payload.len())
             .max()
             .unwrap_or(0);
-        let max_cursor = group
+        let max_cursor = ordered_group
             .iter()
-            .filter(|p| p.observed_at_ms <= snap_ms + 3_000)
-            .map(|p| (unwrap_seq32(p.seq_raw, end) - origin) as usize + p.payload.len())
+            .filter(|(_, p)| p.observed_at_ms <= snap_ms + 3_000)
+            .map(|&(seq, p)| (seq - origin) as usize + p.payload.len())
             .max()
             .unwrap_or(cipher_bytes.len());
         if max_cursor < min_cursor {
@@ -193,37 +207,40 @@ pub fn align_tcp_init_buffer(
 
         let mut cipher = OrderedCipher::new(origin_state, origin, true)?;
         let mut bs = BlockStream::new();
-        // Feed every packet already captured so OrderedCipher & BlockStream reach the exact live frontier!
-        for p in &group {
-            cipher.push(
+        let mut init_blocks_discarded = aligned.discarded_prefix_bytes.unwrap_or(0);
+        let mut started = false;
+        // Feed every packet already captured incrementally so >4 MiB init buffers never trip
+        // OrderedCipher's 4 MiB pending cap, bringing OrderedCipher & BlockStream to the live frontier!
+        for &(seq, p) in &ordered_group {
+            let (mut chunks, _gaps) = cipher.push(
                 TcpPacket {
-                    seq: p.seq_raw as u64,
+                    seq,
                     data: p.payload.clone(),
                     observed_at_ms: p.observed_at_ms,
                     frame: p.frame,
                 },
                 p.observed_at_ms,
             )?;
-        }
-        let chunks = cipher.start(group.last().map(|p| p.observed_at_ms).unwrap_or(snap_ms))?;
-        let mut init_blocks_discarded = aligned.discarded_prefix_bytes.unwrap_or(0);
-        for ch in chunks {
-            let slice = if init_blocks_discarded > 0 {
+            if !started {
+                started = true;
+                chunks.extend(cipher.start(p.observed_at_ms)?);
+            } else {
+                chunks.extend(cipher.drain(p.observed_at_ms)?);
+            }
+            for ch in chunks {
                 let skip = init_blocks_discarded.min(ch.plain.len());
                 init_blocks_discarded -= skip;
-                &ch.plain[skip..]
-            } else {
-                &ch.plain[..]
-            };
-            if !slice.is_empty() {
-                let _ = bs.push(
-                    slice,
-                    FragmentMeta {
-                        seq: ch.seq,
-                        observed_at_ms: ch.observed_at_ms,
-                        frame: ch.frame,
-                    },
-                )?;
+                let slice = &ch.plain[skip..];
+                if !slice.is_empty() {
+                    let _ = bs.push(
+                        slice,
+                        FragmentMeta {
+                            seq: ch.seq + skip as u64,
+                            observed_at_ms: ch.observed_at_ms,
+                            frame: ch.frame,
+                        },
+                    )?;
+                }
             }
         }
 
@@ -414,7 +431,7 @@ pub fn align_kcp_init_buffer(
             let _ = bs.push(
                 &plain[skip..],
                 FragmentMeta {
-                    seq: 0,
+                    seq: (win_start + skip) as u64,
                     observed_at_ms: ordered.last().map(|c| c.observed_at_ms).unwrap_or(snap_ms),
                     frame: ordered.last().map(|c| c.frame).unwrap_or(0),
                 },
@@ -567,19 +584,6 @@ fn try_align_windowed(
     }
 
     (None, best_framing, best_valid, last_err)
-}
-
-fn unwrap_seq32(raw: u32, reference: u64) -> u64 {
-    let base = reference & !0xffff_ffffu64;
-    let cand = base | (raw as u64);
-    let diff = cand as i64 - reference as i64;
-    if diff > (1i64 << 31) {
-        cand.saturating_sub(1u64 << 32)
-    } else if diff < -(1i64 << 31) {
-        cand.wrapping_add(1u64 << 32)
-    } else {
-        cand
-    }
 }
 
 /// Handle to the background automatic capture watcher & live decoder service.
@@ -1039,7 +1043,8 @@ fn run_capture_service_loop(
             Some(selected.candidate.interface().to_string()),
         );
 
-        match run_single_candidate_session(
+        let mut reached_live = false;
+        let session_res = run_single_candidate_session(
             &game,
             &image_sha256,
             &game_data,
@@ -1050,9 +1055,14 @@ fn run_capture_service_loop(
             &schema,
             &hint_file,
             &mut last_hint,
+            &mut reached_live,
             stop,
             tx,
-        ) {
+        );
+        if reached_live {
+            selector.reset();
+        }
+        match session_res {
             Ok(()) => {}
             Err(e) => {
                 let msg = e.to_string();
@@ -1143,9 +1153,11 @@ fn run_single_candidate_session(
     schema: &GateClientSchema,
     hint_file: &Path,
     last_hint: &mut Option<RoutingHint>,
+    reached_live: &mut bool,
     stop: &AtomicBool,
     tx: &async_channel::Sender<CaptureServiceEvent>,
 ) -> Result<()> {
+    *reached_live = false;
     let bpf = candidate.bpf_filter()?;
     let mut live_cap = LiveCaptureHandle::open(candidate.interface(), &bpf)?;
     let rx = live_cap.receiver().clone();
@@ -1323,29 +1335,15 @@ fn run_single_candidate_session(
                         Err(async_channel::TryRecvError::Empty) => {
                             let now_ms = Utc::now().timestamp_millis();
                             let (chunks, gaps) = handoff.cipher.tick(now_ms)?;
-                            for g in gaps {
-                                handoff.block_stream.resync();
-                                let gap_out = decoder.handle_transport_gap();
-                                let _ = tx.send_blocking(CaptureServiceEvent::TransportGap {
-                                    bytes: g.bytes,
-                                    observed_at_ms: now_ms,
-                                });
-                                emit_decoded(tx, &mut ordinal, now_ms, gap_out);
-                            }
-                            for ch in chunks {
-                                process_plain_chunk(
-                                    &mut handoff.block_stream,
-                                    &mut decoder,
-                                    &ch.plain,
-                                    FragmentMeta {
-                                        seq: ch.seq,
-                                        observed_at_ms: ch.observed_at_ms,
-                                        frame: ch.frame,
-                                    },
-                                    tx,
-                                    &mut ordinal,
-                                )?;
-                            }
+                            process_cipher_output(
+                                &mut handoff.block_stream,
+                                &mut decoder,
+                                chunks,
+                                gaps,
+                                now_ms,
+                                tx,
+                                &mut ordinal,
+                            )?;
                             if last_health_check.elapsed() >= Duration::from_secs(2) {
                                 last_health_check = Instant::now();
                                 if let DiscoveryStatus::Running(now) = discover_game(
@@ -1373,16 +1371,26 @@ fn run_single_candidate_session(
                             break;
                         }
                         if !t.payload.is_empty() {
-                            handoff.cipher.push(
+                            let obs_ms = t.observed_at_ms;
+                            let (push_chunks, push_gaps) = handoff.cipher.push(
                                 TcpPacket {
                                     seq: t.seq_raw as u64,
                                     data: t.payload,
-                                    observed_at_ms: t.observed_at_ms,
+                                    observed_at_ms: obs_ms,
                                     frame: t.frame,
                                 },
-                                t.observed_at_ms,
+                                obs_ms,
                             )?;
-                            let chunks = handoff.cipher.drain(t.observed_at_ms)?;
+                            process_cipher_output(
+                                &mut handoff.block_stream,
+                                &mut decoder,
+                                push_chunks,
+                                push_gaps,
+                                obs_ms,
+                                tx,
+                                &mut ordinal,
+                            )?;
+                            let chunks = handoff.cipher.drain(obs_ms)?;
                             for ch in chunks {
                                 process_plain_chunk(
                                     &mut handoff.block_stream,
@@ -1487,6 +1495,7 @@ fn run_single_candidate_session(
     })();
 
     live_cap.stop();
+    *reached_live = announced_live;
     if announced_live {
         let reason = match &live_res {
             Ok(()) => "capture-ended".to_string(),
@@ -1495,6 +1504,57 @@ fn run_single_candidate_session(
         let _ = tx.send_blocking(CaptureServiceEvent::SessionEnded { reason });
     }
     live_res
+}
+
+fn process_cipher_output(
+    bs: &mut BlockStream,
+    decoder: &mut ProtoDecoderWorker,
+    chunks: Vec<DecryptedChunk>,
+    gaps: Vec<TcpGapEvent>,
+    gap_observed_at_ms: i64,
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+    ordinal: &mut u64,
+) -> Result<()> {
+    let mut chunk_iter = chunks.into_iter().peekable();
+    for g in gaps {
+        while chunk_iter.peek().is_some_and(|ch| ch.end_seq <= g.from_seq) {
+            let ch = chunk_iter.next().unwrap();
+            process_plain_chunk(
+                bs,
+                decoder,
+                &ch.plain,
+                FragmentMeta {
+                    seq: ch.seq,
+                    observed_at_ms: ch.observed_at_ms,
+                    frame: ch.frame,
+                },
+                tx,
+                ordinal,
+            )?;
+        }
+        bs.resync();
+        let gap_out = decoder.handle_transport_gap();
+        let _ = tx.send_blocking(CaptureServiceEvent::TransportGap {
+            bytes: g.bytes,
+            observed_at_ms: gap_observed_at_ms,
+        });
+        emit_decoded(tx, ordinal, gap_observed_at_ms, gap_out);
+    }
+    for ch in chunk_iter {
+        process_plain_chunk(
+            bs,
+            decoder,
+            &ch.plain,
+            FragmentMeta {
+                seq: ch.seq,
+                observed_at_ms: ch.observed_at_ms,
+                frame: ch.frame,
+            },
+            tx,
+            ordinal,
+        )?;
+    }
+    Ok(())
 }
 
 fn process_plain_chunk(

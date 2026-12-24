@@ -3,13 +3,15 @@
 
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const NPCAP_OFFICIAL_PAGE: &str = "https://npcap.com/#download";
 const MIN_INSTALLER_BYTES: usize = 100_000;
 const MAX_INSTALLER_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Extract official `https://npcap.com/dist/npcap-X.Y.Z.exe` URL from `npcap.com` HTML.
 pub fn parse_npcap_installer_url(html: &str) -> Result<String> {
@@ -17,9 +19,9 @@ pub fn parse_npcap_installer_url(html: &str) -> Result<String> {
     let mut search_from = 0usize;
     while let Some(pos) = lower[search_from..].find("dist/npcap-") {
         let abs = search_from + pos;
-        let tail = &html[abs..];
-        if let Some(end) = tail.find(".exe") {
-            let candidate = &tail[..end + 4];
+        let tail_lower = &lower[abs..];
+        if let Some(end) = tail_lower.find(".exe") {
+            let candidate = &html[abs..abs + end + 4];
             let ver = &candidate["dist/npcap-".len()..candidate.len() - 4];
             if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 return Ok(format!("https://npcap.com/{candidate}"));
@@ -32,57 +34,118 @@ pub fn parse_npcap_installer_url(html: &str) -> Result<String> {
 
 /// Download the official Npcap installer, verify Windows Authenticode + publisher, and return its path.
 pub fn download_and_verify_npcap_installer(data_dir: &Path) -> Result<PathBuf> {
-    let client = Client::builder()
+    // Allow normal redirects on the homepage HTML fetch, while keeping Policy::none() on the .exe download.
+    let page_client = Client::builder().timeout(Duration::from_secs(30)).build()?;
+    let dl_client = Client::builder()
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
-    let page_resp = client
+    let page_resp = page_client
         .get("https://npcap.com/")
-        .timeout(Duration::from_secs(30))
         .send()
         .context("无法连接 Npcap 官网")?;
     if !page_resp.status().is_success() {
         bail!("无法连接 Npcap 官网 (HTTP {})", page_resp.status().as_u16());
     }
-    let html = page_resp.text()?;
+    let mut html_bytes = Vec::new();
+    page_resp
+        .take((MAX_PAGE_BYTES + 1) as u64)
+        .read_to_end(&mut html_bytes)?;
+    if html_bytes.len() > MAX_PAGE_BYTES {
+        bail!("Npcap 官网页面响应过大");
+    }
+    let html = String::from_utf8_lossy(&html_bytes);
     let url = parse_npcap_installer_url(&html)?;
-    if !url.starts_with("https://npcap.com/dist/npcap-") {
+    if !url
+        .to_ascii_lowercase()
+        .starts_with("https://npcap.com/dist/npcap-")
+    {
         bail!("驱动下载来源不符");
     }
 
-    let bin_resp = client.get(&url).send().context("驱动下载失败")?;
+    let bin_resp = dl_client.get(&url).send().context("驱动下载失败")?;
     if !bin_resp.status().is_success() {
         bail!("驱动下载失败 (HTTP {})", bin_resp.status().as_u16());
-    }
-    let bytes = bin_resp.bytes()?;
-    if bytes.len() < MIN_INSTALLER_BYTES || bytes.len() > MAX_INSTALLER_BYTES {
-        bail!("驱动安装包大小异常 ({} bytes)", bytes.len());
     }
 
     let filename = url
         .rsplit('/')
         .next()
-        .filter(|s| s.ends_with(".exe"))
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('\\')
+                && !s.contains("..")
+                && Path::new(s)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        })
         .unwrap_or("npcap-installer.exe");
     let dl_dir = data_dir.join("downloads");
     fs::create_dir_all(&dl_dir)?;
     let out_path = dl_dir.join(filename);
-    fs::write(&out_path, &bytes)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let part_path = dl_dir.join(format!("{filename}.{}.{nanos}.part", std::process::id()));
 
-    verify_npcap_authenticode(&out_path)?;
+    struct PartFileGuard {
+        path: PathBuf,
+        active: bool,
+    }
+    impl Drop for PartFileGuard {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+    let mut part_guard = PartFileGuard {
+        path: part_path.clone(),
+        active: true,
+    };
+
+    let written = {
+        let mut out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)?;
+        let mut limited = bin_resp.take((MAX_INSTALLER_BYTES + 1) as u64);
+        let n = std::io::copy(&mut limited, &mut out_file)?;
+        out_file.flush()?;
+        n
+    };
+    if written < MIN_INSTALLER_BYTES as u64 || written > MAX_INSTALLER_BYTES as u64 {
+        bail!("驱动安装包大小异常 ({written} bytes)");
+    }
+
+    verify_npcap_authenticode(&part_path)?;
+
+    if let Err(e) = fs::rename(&part_path, &out_path) {
+        if out_path.exists() {
+            let _ = fs::remove_file(&out_path);
+            fs::rename(&part_path, &out_path)?;
+        } else {
+            return Err(e.into());
+        }
+    }
+    part_guard.active = false;
     Ok(out_path)
 }
 
-/// Verify Windows Authenticode trust via `WinVerifyTrust` AND expected Nmap/Insecure.Com publisher.
+/// Verify Windows Authenticode trust via `WinVerifyTrust` AND actual PKCS#7 signer certificate publisher.
 #[cfg(windows)]
 pub fn verify_npcap_authenticode(file: &Path) -> Result<()> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Security::Cryptography::{
-        CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-        CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CertCloseStore,
-        CertEnumCertificatesInStore, CertGetNameStringW, CryptQueryObject, HCERTSTORE,
+        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+        CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
+        CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose,
+        CryptMsgGetParam, CryptQueryObject, HCERTSTORE, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
     use windows_sys::Win32::Security::WinTrust::{
         WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
@@ -131,8 +194,9 @@ pub fn verify_npcap_authenticode(file: &Path) -> Result<()> {
             bail!("驱动的数字签名未通过 Windows 信任验证 (0x{status:08x})，请从 Npcap 官网安装。");
         }
 
-        // 2. Verify signer certificate belongs to Insecure.Com / Nmap Software
+        // 2. Verify actual PKCS#7 signer certificate belongs to Insecure.Com / Nmap Software
         let mut hstore: HCERTSTORE = null_mut();
+        let mut hmsg = null_mut();
         let ok = CryptQueryObject(
             CERT_QUERY_OBJECT_FILE,
             wide_path.as_ptr().cast(),
@@ -143,35 +207,77 @@ pub fn verify_npcap_authenticode(file: &Path) -> Result<()> {
             null_mut(),
             null_mut(),
             &mut hstore,
-            null_mut(),
+            &mut hmsg,
             null_mut(),
         );
-        if ok == 0 || hstore.is_null() {
+        if ok == 0 || hstore.is_null() || hmsg.is_null() {
+            if !hmsg.is_null() {
+                CryptMsgClose(hmsg as _);
+            }
+            if !hstore.is_null() {
+                CertCloseStore(hstore, 0);
+            }
             bail!("无法读取驱动签名证书，请从 Npcap 官网安装。");
         }
 
         let mut publisher_ok = false;
-        let mut cert = CertEnumCertificatesInStore(hstore, null());
-        while !cert.is_null() {
-            let mut name_buf = [0u16; 256];
-            let len = CertGetNameStringW(
-                cert,
-                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        let mut cb_signer_info: u32 = 0;
+        if CryptMsgGetParam(
+            hmsg as _,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            null_mut(),
+            &mut cb_signer_info,
+        ) != 0
+            && (cb_signer_info as usize) >= std::mem::size_of::<CMSG_SIGNER_INFO>()
+        {
+            let mut signer_buf =
+                vec![0u64; (cb_signer_info as usize).div_ceil(std::mem::size_of::<u64>())];
+            if CryptMsgGetParam(
+                hmsg as _,
+                CMSG_SIGNER_INFO_PARAM,
                 0,
-                null(),
-                name_buf.as_mut_ptr(),
-                name_buf.len() as u32,
-            );
-            if len > 1 {
-                let s = String::from_utf16_lossy(&name_buf[..(len as usize - 1)]);
-                let low = s.to_ascii_lowercase();
-                if low.contains("insecure.com") || low.contains("nmap software") {
-                    publisher_ok = true;
-                    break;
+                signer_buf.as_mut_ptr().cast(),
+                &mut cb_signer_info,
+            ) != 0
+            {
+                let signer_info: CMSG_SIGNER_INFO =
+                    std::ptr::read_unaligned(signer_buf.as_ptr().cast());
+                let mut cert_info: CERT_INFO = std::mem::zeroed();
+                cert_info.Issuer = signer_info.Issuer;
+                cert_info.SerialNumber = signer_info.SerialNumber;
+
+                let cert = CertFindCertificateInStore(
+                    hstore,
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    0,
+                    CERT_FIND_SUBJECT_CERT,
+                    (&cert_info as *const CERT_INFO).cast(),
+                    null(),
+                );
+                if !cert.is_null() {
+                    let mut name_buf = [0u16; 256];
+                    let len = CertGetNameStringW(
+                        cert,
+                        CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                        0,
+                        null(),
+                        name_buf.as_mut_ptr(),
+                        name_buf.len() as u32,
+                    );
+                    CertFreeCertificateContext(cert);
+                    if len > 1 {
+                        let s = String::from_utf16_lossy(&name_buf[..(len as usize - 1)]);
+                        let low = s.to_ascii_lowercase();
+                        if low.contains("insecure.com") || low.contains("nmap software") {
+                            publisher_ok = true;
+                        }
+                    }
                 }
             }
-            cert = CertEnumCertificatesInStore(hstore, cert);
         }
+
+        CryptMsgClose(hmsg as _);
         CertCloseStore(hstore, 0);
 
         if !publisher_ok {

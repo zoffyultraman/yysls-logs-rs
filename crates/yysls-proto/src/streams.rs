@@ -304,7 +304,7 @@ struct BuffInstanceState {
 
 struct SpaceState {
     space_hash: ActorId,
-    raw_id: Vec<u8>,
+    raw_id: Option<Vec<u8>>,
     dungeon_sid: Option<i64>,
     dungeon_game_id: Option<i64>,
     npc_serials: BTreeMap<ActorId, i64>,
@@ -421,6 +421,47 @@ impl ProtoDecoderWorker {
         Ok(out)
     }
 
+    fn invalidate_actor_state(
+        &mut self,
+        actor: ActorId,
+        reason: String,
+        out: &mut DecodedRpcOutput,
+    ) {
+        self.classes.remove(&actor);
+        self.attr_states.remove(&actor);
+        self.attr_generation += 1;
+        self.buff_states.retain(|(a, _, _), _| *a != actor);
+        self.npcs.remove(&actor);
+        self.guid_spaces.retain(|_, sh| *sh != actor);
+        if self.monitor_identity == Some(actor) {
+            self.monitor_identity = None;
+        }
+        if self.qi_positive.remove(&actor) {
+            out.encounter_events.push(EncounterEvent::TargetQiState {
+                target_actor_hash: actor,
+                current_qi: None,
+                weak: None,
+                initial: false,
+            });
+        }
+        out.attribute_events.push(AttributeEvent {
+            target_actor_hash: Some(actor),
+            target_class: None,
+            attribute: None,
+            initial: false,
+            salt_generation: None,
+            salt_known: false,
+            status: "invalidated".to_string(),
+            value: None,
+            reason: Some(reason.clone()),
+        });
+        out.monitor_events.push(MonitorControlEvent::Invalidate {
+            target_actor_hash: Some(actor),
+            bag: None,
+            reason,
+        });
+    }
+
     fn scan_entity_ids(&mut self, msg: &DynamicMessage, out: &mut DecodedRpcOutput, depth: usize) {
         if depth > 30 {
             return;
@@ -437,34 +478,13 @@ impl ProtoDecoderWorker {
                                 Value::U32(g) => *g as u64,
                                 _ => continue,
                             };
+                            self.guid_spaces.remove(&guid);
                             if let Some(actor) = self.guids.remove(&guid) {
-                                self.classes.remove(&actor);
-                                self.attr_states.remove(&actor);
-                                self.attr_generation += 1;
-                                if self.qi_positive.remove(&actor) {
-                                    out.encounter_events.push(EncounterEvent::TargetQiState {
-                                        target_actor_hash: actor,
-                                        current_qi: None,
-                                        weak: None,
-                                        initial: false,
-                                    });
-                                }
-                                out.attribute_events.push(AttributeEvent {
-                                    target_actor_hash: Some(actor),
-                                    target_class: None,
-                                    attribute: None,
-                                    initial: false,
-                                    salt_generation: None,
-                                    salt_known: false,
-                                    status: "invalidated".to_string(),
-                                    value: None,
-                                    reason: Some(format!("observed_aoi_{field}")),
-                                });
-                                out.monitor_events.push(MonitorControlEvent::Invalidate {
-                                    target_actor_hash: Some(actor),
-                                    bag: None,
-                                    reason: format!("observed_aoi_{field}"),
-                                });
+                                self.invalidate_actor_state(
+                                    actor,
+                                    format!("observed_aoi_{field}"),
+                                    out,
+                                );
                             }
                         }
                     }
@@ -474,22 +494,15 @@ impl ProtoDecoderWorker {
 
         if let (Some(guid), Some(id_bytes)) = (msg_u64(msg, "guid"), msg_bytes(msg, "id")) {
             let actor = hash_actor_id(&id_bytes);
+            if let Some(prev_space) = self.guid_spaces.get(&guid).copied() {
+                if prev_space != actor {
+                    self.guid_spaces.remove(&guid);
+                }
+            }
             if let Some(prev) = self.guids.get(&guid).copied() {
                 if prev != actor {
-                    self.attr_states.remove(&prev);
-                    self.classes.remove(&prev);
-                    self.attr_generation += 1;
-                    out.attribute_events.push(AttributeEvent {
-                        target_actor_hash: Some(prev),
-                        target_class: None,
-                        attribute: None,
-                        initial: false,
-                        salt_generation: None,
-                        salt_known: false,
-                        status: "invalidated".to_string(),
-                        value: None,
-                        reason: Some("guid_rebound".to_string()),
-                    });
+                    self.guid_spaces.remove(&guid);
+                    self.invalidate_actor_state(prev, "guid_rebound".to_string(), out);
                 }
             }
             self.guids.insert(guid, actor);
@@ -714,7 +727,7 @@ impl ProtoDecoderWorker {
 
         let mut flat = Vec::new();
         for item in &prop_items {
-            collect_prop_leaves(item, &[], &self.dict, &mut flat);
+            collect_prop_leaves(item, &[], None, &self.dict, &mut flat);
         }
 
         // Identity: roster team.players_base / loading_data.player_data
@@ -908,7 +921,7 @@ impl ProtoDecoderWorker {
                     sh,
                     SpaceState {
                         space_hash: sh,
-                        raw_id: id_bytes,
+                        raw_id: Some(id_bytes),
                         dungeon_sid: None,
                         dungeon_game_id: None,
                         npc_serials: BTreeMap::new(),
@@ -929,19 +942,17 @@ impl ProtoDecoderWorker {
                         || (leaf.path.len() >= 2 && leaf.path[0].as_key_str() == Some("dungeon"))
                 });
                 if has_dungeon_prop {
-                    let raw_id = flat
-                        .iter()
-                        .find_map(|leaf| leaf.eid.clone())
-                        .unwrap_or_else(|| {
-                            guid_opt.unwrap_or(0).to_le_bytes().to_vec()
-                        });
-                    let sh = hash_actor_id(&raw_id);
+                    let real_eid = flat.iter().find_map(|leaf| leaf.eid.clone());
+                    let sh = match &real_eid {
+                        Some(id) => hash_actor_id(id),
+                        None => hash_actor_id(&guid_opt.unwrap_or(0).to_le_bytes()),
+                    };
                     if let Some(g) = guid_opt {
                         self.guid_spaces.insert(g, sh);
                     }
                     self.spaces.entry(sh).or_insert_with(|| SpaceState {
                         space_hash: sh,
-                        raw_id,
+                        raw_id: real_eid,
                         dungeon_sid: None,
                         dungeon_game_id: None,
                         npc_serials: BTreeMap::new(),
@@ -963,8 +974,12 @@ impl ProtoDecoderWorker {
         if let Some(sp) = self.spaces.get_mut(&sh) {
             for leaf in &flat {
                 if let Some(eid) = &leaf.eid {
-                    if eid != &sp.raw_id {
-                        continue;
+                    if let Some(known_raw_id) = &sp.raw_id {
+                        if eid != known_raw_id {
+                            continue;
+                        }
+                    } else {
+                        sp.raw_id = Some(eid.clone());
                     }
                 }
                 if leaf.path.len() == 1 && leaf.path[0].as_key_str() == Some("dungeon_sid") {
@@ -1097,11 +1112,14 @@ impl ProtoDecoderWorker {
         }
 
         // Atomic initial snapshot salt collection
-        let mut initial_actors = FxHashSet::default();
+        let mut initial_actors_seen = FxHashSet::default();
+        let mut initial_actors = Vec::new();
         for r in &rows {
             if r.initial {
                 if let Some(actor) = r.actor {
-                    initial_actors.insert(actor);
+                    if initial_actors_seen.insert(actor) {
+                        initial_actors.push(actor);
+                    }
                 }
             }
         }
@@ -1128,9 +1146,38 @@ impl ProtoDecoderWorker {
                     generation: salt_gen,
                 },
             );
+            out.attribute_events.push(AttributeEvent {
+                target_actor_hash: Some(actor),
+                target_class: self.classes.get(&actor).cloned(),
+                attribute: None,
+                initial: true,
+                salt_generation: Some(salt_gen),
+                salt_known: salt.is_some(),
+                status: "invalidated".to_string(),
+                value: None,
+                reason: Some("initial_snapshot".to_string()),
+            });
         }
 
         for r in rows {
+            if r.container_invalidate {
+                let Some(actor) = r.actor else { continue };
+                self.attr_generation += 1;
+                let salt_gen = self.attr_generation;
+                self.attr_states.remove(&actor);
+                out.attribute_events.push(AttributeEvent {
+                    target_actor_hash: Some(actor),
+                    target_class: self.classes.get(&actor).cloned(),
+                    attribute: None,
+                    initial: false,
+                    salt_generation: Some(salt_gen),
+                    salt_known: false,
+                    status: "invalidated".to_string(),
+                    value: None,
+                    reason: Some("unresolved_attribute_container_operation".to_string()),
+                });
+                continue;
+            }
             let Some(field) = r.field else { continue };
             let Some(actor) = r.actor else { continue };
             if field == "salt" {
@@ -1183,7 +1230,9 @@ impl ProtoDecoderWorker {
                 r.oper == 7
             };
 
-            let decoded: Result<f64> = if !op_ok {
+            let decoded: Result<f64> = if r.value.is_none() {
+                Err(anyhow::anyhow!("missing_property_value"))
+            } else if !op_ok {
                 Err(anyhow::anyhow!("unvalidated_property_operation"))
             } else if field == "CONTROLLED" && r.direct_resource {
                 match &r.value {
@@ -1270,6 +1319,7 @@ impl ProtoDecoderWorker {
                     value: None,
                     wire_kind: None,
                     direct_resource: false,
+                    container_invalidate: false,
                 });
             }
         }
@@ -1303,14 +1353,74 @@ impl ProtoDecoderWorker {
                 }
             }
 
+            let has_dict = msg.has_field_by_name("dict");
+            let oper = msg_u32(msg, "oper").unwrap_or(0);
+            if !initial && !has_dict {
+                if cur_path.len() == 1 && cur_path[0].as_key_str() == Some("attr") {
+                    rows.push(RawAttrRow {
+                        actor,
+                        initial: false,
+                        field: None,
+                        oper,
+                        value: None,
+                        wire_kind: None,
+                        direct_resource: false,
+                        container_invalidate: true,
+                    });
+                } else if cur_path.len() == 1 && cur_path[0].as_key_str() == Some("buffs_data") {
+                    for field_name in ["SELF_HP_SHIELD", "TOTAL_HP_SHIELD", "CONTROLLED"] {
+                        rows.push(RawAttrRow {
+                            actor,
+                            initial: false,
+                            field: Some(field_name.to_string()),
+                            oper,
+                            value: None,
+                            wire_kind: None,
+                            direct_resource: true,
+                            container_invalidate: false,
+                        });
+                    }
+                } else if cur_path.len() == 2
+                    && cur_path[0].as_key_str() == Some("attr")
+                    && cur_path[1].as_key_str() == Some("dynamic_attr")
+                {
+                    rows.push(RawAttrRow {
+                        actor,
+                        initial: false,
+                        field: Some("COMBAT_RESOURCE_53".to_string()),
+                        oper,
+                        value: None,
+                        wire_kind: None,
+                        direct_resource: true,
+                        container_invalidate: false,
+                    });
+                } else if cur_path.len() == 2
+                    && cur_path[0].as_key_str() == Some("buffs_data")
+                    && cur_path[1].as_key_str() == Some("buff_ctrl")
+                {
+                    rows.push(RawAttrRow {
+                        actor,
+                        initial: false,
+                        field: Some("CONTROLLED".to_string()),
+                        oper,
+                        value: None,
+                        wire_kind: None,
+                        direct_resource: true,
+                        container_invalidate: false,
+                    });
+                }
+            }
+
             let direct_field = if cur_path.len() == 2
                 && cur_path[0].as_key_str() == Some("buffs_data")
-                && matches!(&cur_path[1], PropScalar::Bytes(b) if b == b"self_hp_shield")
+                && (cur_path[1].as_key_str() == Some("self_hp_shield")
+                    || matches!(&cur_path[1], PropScalar::Bytes(b) if b == b"self_hp_shield"))
             {
                 Some("SELF_HP_SHIELD")
             } else if cur_path.len() == 2
                 && cur_path[0].as_key_str() == Some("buffs_data")
-                && matches!(&cur_path[1], PropScalar::Bytes(b) if b == b"hp_shield")
+                && (cur_path[1].as_key_str() == Some("hp_shield")
+                    || matches!(&cur_path[1], PropScalar::Bytes(b) if b == b"hp_shield"))
             {
                 Some("TOTAL_HP_SHIELD")
             } else if cur_path.len() == 3
@@ -1360,10 +1470,11 @@ impl ProtoDecoderWorker {
                     actor,
                     initial,
                     field: Some(field_name),
-                    oper: msg_u32(msg, "oper").unwrap_or(0),
+                    oper,
                     value,
                     wire_kind,
                     direct_resource,
+                    container_invalidate: false,
                 });
             }
         }
@@ -1526,9 +1637,15 @@ impl ProtoDecoderWorker {
             }
         }
 
-        // Apply `res_changed_record` updates (e.g. resource -2 for Blood Sacrifice 1870156)
+        // Coalesce `res_changed_record` updates (e.g. resource -2 for Blood Sacrifice 1870156)
+        // so container resets (`oper in {2, 11, 49}`) clear absent resource codes while child
+        // entries in the same message overwrite them cleanly.
+        let mut resource_changes: BTreeMap<(ActorId, i64), Option<f64>> = BTreeMap::new();
         for rr in res_rows {
             let Some(actor) = rr.actor else { continue };
+            resource_changes.insert((actor, rr.resource_code), rr.remaining);
+        }
+        for ((actor, resource_code), remaining) in resource_changes {
             let matching_keys: Vec<(ActorId, String, String)> = self
                 .buff_states
                 .iter()
@@ -1537,14 +1654,14 @@ impl ProtoDecoderWorker {
                         && st
                             .buff_no
                             .and_then(|no| self.resource_rules.get(&no).copied())
-                            == Some(rr.resource_code)
+                            == Some(resource_code)
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
             let unique_instances: FxHashSet<&str> =
                 matching_keys.iter().map(|(_, _, inst)| inst.as_str()).collect();
             let effective_rem = if unique_instances.len() == 1 {
-                rr.remaining
+                remaining
             } else {
                 None
             };
@@ -1646,15 +1763,31 @@ impl ProtoDecoderWorker {
                         }
                     }
                     let oper = msg_u32(msg, "oper");
-                    if cur_path.len() == 2
-                        && matches!(cur_path[1].as_key_str(), Some("oc_buffs" | "ac_buffs"))
-                        && (initial || matches!(oper, Some(11) | Some(49)))
-                    {
-                        out.monitor_events.push(MonitorControlEvent::Invalidate {
-                            target_actor_hash: Some(a),
-                            bag: cur_path[1].as_key_str().map(|s| s.to_string()),
-                            reason: "bag_snapshot".to_string(),
-                        });
+                    if cur_path.len() == 2 {
+                        if let Some(bag_name @ ("oc_buffs" | "ac_buffs")) =
+                            cur_path[1].as_key_str()
+                        {
+                            if initial || matches!(oper, Some(11) | Some(49)) {
+                                self.buff_states
+                                    .retain(|(act, b, _), _| !(*act == a && b == bag_name));
+                                out.monitor_events.push(MonitorControlEvent::Invalidate {
+                                    target_actor_hash: Some(a),
+                                    bag: Some(bag_name.to_string()),
+                                    reason: "bag_snapshot".to_string(),
+                                });
+                            } else if !msg.has_field_by_name("dict") {
+                                self.buff_states
+                                    .retain(|(act, b, _), _| !(*act == a && b == bag_name));
+                                out.monitor_events.push(MonitorControlEvent::Invalidate {
+                                    target_actor_hash: Some(a),
+                                    bag: Some(bag_name.to_string()),
+                                    reason: format!(
+                                        "unresolved_bag_operation_{}",
+                                        oper.unwrap_or(0)
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1693,6 +1826,22 @@ impl ProtoDecoderWorker {
                     oper: msg_u32(msg, "oper"),
                     value,
                 });
+            } else if cur_path.len() == 2
+                && cur_path[0].as_key_str() == Some("buffs_data")
+                && cur_path[1].as_key_str() == Some("res_changed_record")
+            {
+                let oper = msg_u32(msg, "oper").unwrap_or(0);
+                if matches!(oper, 2 | 11 | 49) {
+                    let unique_codes: FxHashSet<i64> =
+                        self.resource_rules.values().copied().collect();
+                    for res_code in unique_codes {
+                        res_rows.push(RawResourceRow {
+                            actor,
+                            resource_code: res_code,
+                            remaining: None,
+                        });
+                    }
+                }
             } else if cur_path.len() == 3
                 && cur_path[0].as_key_str() == Some("buffs_data")
                 && cur_path[1].as_key_str() == Some("res_changed_record")
@@ -1751,6 +1900,7 @@ struct PropLeaf {
 fn collect_prop_leaves(
     item: &DynamicMessage,
     parent: &[PropScalar],
+    parent_eid: Option<&[u8]>,
     dict: &SchemaDictionary,
     out: &mut Vec<PropLeaf>,
 ) {
@@ -1778,7 +1928,8 @@ fn collect_prop_leaves(
             }
         }
     }
-    let eid = msg_bytes(item, "eid");
+    let own_eid = msg_bytes(item, "eid");
+    let effective_eid = own_eid.as_deref().or(parent_eid);
     if item.has_field_by_name("value") {
         let value = item
             .get_field_by_name("value")
@@ -1789,7 +1940,7 @@ fn collect_prop_leaves(
         out.push(PropLeaf {
             path: path.clone(),
             value,
-            eid,
+            eid: effective_eid.map(|b| b.to_vec()),
         });
     }
     if item.has_field_by_name("dict") {
@@ -1799,7 +1950,7 @@ fn collect_prop_leaves(
                     if let Value::List(subs) = iv.as_ref() {
                         for s in subs {
                             if let Value::Message(sub_item) = s {
-                                collect_prop_leaves(sub_item, &path, dict, out);
+                                collect_prop_leaves(sub_item, &path, effective_eid, dict, out);
                             }
                         }
                     }
@@ -1817,6 +1968,7 @@ struct RawAttrRow {
     value: Option<PropScalar>,
     wire_kind: Option<&'static str>,
     direct_resource: bool,
+    container_invalidate: bool,
 }
 
 #[derive(Clone)]

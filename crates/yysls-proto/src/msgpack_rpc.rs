@@ -144,7 +144,7 @@ impl DamageHitEvent {
         if self.damage_flags < 0 {
             return None;
         }
-        Some(((self.damage_flags as u64) >> 24) as u8)
+        u8::try_from((self.damage_flags as u64) >> 24).ok()
     }
 
     pub fn is_buff_dmg(&self) -> bool {
@@ -553,7 +553,7 @@ fn decode_behit_inner(
     let strength = val_as_f64(&d[8]);
     let absorbed_heal = val_as_f64(&d[11]);
     let behit_param = format!("{}", d[13]);
-    let damage_flags = val_as_i64(&d[14]).unwrap_or(0);
+    let damage_flags = val_as_i64(&d[14]).unwrap_or(-1);
 
     Ok(DamageHitEvent {
         source_actor_hash: hash_actor_id(src_bytes),

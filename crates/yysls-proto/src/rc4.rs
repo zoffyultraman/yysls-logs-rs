@@ -188,6 +188,9 @@ pub fn find_framing_candidates(
     {
         bail!("RC4 alignment search bounds exceed safety limits");
     }
+    if cipher.len() < cfg.min_records.saturating_mul(6).max(4) {
+        return Ok(Vec::new());
+    }
     let prefix = cfg.max_prefix.min(cipher.len().saturating_sub(10));
     let total_pairs =
         ((cfg.max_cursor - cfg.min_cursor + 1) as u64).saturating_mul((prefix + 1) as u64);

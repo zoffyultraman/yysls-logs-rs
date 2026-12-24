@@ -9,7 +9,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub const RUST_UPDATE_DOMAIN: &str = "yysls-rust-client-update-v1";
 const ED25519_SPKI_PREFIX: [u8; 12] = [
@@ -63,6 +63,30 @@ pub fn is_newer_version(current: &str, candidate: &str) -> Result<bool> {
     Ok(b > a)
 }
 
+pub fn is_safe_update_artifact_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.contains(':')
+        || rel.contains('\\')
+        || rel.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) if !seg.is_empty() => {
+                has_component = true;
+            }
+            _ => return false,
+        }
+    }
+    has_component
+}
+
 pub fn verify_rust_update_envelope(
     envelope: &RustUpdateEnvelope,
     public_key_pem: &str,
@@ -99,40 +123,86 @@ pub fn verify_rust_update_envelope(
         bail!("更新清单版本字段无效");
     }
     for art in &manifest.artifacts {
-        if art.path.contains("..")
-            || art.path.starts_with('/')
-            || art.path.contains('\\')
-            || art.sha256.len() != 64
-        {
+        let valid_sha =
+            art.sha256.len() == 64 && art.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_safe_update_artifact_path(&art.path) || !valid_sha {
             bail!("更新文件路径或摘要无效: {}", art.path);
         }
     }
     Ok(manifest)
 }
 
-/// Windows-safe atomic executable replacement (`cur.exe` -> `cur.exe.old`, `staged.exe` -> `cur.exe`)
-/// verifying SHA-256 before moving.
+/// Windows-safe atomic executable replacement (`cur.exe` -> `cur.exe.old`, `cur.exe.new` -> `cur.exe`)
+/// verifying SHA-256 (case-insensitively) before moving.
 pub fn apply_verified_binary_swap(
     current_exe: &Path,
     staged_bytes: &[u8],
     expected_sha256: &str,
 ) -> Result<()> {
+    if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("期望的 SHA-256 摘要格式无效");
+    }
     let actual = hex::encode(Sha256::digest(staged_bytes));
-    if actual != expected_sha256 {
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
         bail!("下载文件 SHA-256 不匹配：expected {expected_sha256}, got {actual}");
     }
-    let staged_path = current_exe.with_extension("exe.new");
-    let backup_path = current_exe.with_extension("exe.old");
-    fs::write(&staged_path, staged_bytes)?;
-    let _ = fs::remove_file(&backup_path);
-    if current_exe.exists() {
-        fs::rename(current_exe, &backup_path)?;
+
+    let mut staged_os = current_exe.as_os_str().to_os_string();
+    staged_os.push(".new");
+    let staged_path = PathBuf::from(staged_os);
+
+    let mut backup_os = current_exe.as_os_str().to_os_string();
+    backup_os.push(".old");
+    let mut backup_path = PathBuf::from(backup_os);
+
+    struct StagedGuard {
+        path: PathBuf,
+        active: bool,
     }
+    impl Drop for StagedGuard {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+    let mut staged_guard = StagedGuard {
+        path: staged_path.clone(),
+        active: true,
+    };
+
+    fs::write(&staged_path, staged_bytes)?;
+
+    if backup_path.exists() && fs::remove_file(&backup_path).is_err() {
+        let mut fallback_os = current_exe.as_os_str().to_os_string();
+        fallback_os.push(format!(".old.{}", std::process::id()));
+        backup_path = PathBuf::from(fallback_os);
+        let _ = fs::remove_file(&backup_path);
+    }
+
+    let mut moved_old = false;
+    if current_exe.exists() {
+        if let Err(e) = fs::rename(current_exe, &backup_path) {
+            let mut fallback_os = current_exe.as_os_str().to_os_string();
+            fallback_os.push(format!(".old.{}", std::process::id()));
+            let fallback_path = PathBuf::from(fallback_os);
+            if fallback_path != backup_path {
+                let _ = fs::remove_file(&fallback_path);
+                fs::rename(current_exe, &fallback_path)?;
+                backup_path = fallback_path;
+            } else {
+                return Err(e.into());
+            }
+        }
+        moved_old = true;
+    }
+
     if let Err(e) = fs::rename(&staged_path, current_exe) {
-        if backup_path.exists() {
+        if moved_old && backup_path.exists() {
             let _ = fs::rename(&backup_path, current_exe);
         }
         return Err(e.into());
     }
+    staged_guard.active = false;
     Ok(())
 }

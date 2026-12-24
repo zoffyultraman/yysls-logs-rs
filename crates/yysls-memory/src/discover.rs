@@ -368,6 +368,7 @@ fn discover_game_win32(
         );
         if rc == ERROR_INSUFFICIENT_BUFFER {
             buf.resize(buf_len as usize + 4096, 0);
+            buf_len = buf.len() as u32;
             rc = GetAdaptersAddresses(
                 AF_INET as u32,
                 flags,

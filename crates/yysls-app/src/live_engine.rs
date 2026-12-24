@@ -441,6 +441,7 @@ impl LiveOverlayEngine {
             }
             CaptureServiceEvent::TransportGap { .. } => {
                 self.rdps.mark_gap();
+                self.boss_qi.clear_extension_buffs();
                 self.live_buffs.clear();
                 self.cooldown_estimates.clear();
             }
@@ -572,7 +573,12 @@ impl LiveOverlayEngine {
             self.rdps.observe_attribute(attr);
             if attr.status == "invalidated" {
                 if let Some(actor) = attr.target_actor_hash {
-                    if let Some(st) = self.actor_hp.get_mut(&actor) {
+                    let remove_actor = attr.reason.as_deref().is_some_and(|r| {
+                        r.starts_with("observed_aoi_") || r.starts_with("guid_rebound")
+                    });
+                    if remove_actor {
+                        self.actor_hp.remove(&actor);
+                    } else if let Some(st) = self.actor_hp.get_mut(&actor) {
                         st.clear_shield();
                     }
                 } else {
@@ -628,14 +634,34 @@ impl LiveOverlayEngine {
                     }
                 }
                 MonitorControlEvent::Invalidate {
-                    target_actor_hash, ..
+                    target_actor_hash,
+                    bag,
+                    ..
                 } => {
-                    if let Some(a) = target_actor_hash {
-                        self.live_buffs.retain(|(actor, _), _| actor != a);
-                        self.cooldown_estimates.retain(|(actor, _), _| actor != a);
-                    } else {
-                        self.live_buffs.clear();
-                        self.cooldown_estimates.clear();
+                    let target_actor = *target_actor_hash;
+                    self.rdps
+                        .observe_monitor_invalidate(target_actor, bag.as_deref(), obs_ms);
+                    if target_actor.is_none()
+                        || target_actor.is_some_and(|a| self.is_current_boss(a))
+                    {
+                        self.boss_qi.clear_extension_buffs();
+                    }
+                    match (target_actor, bag.as_deref()) {
+                        (Some(a), Some(bag_name)) => {
+                            self.live_buffs
+                                .retain(|(actor, _), inst| *actor != a || inst.bag != bag_name);
+                        }
+                        (Some(a), None) => {
+                            self.live_buffs.retain(|(actor, _), _| *actor != a);
+                            self.cooldown_estimates.retain(|(actor, _), _| *actor != a);
+                        }
+                        (None, Some(bag_name)) => {
+                            self.live_buffs.retain(|_, inst| inst.bag != bag_name);
+                        }
+                        (None, None) => {
+                            self.live_buffs.clear();
+                            self.cooldown_estimates.clear();
+                        }
                     }
                 }
                 MonitorControlEvent::Buff(b) => {
@@ -654,9 +680,20 @@ impl LiveOverlayEngine {
                 {
                     self.current_fight_has_xueji = true;
                 }
-                if matches!(no, 200172 | 200173) && b.kind != "remove_candidate" {
-                    let stacks = b.charge_level.unwrap_or(1).max(1) as u32;
-                    self.boss_qi.observe_extension_buff(no, stacks);
+                if matches!(no, 200172 | 200173)
+                    && b.target_actor_hash.is_none_or(|a| self.is_current_boss(a))
+                {
+                    let inst = b.buff_instance_hash.as_deref().unwrap_or("");
+                    if b.kind == "remove_candidate" || b.kind.contains("clear") {
+                        if inst.is_empty() {
+                            self.boss_qi.clear_extension_buffs();
+                        } else {
+                            self.boss_qi.remove_extension_buff_instance(inst);
+                        }
+                    } else {
+                        let stacks = b.charge_level.unwrap_or(1).clamp(1, u32::MAX as i64) as u32;
+                        self.boss_qi.observe_extension_buff_instance(inst, no, stacks);
+                    }
                 }
             }
             if let Some(ref dir) = cap_dir {
@@ -691,6 +728,14 @@ impl LiveOverlayEngine {
             self.rdps.observe_encounter(ev, obs_iso, obs_ms);
             match ev {
                 EncounterEvent::Identity(ctx) => {
+                    let prev_space = self.current_context.as_ref().map(|c| c.space_hash);
+                    if ctx.space_hash != ActorId(0)
+                        && prev_space.is_some_and(|s| s != ctx.space_hash)
+                    {
+                        self.actor_hp.retain(|actor, _| {
+                            ctx.npcs.iter().any(|npc| npc.actor_hash == *actor)
+                        });
+                    }
                     self.current_context = Some(ctx.clone());
                 }
                 EncounterEvent::BossBattleState {
@@ -799,6 +844,11 @@ impl LiveOverlayEngine {
                     } else {
                         self.current_context = Some(context.clone());
                         self.battle_active = *active;
+                    }
+                    if space_changed {
+                        self.actor_hp.retain(|actor, _| {
+                            context.npcs.iter().any(|npc| npc.actor_hash == *actor)
+                        });
                     }
                     if let Some(ref dir) = cap_dir {
                         let _ = self.ledger.append_json(

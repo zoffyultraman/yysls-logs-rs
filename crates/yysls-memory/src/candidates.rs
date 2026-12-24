@@ -306,6 +306,11 @@ impl CandidateSelector {
         Self::default()
     }
 
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.seen.clear();
+    }
+
     pub fn next(
         &mut self,
         list: &[ConnectionCandidate],
@@ -342,13 +347,11 @@ impl CandidateSelector {
         }
 
         self.pending.sort_by(|a, b| {
+            let pa = preferred_key == Some(a.as_str());
+            let pb = preferred_key == Some(b.as_str());
             let ta = current[a].tier();
             let tb = current[b].tier();
-            ta.cmp(&tb).then_with(|| {
-                let pa = preferred_key == Some(a.as_str());
-                let pb = preferred_key == Some(b.as_str());
-                pb.cmp(&pa)
-            })
+            pb.cmp(&pa).then_with(|| ta.cmp(&tb))
         });
 
         let key = self.pending.first()?.clone();
@@ -364,5 +367,66 @@ impl CandidateSelector {
             preferred: preferred_key == Some(key.as_str()),
             tier,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferred_key_beats_lower_tier_and_reset_retries_immediately() {
+        let remote = RemoteEndpoint {
+            address: Ipv4Addr::new(42, 186, 150, 22),
+            port: 21308,
+        };
+        let direct_tier0 = ConnectionCandidate::Kcp {
+            interface: "\\Device\\NPF_{DIRECT}".to_string(),
+            endpoint: UdpEndpoint {
+                client_address: Ipv4Addr::new(192, 168, 1, 10),
+                client_port: 50001,
+            },
+            remote,
+            envelope: KcpEnvelope::Direct,
+            relay: None,
+            pppoe: false,
+        };
+        let uu_tier2 = ConnectionCandidate::Kcp {
+            interface: "\\Device\\NPF_Loopback".to_string(),
+            endpoint: UdpEndpoint {
+                client_address: Ipv4Addr::new(0, 0, 0, 0),
+                client_port: 50002,
+            },
+            remote,
+            envelope: KcpEnvelope::UuIpv4,
+            relay: Some(LoopbackRelay {
+                address: Ipv4Addr::new(127, 0, 0, 1),
+                port: 16666,
+                client_address: Ipv4Addr::new(127, 0, 0, 1),
+            }),
+            pppoe: false,
+        };
+        let cands = vec![direct_tier0.clone(), uu_tier2.clone()];
+        let pref = uu_tier2.key();
+
+        let mut selector = CandidateSelector::new();
+
+        // Preferred tier-2 candidate must be chosen BEFORE tier-0 direct candidate.
+        let first = selector.next(&cands, "ctx-kcp", Some(pref.as_str())).unwrap();
+        assert_eq!(first.candidate.key(), pref);
+        assert!(first.preferred);
+        assert_eq!(first.tier, 2);
+
+        // Without reset(), selector moves on to the remaining unseen tier-0 candidate.
+        let second = selector.next(&cands, "ctx-kcp", Some(pref.as_str())).unwrap();
+        assert_eq!(second.candidate.key(), direct_tier0.key());
+        assert!(!second.preferred);
+
+        // After a live session ends on the proven candidate, reset() immediately retries preferred_key first.
+        selector.reset();
+        let recovered = selector.next(&cands, "ctx-kcp", Some(pref.as_str())).unwrap();
+        assert_eq!(recovered.candidate.key(), pref);
+        assert!(recovered.preferred);
+        assert_eq!(recovered.tier, 2);
     }
 }

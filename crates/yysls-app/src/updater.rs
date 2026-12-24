@@ -197,18 +197,21 @@ where
     let zip_path = work_dir.join("update.zip");
     let client = build_http_client(180)?;
 
-    // Optional SHA-256 manifest fetch
-    let expected_sha = if let Some(ref sha_url) = info.sha256_url {
-        match client.get(sha_url).send() {
-            Ok(r) if r.status().is_success() => {
-                let text = r.text().unwrap_or_default();
-                parse_sha256_text(&text)
+    // Required SHA-256 manifest fetch whenever the release published a `.sha256` asset
+    let expected_sha = resolve_expected_sha256_with(
+        info.sha256_url.as_deref(),
+        Duration::from_millis(500),
+        |sha_url| {
+            let r = client
+                .get(sha_url)
+                .send()
+                .context("请求 .sha256 校验文件失败")?;
+            if !r.status().is_success() {
+                bail!("HTTP {}", r.status());
             }
-            _ => None,
-        }
-    } else {
-        None
-    };
+            r.text().context("读取 .sha256 校验内容失败")
+        },
+    )?;
 
     log_line(&format!(
         "Updater: downloading {} from {}",
@@ -268,6 +271,42 @@ where
         .context("更新包结构校验失败：未找到 yysls-logs.exe 或 resources/config")?;
     on_progress(100);
     Ok(payload_root)
+}
+
+fn resolve_expected_sha256_with<F>(
+    sha256_url: Option<&str>,
+    retry_delay: Duration,
+    mut fetch_once: F,
+) -> Result<Option<String>>
+where
+    F: FnMut(&str) -> Result<String>,
+{
+    let Some(sha_url) = sha256_url else {
+        return Ok(None);
+    };
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..2 {
+        match fetch_once(sha_url) {
+            Ok(text) => {
+                if let Some(sha) = parse_sha256_text(&text) {
+                    return Ok(Some(sha));
+                }
+                last_err = Some(anyhow::anyhow!(".sha256 校验文件格式无效"));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+        if attempt == 0 && !retry_delay.is_zero() {
+            std::thread::sleep(retry_delay);
+        }
+    }
+    bail!(
+        "获取或解析更新包 SHA-256 校验文件失败（已重试）：{}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "未知错误".to_string())
+    );
 }
 
 pub fn parse_sha256_text(text: &str) -> Option<String> {
@@ -721,6 +760,55 @@ mod tests {
             Some(h)
         );
         assert_eq!(parse_sha256_text("not-a-hash"), None);
+    }
+
+    #[test]
+    fn resolve_expected_sha256_retries_once_and_fails_closed() {
+        let valid = "b".repeat(64);
+
+        // No published .sha256 asset -> Ok(None) without fetching
+        let mut calls = 0usize;
+        let none_res = resolve_expected_sha256_with(None, Duration::ZERO, |_| {
+            calls += 1;
+            Ok(valid.clone())
+        })
+        .unwrap();
+        assert_eq!(none_res, None);
+        assert_eq!(calls, 0);
+
+        // First attempt fails, second succeeds -> recovers cleanly
+        let mut calls = 0usize;
+        let recovered =
+            resolve_expected_sha256_with(Some("https://example/test.sha256"), Duration::ZERO, |_| {
+                calls += 1;
+                if calls == 1 {
+                    bail!("transient network error");
+                }
+                Ok(format!("{valid}  yysls-logs-rs-win-x64.zip\n"))
+            })
+            .unwrap();
+        assert_eq!(recovered, Some(valid.clone()));
+        assert_eq!(calls, 2);
+
+        // Persistent fetch failure -> retries once (2 total attempts) then errors
+        let mut calls = 0usize;
+        let err_fetch =
+            resolve_expected_sha256_with(Some("https://example/test.sha256"), Duration::ZERO, |_| {
+                calls += 1;
+                bail!("HTTP 503");
+            });
+        assert!(err_fetch.is_err());
+        assert_eq!(calls, 2);
+
+        // Malformed .sha256 body -> retries once then errors (never silently skips verification)
+        let mut calls = 0usize;
+        let err_parse =
+            resolve_expected_sha256_with(Some("https://example/test.sha256"), Duration::ZERO, |_| {
+                calls += 1;
+                Ok("<html>bad gateway</html>".to_string())
+            });
+        assert!(err_parse.is_err());
+        assert_eq!(calls, 2);
     }
 
     #[test]
