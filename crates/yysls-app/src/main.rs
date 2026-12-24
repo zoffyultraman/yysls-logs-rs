@@ -34,17 +34,34 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use yysls_capture::session::{CaptureServiceEvent, CaptureServiceHandle};
 use yysls_config::{MonitorBuffCatalog, resolve_resources_dir, verify_core_digests};
 use yysls_storage::session_store::default_data_dir;
 use yysls_types::{ClickThroughMode, OverlayTheme};
 
+struct UiSnapshotBundle {
+    dps: Option<crate::live_engine::DpsUiSnapshot>,
+    buff: crate::live_engine::BuffUiSnapshot,
+    boss: crate::live_engine::BossHpUiSnapshot,
+}
+
+enum EngineMsg {
+    Capture(CaptureServiceEvent),
+    CountdownTick,
+    PinSelfActor(yysls_types::ActorId),
+    AddMonitorTarget { key: String, target: String },
+    RemoveMonitorTarget { key: String, target: String },
+    AddBossMarker(f32),
+    UpdateBossMarker { id: String, percent: f32 },
+    RemoveBossMarker(String),
+    FlushAndShutdown,
+}
+
 enum UiLoopMsg {
     Command(AppCommand),
-    Capture(CaptureServiceEvent),
+    SnapshotReady,
     UpdateState(UpdateUiState),
-    CountdownTick,
 }
 
 fn main() {
@@ -178,8 +195,249 @@ fn main() {
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AppCommand>();
     let (ui_tx, ui_rx) = async_channel::unbounded::<UiLoopMsg>();
+    let (engine_tx, engine_rx) = std::sync::mpsc::channel::<EngineMsg>();
+    let (flush_done_tx, flush_done_rx) = async_channel::bounded::<()>(1);
+    let latest_ui_snap: Arc<std::sync::Mutex<Option<UiSnapshotBundle>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let snap_pending = Arc::new(AtomicBool::new(false));
     let countdown_active = Arc::new(AtomicBool::new(false));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
+
+    // Dedicated background thread owning `LiveOverlayEngine` so disk ledger writes, rDPS
+    // recomputation, and high-frequency packet bursts NEVER block or starve the GPUI UI thread!
+    {
+        let ui_tx_eng = ui_tx.clone();
+        let latest_slot = Arc::clone(&latest_ui_snap);
+        let pending_flag = Arc::clone(&snap_pending);
+        let cd_active = Arc::clone(&countdown_active);
+        let flush_tx = flush_done_tx.clone();
+        std::thread::Builder::new()
+            .name("yysls-live-engine".into())
+            .spawn(move || {
+                const UI_PUSH_MIN_INTERVAL: Duration = Duration::from_millis(33);
+                const MAX_BATCH_EVENTS: usize = 128;
+
+                let mut engine_opt = live_engine_opt;
+                let mut last_logged_status = String::new();
+                let mut last_publish = Instant::now() - UI_PUSH_MIN_INTERVAL;
+                let mut dirty_any = false;
+                let mut dirty_dps = false;
+                let mut force_publish = false;
+
+                let mut apply_one = |msg: EngineMsg,
+                                     engine_opt: &mut Option<LiveOverlayEngine>,
+                                     dirty_any: &mut bool,
+                                     dirty_dps: &mut bool,
+                                     force_publish: &mut bool|
+                 -> bool {
+                    match msg {
+                        EngineMsg::Capture(ev) => {
+                            let is_important = match &ev {
+                                CaptureServiceEvent::Status(st) => {
+                                    let line =
+                                        format!("Capture status: {} | {}", st.message, st.detail);
+                                    if line != last_logged_status {
+                                        log_line(&line);
+                                        last_logged_status = line;
+                                    }
+                                    true
+                                }
+                                CaptureServiceEvent::SessionStarted(meta) => {
+                                    log_line(&format!(
+                                        "Capture session started: id={} pid={} build={} transport={:?} iface={} preset={}",
+                                        meta.session_id,
+                                        meta.pid,
+                                        &meta.client_build_sha256
+                                            [..meta.client_build_sha256.len().min(12)],
+                                        meta.transport,
+                                        meta.capture_interface,
+                                        meta.schema_preset,
+                                    ));
+                                    true
+                                }
+                                CaptureServiceEvent::SessionEnded { reason } => {
+                                    log_line(&format!("Capture session ended: {reason}"));
+                                    true
+                                }
+                                CaptureServiceEvent::TransportGap { .. } => true,
+                                CaptureServiceEvent::Decoded { .. } => false,
+                            };
+                            if let Some(engine) = engine_opt.as_mut() {
+                                engine.handle_capture_event(ev);
+                                *dirty_any = true;
+                                *dirty_dps = true;
+                                if is_important {
+                                    *force_publish = true;
+                                }
+                            }
+                            false
+                        }
+                        EngineMsg::CountdownTick => {
+                            if engine_opt.is_some() {
+                                *dirty_any = true;
+                            }
+                            false
+                        }
+                        EngineMsg::PinSelfActor(aid) => {
+                            if let Some(engine) = engine_opt.as_mut() {
+                                engine.pin_self_actor(aid);
+                                *dirty_any = true;
+                                *dirty_dps = true;
+                                *force_publish = true;
+                            }
+                            false
+                        }
+                        EngineMsg::AddMonitorTarget { key, target } => {
+                            if let Some(engine) = engine_opt.as_mut() {
+                                engine.add_monitor_target(key, &target);
+                                *dirty_any = true;
+                                *force_publish = true;
+                            }
+                            false
+                        }
+                        EngineMsg::RemoveMonitorTarget { key, target } => {
+                            if let Some(engine) = engine_opt.as_mut() {
+                                engine.remove_monitor_target(&key, &target);
+                                *dirty_any = true;
+                                *force_publish = true;
+                            }
+                            false
+                        }
+                        EngineMsg::AddBossMarker(pct) => {
+                            if let Some(engine) = engine_opt.as_mut() {
+                                engine.add_boss_marker(pct);
+                                *dirty_any = true;
+                                *force_publish = true;
+                            }
+                            false
+                        }
+                        EngineMsg::UpdateBossMarker { id, percent } => {
+                            if let Some(engine) = engine_opt.as_mut() {
+                                engine.update_boss_marker(&id, percent);
+                                *dirty_any = true;
+                                *force_publish = true;
+                            }
+                            false
+                        }
+                        EngineMsg::RemoveBossMarker(id) => {
+                            if let Some(engine) = engine_opt.as_mut() {
+                                engine.remove_boss_marker(&id);
+                                *dirty_any = true;
+                                *force_publish = true;
+                            }
+                            false
+                        }
+                        EngineMsg::FlushAndShutdown => true,
+                    }
+                };
+
+                loop {
+                    let mut should_exit = false;
+                    let recv_res = if dirty_any {
+                        let wait = UI_PUSH_MIN_INTERVAL.saturating_sub(last_publish.elapsed());
+                        if wait.is_zero() {
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        } else {
+                            engine_rx.recv_timeout(wait)
+                        }
+                    } else {
+                        engine_rx
+                            .recv()
+                            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    };
+
+                    match recv_res {
+                        Ok(first) => {
+                            if apply_one(
+                                first,
+                                &mut engine_opt,
+                                &mut dirty_any,
+                                &mut dirty_dps,
+                                &mut force_publish,
+                            ) {
+                                should_exit = true;
+                            } else {
+                                // Drain burst in batches so high packet rates coalesce cleanly.
+                                let batch_start = Instant::now();
+                                for _ in 0..MAX_BATCH_EVENTS {
+                                    if batch_start.elapsed() >= Duration::from_millis(16) {
+                                        break;
+                                    }
+                                    match engine_rx.try_recv() {
+                                        Ok(next) => {
+                                            if apply_one(
+                                                next,
+                                                &mut engine_opt,
+                                                &mut dirty_any,
+                                                &mut dirty_dps,
+                                                &mut force_publish,
+                                            ) {
+                                                should_exit = true;
+                                                break;
+                                            }
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            should_exit = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            should_exit = true;
+                        }
+                    }
+
+                    if should_exit {
+                        if let Some(engine) = engine_opt.as_mut() {
+                            engine.flush_and_close();
+                        }
+                        let _ = flush_tx.try_send(());
+                        break;
+                    }
+
+                    if dirty_any
+                        && (force_publish || last_publish.elapsed() >= UI_PUSH_MIN_INTERVAL)
+                    {
+                        if let Some(engine) = engine_opt.as_mut() {
+                            cd_active.store(engine.has_active_countdowns(), Ordering::Relaxed);
+                            let now = Utc::now().timestamp_millis();
+                            let bundle = UiSnapshotBundle {
+                                dps: if dirty_dps {
+                                    Some(engine.snapshot_dps(now))
+                                } else {
+                                    None
+                                },
+                                buff: engine.snapshot_buffs(now),
+                                boss: engine.snapshot_boss_hp(now),
+                            };
+                            if let Ok(mut slot) = latest_slot.lock() {
+                                // Preserve any unconsumed DPS snapshot when coalescing a Buff-only tick
+                                let merged_dps = bundle
+                                    .dps
+                                    .or_else(|| slot.as_mut().and_then(|old| old.dps.take()));
+                                *slot = Some(UiSnapshotBundle {
+                                    dps: merged_dps,
+                                    buff: bundle.buff,
+                                    boss: bundle.boss,
+                                });
+                            }
+                            if !pending_flag.swap(true, Ordering::SeqCst) {
+                                let _ = ui_tx_eng.send_blocking(UiLoopMsg::SnapshotReady);
+                            }
+                        }
+                        dirty_any = false;
+                        dirty_dps = false;
+                        force_publish = false;
+                        last_publish = Instant::now();
+                    }
+                }
+            })
+            .ok();
+    }
 
     // Forward AppCommands into unified UI loop
     {
@@ -198,7 +456,7 @@ fn main() {
 
     // Conditional 10 Hz countdown ticker (0 CPU when no active buffs or Boss Qi exhaustion)
     {
-        let ui_tx = ui_tx.clone();
+        let engine_tx_cd = engine_tx.clone();
         let active = Arc::clone(&countdown_active);
         let stop = Arc::clone(&shutdown_flag);
         std::thread::Builder::new()
@@ -207,7 +465,7 @@ fn main() {
                 while !stop.load(Ordering::Relaxed) {
                     if active.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(100));
-                        if ui_tx.send_blocking(UiLoopMsg::CountdownTick).is_err() {
+                        if engine_tx_cd.send(EngineMsg::CountdownTick).is_err() {
                             break;
                         }
                     } else {
@@ -235,12 +493,12 @@ fn main() {
         match CaptureServiceHandle::start(res.clone(), data_dir.clone()) {
             Ok(handle) => {
                 let cap_rx = handle.receiver().clone();
-                let ui_tx = ui_tx.clone();
+                let engine_tx_cap = engine_tx.clone();
                 std::thread::Builder::new()
                     .name("yysls-capture-bridge".into())
                     .spawn(move || {
                         while let Ok(ev) = cap_rx.recv_blocking() {
-                            if ui_tx.send_blocking(UiLoopMsg::Capture(ev)).is_err() {
+                            if engine_tx_cap.send(EngineMsg::Capture(ev)).is_err() {
                                 break;
                             }
                         }
@@ -415,12 +673,16 @@ fn main() {
                 cmd_tx.clone(),
             );
 
-            // 3. Unified event-driven UI loop (zero idle polling)
+            // 3. Lightweight non-blocking UI loop (zero disk I/O or rDPS compute on UI thread!)
             let digest_for_uploader = digest_summary.clone();
             let res_for_uploader = resources_dir.clone();
             let data_for_uploader = data_dir.clone();
             let cmd_tx_loop = cmd_tx.clone();
             let ui_tx_loop = ui_tx.clone();
+            let engine_tx_loop = engine_tx.clone();
+            let latest_ui_loop = Arc::clone(&latest_ui_snap);
+            let snap_pending_loop = Arc::clone(&snap_pending);
+            let flush_tx_timeout = flush_done_tx.clone();
             cx.spawn(async move |cx| {
                 let _keep_tray_alive = tray;
                 let mut capture_service = capture_service;
@@ -429,59 +691,22 @@ fn main() {
                 let mut show_buff = initial_layout.show_buff;
                 let mut show_boss = initial_layout.show_boss_hp;
                 let click_mode = initial_mode;
-                let mut last_logged_status = String::new();
                 let mut available_update: Option<ReleaseUpdateInfo> = None;
                 let mut update_busy = false;
 
                 while let Ok(msg) = ui_rx.recv().await {
                     match msg {
-                        UiLoopMsg::Capture(ev) => {
-                            match &ev {
-                                CaptureServiceEvent::Status(st) => {
-                                    let line =
-                                        format!("Capture status: {} | {}", st.message, st.detail);
-                                    if line != last_logged_status {
-                                        log_line(&line);
-                                        last_logged_status = line;
-                                    }
-                                }
-                                CaptureServiceEvent::SessionStarted(meta) => {
-                                    log_line(&format!(
-                                        "Capture session started: id={} pid={} build={} transport={:?} iface={} preset={}",
-                                        meta.session_id,
-                                        meta.pid,
-                                        &meta.client_build_sha256
-                                            [..meta.client_build_sha256.len().min(12)],
-                                        meta.transport,
-                                        meta.capture_interface,
-                                        meta.schema_preset,
-                                    ));
-                                }
-                                CaptureServiceEvent::SessionEnded { reason } => {
-                                    log_line(&format!("Capture session ended: {reason}"));
-                                }
-                                _ => {}
-                            }
-                            if let Some(ref mut engine) = live_engine_opt {
-                                engine.handle_capture_event(ev);
-                                countdown_active
-                                    .store(engine.has_active_countdowns(), Ordering::Relaxed);
-                                let now = Utc::now().timestamp_millis();
-                                let dps_snap = engine.snapshot_dps(now);
-                                let buff_snap = engine.snapshot_buffs(now);
-                                let boss_snap = engine.snapshot_boss_hp(now);
-                                if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                    cx.update(|cx| {
-                                        cv.update(cx, |v, cx| {
-                                            v.update_all_live(
-                                                Some(dps_snap),
-                                                buff_snap,
-                                                boss_snap,
-                                                cx,
-                                            );
-                                        });
+                        UiLoopMsg::SnapshotReady => {
+                            snap_pending_loop.store(false, Ordering::SeqCst);
+                            let snap_opt = latest_ui_loop.lock().ok().and_then(|mut g| g.take());
+                            if let (Some(snap), Some(cv)) =
+                                (snap_opt, canvas_view_cell.borrow().clone())
+                            {
+                                cx.update(|cx| {
+                                    cv.update(cx, |v, cx| {
+                                        v.update_all_live(snap.dps, snap.buff, snap.boss, cx);
                                     });
-                                }
+                                });
                             }
                         }
                         UiLoopMsg::UpdateState(st) => {
@@ -505,22 +730,6 @@ fn main() {
                                 cx.update(|cx| {
                                     cv.update(cx, |v, cx| v.set_update_state(st, cx));
                                 });
-                            }
-                        }
-                        UiLoopMsg::CountdownTick => {
-                            if let Some(ref mut engine) = live_engine_opt {
-                                let now = Utc::now().timestamp_millis();
-                                let buff_snap = engine.snapshot_buffs(now);
-                                let boss_snap = engine.snapshot_boss_hp(now);
-                                countdown_active
-                                    .store(engine.has_active_countdowns(), Ordering::Relaxed);
-                                if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                    cx.update(|cx| {
-                                        cv.update(cx, |v, cx| {
-                                            v.update_all_live(None, buff_snap, boss_snap, cx);
-                                        });
-                                    });
-                                }
                             }
                         }
                         UiLoopMsg::Command(cmd) => {
@@ -769,107 +978,48 @@ fn main() {
                                     });
                                 }
                                 AppCommand::PinSelfActor(aid) => {
-                                    if let Some(ref mut engine) = live_engine_opt {
-                                        engine.pin_self_actor(aid);
-                                        let now = Utc::now().timestamp_millis();
-                                        let dps = engine.snapshot_dps(now);
-                                        let buff = engine.snapshot_buffs(now);
-                                        let boss = engine.snapshot_boss_hp(now);
-                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                            cx.update(|cx| {
-                                                cv.update(cx, |v, cx| {
-                                                    v.update_all_live(Some(dps), buff, boss, cx);
-                                                });
-                                            });
-                                        }
-                                    }
+                                    let _ = engine_tx_loop.send(EngineMsg::PinSelfActor(aid));
                                 }
                                 AppCommand::AddMonitorTarget { key, target } => {
-                                    if let Some(ref mut engine) = live_engine_opt {
-                                        engine.add_monitor_target(key, &target);
-                                        let now = Utc::now().timestamp_millis();
-                                        let buff = engine.snapshot_buffs(now);
-                                        let boss = engine.snapshot_boss_hp(now);
-                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                            cx.update(|cx| {
-                                                cv.update(cx, |v, cx| {
-                                                    v.update_all_live(None, buff, boss, cx);
-                                                });
-                                            });
-                                        }
-                                    }
+                                    let _ = engine_tx_loop
+                                        .send(EngineMsg::AddMonitorTarget { key, target });
                                 }
                                 AppCommand::RemoveMonitorTarget { key, target } => {
-                                    if let Some(ref mut engine) = live_engine_opt {
-                                        engine.remove_monitor_target(&key, &target);
-                                        let now = Utc::now().timestamp_millis();
-                                        let buff = engine.snapshot_buffs(now);
-                                        let boss = engine.snapshot_boss_hp(now);
-                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                            cx.update(|cx| {
-                                                cv.update(cx, |v, cx| {
-                                                    v.update_all_live(None, buff, boss, cx);
-                                                });
-                                            });
-                                        }
-                                    }
+                                    let _ = engine_tx_loop
+                                        .send(EngineMsg::RemoveMonitorTarget { key, target });
                                 }
                                 AppCommand::AddBossMarker(pct) => {
-                                    if let Some(ref mut engine) = live_engine_opt {
-                                        engine.add_boss_marker(pct);
-                                        let now = Utc::now().timestamp_millis();
-                                        let buff = engine.snapshot_buffs(now);
-                                        let boss = engine.snapshot_boss_hp(now);
-                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                            cx.update(|cx| {
-                                                cv.update(cx, |v, cx| {
-                                                    v.update_all_live(None, buff, boss, cx);
-                                                });
-                                            });
-                                        }
-                                    }
+                                    let _ = engine_tx_loop.send(EngineMsg::AddBossMarker(pct));
                                 }
                                 AppCommand::UpdateBossMarker { id, percent } => {
-                                    if let Some(ref mut engine) = live_engine_opt {
-                                        engine.update_boss_marker(&id, percent);
-                                        let now = Utc::now().timestamp_millis();
-                                        let buff = engine.snapshot_buffs(now);
-                                        let boss = engine.snapshot_boss_hp(now);
-                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                            cx.update(|cx| {
-                                                cv.update(cx, |v, cx| {
-                                                    v.update_all_live(None, buff, boss, cx);
-                                                });
-                                            });
-                                        }
-                                    }
+                                    let _ = engine_tx_loop
+                                        .send(EngineMsg::UpdateBossMarker { id, percent });
                                 }
                                 AppCommand::RemoveBossMarker(id) => {
-                                    if let Some(ref mut engine) = live_engine_opt {
-                                        engine.remove_boss_marker(&id);
-                                        let now = Utc::now().timestamp_millis();
-                                        let buff = engine.snapshot_buffs(now);
-                                        let boss = engine.snapshot_boss_hp(now);
-                                        if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                            cx.update(|cx| {
-                                                cv.update(cx, |v, cx| {
-                                                    v.update_all_live(None, buff, boss, cx);
-                                                });
-                                            });
-                                        }
-                                    }
+                                    let _ = engine_tx_loop.send(EngineMsg::RemoveBossMarker(id));
                                 }
                                 AppCommand::Quit => {
                                     shutdown_flag.store(true, Ordering::SeqCst);
-                                    if let Some(ref mut svc) = capture_service {
-                                        svc.stop();
-                                    }
-                                    if let Some(ref mut engine) = live_engine_opt {
-                                        engine.flush_and_close();
-                                    }
+                                    let _ = engine_tx_loop.send(EngineMsg::FlushAndShutdown);
                                     if let Some(h) = canvas_handle.borrow().as_ref() {
                                         h.set_quitting();
                                     }
+                                    if let Some(mut svc) = capture_service.take() {
+                                        std::thread::Builder::new()
+                                            .name("yysls-capture-stop".into())
+                                            .spawn(move || svc.stop())
+                                            .ok();
+                                    }
+                                    // Bounded non-blocking wait (max 400ms) for engine flush before exit
+                                    let timeout_tx = flush_tx_timeout.clone();
+                                    std::thread::Builder::new()
+                                        .name("yysls-quit-timeout".into())
+                                        .spawn(move || {
+                                            std::thread::sleep(Duration::from_millis(400));
+                                            let _ = timeout_tx.try_send(());
+                                        })
+                                        .ok();
+                                    let _ = flush_done_rx.recv().await;
                                     cx.update(|cx| cx.quit());
                                     break;
                                 }

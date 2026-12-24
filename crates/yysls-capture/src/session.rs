@@ -297,6 +297,7 @@ pub fn align_kcp_init_buffer(
     let mut best_cipher_bytes = 0usize;
     let mut best_framing_cands = 0usize;
     let mut best_valid_cands = 0usize;
+    let mut last_align_err: Option<String> = None;
 
     for ((src_ip, src_port, dst_ip, dst_port, conv), pushes) in by_route {
         if pushes.is_empty() {
@@ -393,66 +394,20 @@ pub fn align_kcp_init_buffer(
             continue;
         }
 
-        let min_cursor = row_ends
-            .iter()
-            .filter(|(t, _)| *t < snap_ms - 3_500)
-            .map(|(_, e)| *e)
-            .last()
-            .unwrap_or(0);
-        let max_cursor = row_ends
-            .iter()
-            .filter(|(t, _)| *t <= snap_ms + 3_500)
-            .map(|(_, e)| *e)
-            .last()
-            .unwrap_or(cipher_bytes.len())
-            .min(cipher_bytes.len());
-
-        let mut aligned_opt: Option<AlignmentResult> = None;
-        if max_cursor >= min_cursor {
-            let narrow_cfg = AlignConfig {
-                min_cursor,
-                max_cursor,
-                max_prefix: 4096,
-                ..Default::default()
-            };
-            if let Ok(res) = align_late_state(&snapshot.rc4_state, &cipher_bytes, &narrow_cfg, schema)
-            {
-                best_framing_cands = best_framing_cands.max(res.framing_candidates);
-                best_valid_cands = best_valid_cands.max(res.validated_candidates);
-                if res.unique && res.round_trip_verified {
-                    aligned_opt = Some(res);
-                }
-            }
+        let (found, f_cands, v_cands, err_opt) =
+            try_align_windowed(&snapshot.rc4_state, &cipher_bytes, &row_ends, snap_ms, schema);
+        best_framing_cands = best_framing_cands.max(f_cands);
+        best_valid_cands = best_valid_cands.max(v_cands);
+        if let Some(err) = err_opt {
+            last_align_err = Some(err);
         }
-
-        // Fallback to full init buffer if narrow timestamp window missed due to clock skew or idle burst
-        if aligned_opt.is_none()
-            && cipher_bytes.len() <= 512 * 1024
-            && (min_cursor > 0 || max_cursor < cipher_bytes.len())
-        {
-            let wide_cfg = AlignConfig {
-                min_cursor: 0,
-                max_cursor: cipher_bytes.len(),
-                max_prefix: 4096,
-                ..Default::default()
-            };
-            if let Ok(res) = align_late_state(&snapshot.rc4_state, &cipher_bytes, &wide_cfg, schema)
-            {
-                best_framing_cands = best_framing_cands.max(res.framing_candidates);
-                best_valid_cands = best_valid_cands.max(res.validated_candidates);
-                if res.unique && res.round_trip_verified {
-                    aligned_opt = Some(res);
-                }
-            }
-        }
-
-        let Some(aligned) = aligned_opt else {
+        let Some((aligned, win_start)) = found else {
             continue;
         };
         let Some(mut live_rc4) = aligned.state_at_start.clone() else {
             continue;
         };
-        let plain = live_rc4.crypt(&cipher_bytes);
+        let plain = live_rc4.crypt(&cipher_bytes[win_start..]);
         let mut bs = BlockStream::new();
         let skip = aligned.discarded_prefix_bytes.unwrap_or(0).min(plain.len());
         if skip < plain.len() {
@@ -483,8 +438,12 @@ pub fn align_kcp_init_buffer(
         bail!(
             "{}",
             if matches.is_empty() {
+                let err_suffix = last_align_err
+                    .as_deref()
+                    .map(|e| format!(", err={e}"))
+                    .unwrap_or_default();
                 format!(
-                    "candidate-protocol-mismatch: KCP 尚未得到唯一通过协议校验的状态 (udp={}, kcp_ok={}, push={}, ordered={}, bytes={}, framing={}, valid={})",
+                    "candidate-protocol-mismatch: KCP 尚未得到唯一通过协议校验的状态 (udp={}, kcp_ok={}, push={}, ordered={}, bytes={}, framing={}, valid={}{})",
                     packets.len(),
                     unwrapped_pkts,
                     push_segs_total,
@@ -492,6 +451,7 @@ pub fn align_kcp_init_buffer(
                     best_cipher_bytes,
                     best_framing_cands,
                     best_valid_cands,
+                    err_suffix,
                 )
             } else {
                 "candidate-protocol-mismatch: KCP 有多个协议校验结果，未选择连接".to_string()
@@ -500,6 +460,113 @@ pub fn align_kcp_init_buffer(
     }
 
     Ok(matches.pop().unwrap())
+}
+
+/// Run staged RC4 late-state alignment on bounded slices around the snapshot cursor so
+/// heavy 10-man combat bursts (250 KB - 1 MB in 12s) NEVER trip `max_probe_pairs`.
+fn try_align_windowed(
+    snapshot: &Rc4State,
+    cipher_bytes: &[u8],
+    row_ends: &[(i64, usize)],
+    snap_ms: i64,
+    schema: &GateClientSchema,
+) -> (Option<(AlignmentResult, usize)>, usize, usize, Option<String>) {
+    // `(max_prefix, chunk_span)` pairs strictly below `max_probe_pairs = 300_000_000`:
+    //   - 512  × 262_145 = 134.5M pairs (~5 ms on Rayon, hits >99% of streams immediately)
+    //   - 4096 ×  61_441 = 251.7M pairs (covers large RPC blocks without ever tripping budget)
+    const STAGES: &[(usize, usize)] = &[(512, 256 * 1024), (4096, 60 * 1024)];
+
+    let mut best_framing = 0usize;
+    let mut best_valid = 0usize;
+    let mut last_err: Option<String> = None;
+
+    let mut attempt_range = |abs_min: usize,
+                             abs_max: usize,
+                             max_prefix: usize,
+                             chunk_span: usize|
+     -> Option<(AlignmentResult, usize)> {
+        if abs_max < abs_min || cipher_bytes.len() < 64 {
+            return None;
+        }
+        let mut c_min = abs_min;
+        loop {
+            let c_max = c_min.saturating_add(chunk_span).min(abs_max);
+            let win_start = c_min.saturating_sub(8 * 1024);
+            let win_end = c_max.saturating_add(48 * 1024).min(cipher_bytes.len());
+            let slice = &cipher_bytes[win_start..win_end];
+            if slice.len() >= 64 {
+                let rel_min = c_min - win_start;
+                let rel_max = (c_max - win_start).min(slice.len());
+                let cfg = AlignConfig {
+                    min_cursor: rel_min,
+                    max_cursor: rel_max,
+                    max_prefix,
+                    ..Default::default()
+                };
+                match align_late_state(snapshot, slice, &cfg, schema) {
+                    Ok(mut res) => {
+                        best_framing = best_framing.max(res.framing_candidates);
+                        best_valid = best_valid.max(res.validated_candidates);
+                        if res.unique && res.round_trip_verified {
+                            res.cursor = res.cursor.map(|c| win_start + c);
+                            return Some((res, win_start));
+                        }
+                        if res.validated_candidates > 1 {
+                            return None;
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                    }
+                }
+            }
+            if c_max >= abs_max {
+                break;
+            }
+            c_min = c_max + 1;
+        }
+        None
+    };
+
+    // Time-windowed search around snapshot timestamp first (fast path first across stages)
+    let mut time_ranges: Vec<(usize, usize)> = Vec::with_capacity(2);
+    for half_win_ms in [1_500i64, 3_500i64] {
+        let min_c = row_ends
+            .iter()
+            .filter(|(t, _)| *t < snap_ms - half_win_ms)
+            .map(|(_, e)| *e)
+            .last()
+            .unwrap_or(0);
+        let max_c = row_ends
+            .iter()
+            .filter(|(t, _)| *t <= snap_ms + half_win_ms)
+            .map(|(_, e)| *e)
+            .last()
+            .unwrap_or(cipher_bytes.len())
+            .min(cipher_bytes.len());
+        if time_ranges.last() != Some(&(min_c, max_c)) {
+            time_ranges.push((min_c, max_c));
+        }
+    }
+
+    for &(max_prefix, chunk_span) in STAGES {
+        for &(min_c, max_c) in &time_ranges {
+            if let Some(found) = attempt_range(min_c, max_c, max_prefix, chunk_span) {
+                return (Some(found), best_framing, best_valid, last_err);
+            }
+        }
+    }
+
+    // Full-buffer fallback when snapshot clock skew exceeds ±3.5s (bounded to 1 MiB)
+    if cipher_bytes.len() <= 1024 * 1024 {
+        for &(max_prefix, chunk_span) in STAGES {
+            if let Some(found) = attempt_range(0, cipher_bytes.len(), max_prefix, chunk_span) {
+                return (Some(found), best_framing, best_valid, last_err);
+            }
+        }
+    }
+
+    (None, best_framing, best_valid, last_err)
 }
 
 fn unwrap_seq32(raw: u32, reference: u64) -> u64 {
@@ -547,6 +614,8 @@ impl CaptureServiceHandle {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        // Close the bounded channel BEFORE joining so a full channel can never deadlock `send_blocking`.
+        self.rx.close();
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -979,21 +1048,12 @@ fn run_capture_service_loop(
             &selected.candidate,
             resources_dir,
             &schema,
+            &hint_file,
+            &mut last_hint,
             stop,
             tx,
         ) {
-            Ok(()) => {
-                // Save validated routing hint on clean session start/exit
-                let hint = RoutingHint {
-                    pid: game.pid,
-                    process_start_filetime: game.process_start_filetime,
-                    client_build_sha256: image_sha256,
-                    process_path: game.module_path.to_string_lossy().to_string(),
-                    candidate_key: selected.candidate.key(),
-                };
-                let _ = yysls_storage::session_store::atomic_write_json(&hint_file, &hint);
-                last_hint = Some(hint);
-            }
+            Ok(()) => {}
             Err(e) => {
                 let msg = e.to_string();
                 let is_cand_retry = msg.starts_with("candidate-");
@@ -1081,6 +1141,8 @@ fn run_single_candidate_session(
     candidate: &ConnectionCandidate,
     resources_dir: &Path,
     schema: &GateClientSchema,
+    hint_file: &Path,
+    last_hint: &mut Option<RoutingHint>,
     stop: &AtomicBool,
     tx: &async_channel::Sender<CaptureServiceEvent>,
 ) -> Result<()> {
@@ -1194,7 +1256,21 @@ fn run_single_candidate_session(
         .unwrap_or_default();
     let mut decoder = ProtoDecoderWorker::new(live_schema, dict, resource_rules);
 
-    let announce_live = || {
+    let mut announced_live = false;
+    let announce_live = |announced: &mut bool, hint_slot: &mut Option<RoutingHint>| {
+        *announced = true;
+        // Persist the proven game port/interface IMMEDIATELY so recovery after a transient
+        // KCP gap retries the known active port FIRST instead of scanning dead UDP ports!
+        let hint = RoutingHint {
+            pid: game.pid,
+            process_start_filetime: game.process_start_filetime,
+            client_build_sha256: image_sha256.to_string(),
+            process_path: game.module_path.to_string_lossy().to_string(),
+            candidate_key: candidate.key(),
+        };
+        let _ = yysls_storage::session_store::atomic_write_json(hint_file, &hint);
+        *hint_slot = Some(hint);
+
         let session_id = format!(
             "{:016x}",
             Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
@@ -1229,10 +1305,10 @@ fn run_single_candidate_session(
     let mut last_health_check = Instant::now();
 
     // Phase E: Align RC4 + proto2 FIRST, then announce SessionStarted / LiveReady!
-    match candidate {
+    let live_res: Result<()> = (|| match candidate {
         ConnectionCandidate::Tcp { .. } => {
             let mut handoff = align_tcp_init_buffer(&init_tcp, &snapshot, schema)?;
-            announce_live();
+            announce_live(&mut announced_live, last_hint);
             let mut queue: VecDeque<CaptureEvent> = VecDeque::new();
             while let Ok(ev) = rx.try_recv() {
                 queue.push_back(ev);
@@ -1328,13 +1404,14 @@ fn run_single_candidate_session(
                     _ => {}
                 }
             }
+            Ok(())
         }
         ConnectionCandidate::Kcp {
             envelope, remote, ..
         } => {
             let mut handoff =
                 align_kcp_init_buffer(&init_udp, *envelope, *remote, &snapshot, schema)?;
-            announce_live();
+            announce_live(&mut announced_live, last_hint);
             while !stop.load(Ordering::Relaxed) {
                 match rx.try_recv() {
                     Ok(CaptureEvent::Packet(ParsedL4Packet::Udp(u))) => {
@@ -1405,14 +1482,19 @@ fn run_single_candidate_session(
                     _ => {}
                 }
             }
+            Ok(())
         }
-    }
+    })();
 
     live_cap.stop();
-    let _ = tx.send_blocking(CaptureServiceEvent::SessionEnded {
-        reason: "capture-ended".to_string(),
-    });
-    Ok(())
+    if announced_live {
+        let reason = match &live_res {
+            Ok(()) => "capture-ended".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let _ = tx.send_blocking(CaptureServiceEvent::SessionEnded { reason });
+    }
+    live_res
 }
 
 fn process_plain_chunk(

@@ -396,6 +396,131 @@ mod tests {
     }
 
     #[test]
+    fn kcp_init_handoff_aligns_heavy_300kb_combat_burst_without_budget_error() {
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, Value};
+
+        fn encode_kcp_seg(conv: u32, cmd: u8, sn: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0u8; 24 + payload.len()];
+            out[0..4].copy_from_slice(&conv.to_le_bytes());
+            out[4] = cmd;
+            out[12..16].copy_from_slice(&sn.to_le_bytes());
+            out[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            out[24..].copy_from_slice(payload);
+            out
+        }
+
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+
+        let mut sample_bodies: Vec<Vec<u8>> = Vec::new();
+        for mi in 0..schema.method_count() as u16 {
+            let Some(desc) = schema.method_descriptor(mi) else {
+                continue;
+            };
+            let mut msg = DynamicMessage::new(desc.clone());
+            let mut set_any = false;
+            let mut all_req_ok = true;
+            for f in desc.fields() {
+                if f.is_list() || f.is_map() {
+                    if f.cardinality() == prost_reflect::Cardinality::Required {
+                        all_req_ok = false;
+                    }
+                    continue;
+                }
+                let val = match f.kind() {
+                    Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => Some(Value::I32(1)),
+                    Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => Some(Value::I64(1)),
+                    Kind::Uint32 | Kind::Fixed32 => Some(Value::U32(1)),
+                    Kind::Uint64 | Kind::Fixed64 => Some(Value::U64(1)),
+                    Kind::Bool => Some(Value::Bool(true)),
+                    Kind::String => Some(Value::String("ok".to_string())),
+                    Kind::Bytes => Some(Value::Bytes(vec![1, 2, 3, 4].into())),
+                    _ => None,
+                };
+                if let Some(v) = val {
+                    msg.set_field(&f, v);
+                    set_any = true;
+                } else if f.cardinality() == prost_reflect::Cardinality::Required {
+                    all_req_ok = false;
+                }
+            }
+            if set_any && all_req_ok {
+                let mut body = mi.to_le_bytes().to_vec();
+                body.extend_from_slice(&msg.encode_to_vec());
+                if schema.decode_rpc_body(&body).is_ok() {
+                    sample_bodies.push(body);
+                    if sample_bodies.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(sample_bodies.len(), 2);
+
+        // Build ~300 KB of continuous valid framed RPCs (reproducing real 275 KB 10-man combat burst!)
+        let mut plain = Vec::with_capacity(320 * 1024);
+        let mut idx = 0usize;
+        while plain.len() < 300 * 1024 {
+            let body = &sample_bodies[idx % 2];
+            plain.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain.extend_from_slice(body);
+            idx += 1;
+        }
+
+        let snap_cursor = plain.len() / 2;
+        let mut enc = Rc4State::init_from_key(b"kcp-heavy-300kb-burst-test").unwrap();
+        let mut cipher = Vec::with_capacity(plain.len());
+        let mut snap_state = None;
+        for (i, &b) in plain.iter().enumerate() {
+            if i == snap_cursor {
+                snap_state = Some(enc.clone());
+            }
+            cipher.push(b ^ enc.step());
+        }
+
+        // Split into 1,000 ~300B KCP segments spanning 12,000 ms (matching 22:31:12 real log!)
+        let conv = 0xCAFE_BABEu32;
+        let src_ip = Ipv4Addr::new(42, 186, 150, 22);
+        let dst_ip = Ipv4Addr::new(192, 168, 31, 222);
+        let remote = RemoteEndpoint {
+            address: src_ip,
+            port: 21308,
+        };
+        let chunk_sz = 300usize;
+        let total_chunks = (cipher.len() + chunk_sz - 1) / chunk_sz;
+        let mut pkts = Vec::with_capacity(total_chunks);
+        for (i, ch) in cipher.chunks(chunk_sz).enumerate() {
+            let ts = 1_000 + ((i as i64) * 12_000) / (total_chunks as i64);
+            pkts.push(CapturedUdpPacket {
+                frame: (i + 1) as u64,
+                observed_at_ms: ts,
+                src_ip,
+                src_port: 21308,
+                dst_ip,
+                dst_port: 63514,
+                payload: encode_kcp_seg(conv, IKCP_CMD_PUSH, 80_000 + i as u32, ch),
+            });
+        }
+
+        let snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Kcp,
+            remote_endpoint: Some(remote),
+            rc4_state: snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145ea9438,
+            snapshot_at_ms: 7_000,
+            snapshot_at_utc: "2026-12-24T22:31:06.000Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let handoff =
+            align_kcp_init_buffer(&pkts, KcpEnvelope::Direct, remote, &snapshot, &schema).unwrap();
+        assert_eq!(handoff.conversation, conv);
+        assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
+    }
+
+    #[test]
     fn probe_npcap_runs_without_panicking() {
         let report = probe_npcap();
         let _ = report.summary_line();

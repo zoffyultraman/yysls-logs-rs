@@ -245,6 +245,8 @@ impl LiveCaptureHandle {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        // Close the bounded channel BEFORE joining so a full channel can never deadlock `send_blocking`.
+        self.rx.close();
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }

@@ -545,6 +545,7 @@ impl SimpleRdpsStream {
             } => {
                 self.apply_identity_context(context, *initial, t_ms);
                 if *active && !*initial && *previous_active == Some(false) {
+                    self.prune_old_buff_history(t_ms.saturating_sub(60_000));
                     let mut hits = Vec::new();
                     for h in self.pending.drain(..) {
                         if h.timestamp_ms >= t_ms - 1000 && self.npcs.contains(&h.target_actor_hash)
@@ -614,6 +615,35 @@ impl SimpleRdpsStream {
         }
     }
 
+    /// Drop closed buff intervals that ended well before the newly started encounter,
+    /// preventing unbounded memory/CPU growth across multi-hour raid sessions.
+    fn prune_old_buff_history(&mut self, keep_after_ms: i64) {
+        if self.buff_history.len() < 512 {
+            return;
+        }
+        let open_indices: FxHashSet<usize> = self.open_history.values().copied().collect();
+        let mut new_hist = Vec::with_capacity(self.buff_history.len().min(1024));
+        let mut remap: FxHashMap<usize, usize> = FxHashMap::default();
+        for (old_idx, iv) in self.buff_history.drain(..).enumerate() {
+            if open_indices.contains(&old_idx) || iv.end_ms >= keep_after_ms {
+                let new_idx = new_hist.len();
+                if open_indices.contains(&old_idx) {
+                    remap.insert(old_idx, new_idx);
+                }
+                new_hist.push(iv);
+            }
+        }
+        self.buff_history = new_hist;
+        self.open_history.retain(|_, idx| {
+            if let Some(&mapped) = remap.get(idx) {
+                *idx = mapped;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub fn has_active_encounter(&self) -> bool {
         self.current.as_ref().is_some_and(|c| c.end_ms.is_none())
     }
@@ -631,6 +661,7 @@ impl SimpleRdpsStream {
     /// or after a statistic counter reset/regression without an intervening `BossBattleState`.
     pub fn start_fallback_encounter(&mut self, npc_no: i64, observed_at: &str, t_ms: i64) {
         self.last_time_ms = self.last_time_ms.max(t_ms);
+        self.prune_old_buff_history(t_ms.saturating_sub(60_000));
         let mut hits = Vec::new();
         for h in self.pending.drain(..) {
             if h.timestamp_ms >= t_ms - 1000
