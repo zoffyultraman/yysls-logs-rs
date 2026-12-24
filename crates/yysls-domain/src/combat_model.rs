@@ -13,6 +13,8 @@ pub struct EncounterClock {
     pub npc_no: i64,
     pub start_ms: i64,
     pub end_ms: Option<i64>,
+    #[serde(default)]
+    pub space_hash: Option<ActorId>,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +24,8 @@ pub struct LiveEncounter {
     pub actors: FxHashMap<ActorId, ActorStatisticRow>,
     pub first_observed_ms: i64,
     pub last_observed_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    pub space_hash: Option<ActorId>,
     pub authoritative_seconds: Option<f64>,
     pub finalized: bool,
     pub estimated_start_ms: Option<i64>,
@@ -46,13 +50,20 @@ impl LiveEncounter {
         let Some(start_ms) = start else {
             return (None, "unavailable");
         };
-        let mut end = self.last_observed_ms;
-        if is_live_healthy && !self.finalized && now_ms >= end && now_ms - end <= 3500 {
-            end = now_ms;
-        }
-        if let Some(c_end) = self.clock.as_ref().and_then(|c| c.end_ms) {
-            end = c_end;
-        }
+        let fixed_end = self
+            .clock
+            .as_ref()
+            .and_then(|c| c.end_ms)
+            .or(self.ended_at_ms);
+        let end = if let Some(e) = fixed_end {
+            e
+        } else {
+            let mut e = self.last_observed_ms;
+            if is_live_healthy && !self.finalized && now_ms >= e && now_ms - e <= 3500 {
+                e = now_ms;
+            }
+            e
+        };
         let secs = ((end - start_ms).max(0) as f64) / 1000.0;
         (if secs > 0.0 { Some(secs) } else { None }, basis)
     }
@@ -80,7 +91,18 @@ impl CombatModel {
                     clk.end_ms = Some(end_ms.max(clk.start_ms));
                 }
             }
+            if fight.ended_at_ms.is_none() {
+                fight.ended_at_ms = Some(end_ms.max(fight.first_observed_ms));
+            }
             fight.finalized = true;
+        }
+    }
+
+    pub fn set_current_space_hash_if_none(&mut self, space: ActorId) {
+        if let Some(fight) = self.current.as_mut() {
+            if fight.space_hash.is_none() {
+                fight.space_hash = Some(space);
+            }
         }
     }
 
@@ -143,6 +165,8 @@ impl CombatModel {
                 actors: FxHashMap::default(),
                 first_observed_ms: observed_ms,
                 last_observed_ms: observed_ms,
+                ended_at_ms: None,
+                space_hash: clock.as_ref().and_then(|c| c.space_hash),
                 authoritative_seconds: None,
                 finalized: false,
                 estimated_start_ms,
@@ -152,14 +176,32 @@ impl CombatModel {
         }
 
         let fight = self.current.as_mut().unwrap();
-        let any_growth = actors.iter().any(|a| {
-            let prev = fight.actors.get(&a.id_hash).map(|x| x.damage).unwrap_or(0.0);
-            a.damage > prev
-        });
-        if any_growth && fight.finalized {
-            fight.authoritative_seconds = None;
-            fight.finalized = false;
+        let already_ended = fight.finalized
+            || fight.ended_at_ms.is_some()
+            || fight.clock.as_ref().is_some_and(|c| c.end_ms.is_some());
+        if already_ended {
+            // Once an encounter has ended (kill/wipe/map-exit), NEVER wipe `authoritative_seconds`,
+            // NEVER un-finalize on trailing post-kill DoT ticks with `time_cost_seconds == 0`,
+            // and NEVER advance `last_observed_ms` on stale carry-over heartbeats in the next map!
+            let end_anchor = fight
+                .clock
+                .as_ref()
+                .and_then(|c| c.end_ms)
+                .or(fight.ended_at_ms);
+            let within_settle_grace = end_anchor.is_none_or(|e| observed_ms <= e + 2_500);
+            let supplies_missing_tc =
+                time_cost_seconds > 0.0 && fight.authoritative_seconds.is_none();
+            if within_settle_grace || supplies_missing_tc {
+                for a in actors {
+                    fight.actors.insert(a.id_hash, a.clone());
+                }
+                if time_cost_seconds > 0.0 {
+                    fight.authoritative_seconds = Some(time_cost_seconds);
+                }
+            }
+            return;
         }
+
         for a in actors {
             fight.actors.insert(a.id_hash, a.clone());
         }
@@ -174,12 +216,20 @@ impl CombatModel {
                     .map(|e| e >= clk.start_ms && fight.first_observed_ms <= e + 2500)
                     .unwrap_or(true)
             {
+                if fight.space_hash.is_none() {
+                    fight.space_hash = clk.space_hash;
+                }
+                if clk.end_ms.is_some() {
+                    fight.ended_at_ms = clk.end_ms;
+                    fight.finalized = true;
+                }
                 fight.clock = Some(clk);
             }
         }
 
         if time_cost_seconds > 0.0 {
             fight.authoritative_seconds = Some(time_cost_seconds);
+            fight.ended_at_ms.get_or_insert(observed_ms);
             fight.finalized = true;
         }
     }

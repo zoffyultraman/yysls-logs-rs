@@ -490,4 +490,76 @@ mod tests {
         cm.ingest("s1", 151, 0.0, 60_000, &[row(50_000.0)], None);
         assert_eq!(cm.history.len(), 2);
     }
+
+    #[test]
+    fn combat_model_freezes_boss1_across_trailing_dots_and_boss2_map_transition() {
+        let mut cm = combat_model::CombatModel::new();
+        let p1 = ActorId(1);
+        let p2 = ActorId(2);
+        let space1 = ActorId(0x1111);
+        let space2 = ActorId(0x2222);
+        let mk = |id: ActorId, dmg: f64| yysls_proto::msgpack_rpc::ActorStatisticRow {
+            id_hash: id,
+            damage: dmg,
+            heal: 0.0,
+            absorb_dmg: 0.0,
+        };
+
+        // 1. Pull Boss 1 (npc=151) on space1 with server clock
+        let clk1 = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 151,
+            start_ms: 100_000,
+            end_ms: None,
+            space_hash: Some(space1),
+        };
+        cm.ingest("s1", 151, 0.0, 101_000, &[mk(p1, 100_000.0), mk(p2, 80_000.0)], Some(clk1.clone()));
+        cm.ingest("s1", 151, 0.0, 227_000, &[mk(p1, 35_000_000.0), mk(p2, 29_000_000.0)], Some(clk1.clone()));
+
+        // 2. Boss 1 dies at 227.8s: server sends authoritative time_cost=127.81s + BossBattleState(false)
+        cm.ingest("s1", 151, 127.81, 227_800, &[mk(p1, 35_200_000.0), mk(p2, 29_062_913.0)], Some(clk1.clone()));
+        cm.mark_clock_ended(227_900);
+
+        // 3. 1s later: trailing DoT +66k arrives with time_cost=0.0 (reproducing real log -010!)
+        // Must NEVER wipe authoritative_seconds or un-finalize!
+        cm.ingest("s1", 151, 0.0, 228_900, &[mk(p1, 35_266_203.0), mk(p2, 29_062_913.0)], Some(clk1.clone()));
+        let cur = cm.current.as_ref().unwrap();
+        assert!(cur.finalized);
+        assert_eq!(cur.authoritative_seconds, Some(127.81));
+        assert!((cur.duration_seconds(350_000, true).0.unwrap() - 127.81).abs() < 1e-6);
+
+        // 4. 2 minutes later on Boss 2's map: stale Boss 1 heartbeat with tc=0.0 & departed teammate!
+        cm.ingest("s1", 151, 0.0, 348_000, &[mk(p1, 35_266_203.0)], None);
+        let cur = cm.current.as_ref().unwrap();
+        assert_eq!(cur.authoritative_seconds, Some(127.81));
+        assert!((cur.duration_seconds(349_000, true).0.unwrap() - 127.81).abs() < 1e-6);
+        assert_eq!(cur.actors.len(), 2);
+
+        // 5. Boss 2 (npc=152) pulled on space2 with fresh clock -> archives Boss 1 cleanly & runs Boss 2!
+        let clk2 = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 152,
+            start_ms: 400_000,
+            end_ms: None,
+            space_hash: Some(space2),
+        };
+        cm.ingest("s1", 152, 0.0, 405_000, &[mk(p1, 500_000.0)], Some(clk2.clone()));
+        assert_eq!(cm.history.len(), 1);
+        assert_eq!(cm.history[0].npc_no, 151);
+        let boss2 = cm.current.as_ref().unwrap();
+        assert_eq!(boss2.npc_no, 152);
+        assert!(!boss2.finalized);
+        assert!((boss2.duration_seconds(405_000, true).0.unwrap() - 5.0).abs() < 1e-6);
+
+        // 6. Map exit without `tc > 0` and without clock still freezes at `ended_at_ms`!
+        let mut cm2 = combat_model::CombatModel::new();
+        cm2.ingest("s1", 153, 0.0, 10_000, &[mk(p1, 0.0)], None);
+        cm2.ingest("s1", 153, 0.0, 11_000, &[mk(p1, 100_000.0)], None);
+        cm2.ingest("s1", 153, 0.0, 71_000, &[mk(p1, 5_000_000.0)], None);
+        cm2.mark_clock_ended(71_500);
+        cm2.ingest("s1", 153, 0.0, 190_000, &[mk(p1, 5_000_000.0)], None);
+        let frozen = cm2.current.as_ref().unwrap();
+        let (dur, _) = frozen.duration_seconds(191_000, true);
+        assert!((dur.unwrap() - 61.0).abs() < 1e-6);
+    }
 }

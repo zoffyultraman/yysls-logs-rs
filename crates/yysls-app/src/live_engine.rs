@@ -701,12 +701,15 @@ impl LiveOverlayEngine {
                     space_hash,
                     context,
                 } => {
-                    self.current_context = Some(context.clone());
-                    self.battle_active = *active;
+                    let prev_space = self.current_context.as_ref().map(|c| c.space_hash);
+                    let space_changed = prev_space.is_some_and(|s| s != *space_hash);
+
                     if *active && !*initial && *previous_active == Some(false) {
                         self.archive_current_fight_snapshot(obs_ms);
                         self.combat.archive();
                         self.finalize_active_battle_ledger();
+                        self.current_context = Some(context.clone());
+                        self.battle_active = true;
                         self.last_finalized_battle = None;
                         self.actor_school_totals.clear();
                         self.boss_qi = BossQiTracker::default();
@@ -715,6 +718,7 @@ impl LiveOverlayEngine {
                         }
                         self.last_rdps_snapshot = None;
                         self.current_fight_has_xueji = false;
+                        self.last_stat_npc_no = None;
                         self.battle_counter += 1;
                         let sid = self
                             .session_meta
@@ -724,9 +728,12 @@ impl LiveOverlayEngine {
                         let bid = format!("{sid}-{:03}", self.battle_counter);
                         self.current_clock = Some(EncounterClock {
                             session_id: sid.to_string(),
-                            npc_no: self.last_stat_npc_no.unwrap_or(0),
+                            // Always bind to the first live StatisticRpc of THIS encounter, never
+                            // inheriting the previous boss's `npc_no` in multi-boss dungeons!
+                            npc_no: 0,
                             start_ms: obs_ms,
                             end_ms: None,
+                            space_hash: Some(*space_hash),
                         });
                         self.active_battle_ledger = Some(ActiveBattleLedger {
                             id: bid.clone(),
@@ -750,16 +757,48 @@ impl LiveOverlayEngine {
                             );
                             let _ = self.ledger.flush();
                         }
-                    } else if !*active && !*initial {
-                        if let Some(clk) = self.current_clock.as_mut() {
-                            clk.end_ms = Some(obs_ms);
+                    } else if (!*active && !*initial) || *initial || space_changed {
+                        // Fight ended (`!active && !initial`) OR we transitioned into a new map/space
+                        // (e.g., entering Boss 2's map sends `active=false, initial=true, space=S2`).
+                        // Freeze & archive Boss 1 BEFORE switching `current_context` to the new map!
+                        let has_open_fight =
+                            self.combat.current.as_ref().is_some_and(|c| !c.finalized)
+                                || self
+                                    .current_clock
+                                    .as_ref()
+                                    .is_some_and(|c| c.end_ms.is_none())
+                                || self.active_battle_ledger.is_some();
+                        if has_open_fight {
+                            if let Some(clk) = self.current_clock.as_mut() {
+                                if clk.end_ms.is_none() {
+                                    clk.end_ms = Some(obs_ms);
+                                }
+                            }
+                            self.combat.mark_clock_ended(obs_ms);
+                            self.archive_current_fight_snapshot(obs_ms);
+                            if let Some(bl) = self.active_battle_ledger.as_mut() {
+                                if bl.end_iso.is_none() && !*initial {
+                                    bl.end_iso = Some(obs_iso.to_string());
+                                }
+                            }
+                            self.finalize_active_battle_ledger();
                         }
-                        self.combat.mark_clock_ended(obs_ms);
-                        self.archive_current_fight_snapshot(obs_ms);
-                        if let Some(bl) = self.active_battle_ledger.as_mut() {
-                            bl.end_iso = Some(obs_iso.to_string());
+                        self.current_context = Some(context.clone());
+                        self.battle_active = *active;
+                        if *initial || space_changed {
+                            // Detach previous space's clock & ledger so stale Boss 1 heartbeats on
+                            // Boss 2's map never mutate Boss 1's battle or Boss 2's HP bar label!
+                            self.current_clock = None;
+                            self.last_finalized_battle = None;
+                            self.last_stat_npc_no = None;
+                            self.boss_qi = BossQiTracker::default();
+                            for st in self.actor_hp.values_mut() {
+                                st.clear_shield();
+                            }
                         }
-                        self.finalize_active_battle_ledger();
+                    } else {
+                        self.current_context = Some(context.clone());
+                        self.battle_active = *active;
                     }
                     if let Some(ref dir) = cap_dir {
                         let _ = self.ledger.append_json(
@@ -783,6 +822,27 @@ impl LiveOverlayEngine {
                     space_hash,
                     context,
                 } => {
+                    if self.combat.current.as_ref().is_some_and(|c| !c.finalized)
+                        || self
+                            .current_clock
+                            .as_ref()
+                            .is_some_and(|c| c.end_ms.is_none())
+                        || self.active_battle_ledger.is_some()
+                    {
+                        if let Some(clk) = self.current_clock.as_mut() {
+                            if clk.end_ms.is_none() {
+                                clk.end_ms = Some(obs_ms);
+                            }
+                        }
+                        self.combat.mark_clock_ended(obs_ms);
+                        self.archive_current_fight_snapshot(obs_ms);
+                        if let Some(bl) = self.active_battle_ledger.as_mut() {
+                            if bl.end_iso.is_none() {
+                                bl.end_iso = Some(obs_iso.to_string());
+                            }
+                        }
+                        self.finalize_active_battle_ledger();
+                    }
                     if let Some(ref dir) = cap_dir {
                         let ev_json = json!({
                             "source": src_json,
@@ -897,16 +957,45 @@ impl LiveOverlayEngine {
             match stat {
                 StatisticRpc::Live(live) => {
                     let total_dmg: f64 = live.actors.iter().map(|a| a.damage).sum();
-                    let will_reset = self.combat.current.as_ref().is_some_and(|c| {
-                        let regressed = live.actors.iter().any(|a| {
-                            c.actors
-                                .get(&a.id_hash)
-                                .is_some_and(|old| a.damage < old.damage)
-                        });
-                        let cleared_to_zero =
-                            total_dmg <= 0.0 && c.actors.values().any(|a| a.damage > 0.0);
-                        c.npc_no != live.npc_no || regressed || cleared_to_zero
-                    });
+                    let cur_space = self.current_context.as_ref().map(|c| c.space_hash);
+                    let (will_reset, is_stale_ended) = match self.combat.current.as_ref() {
+                        Some(c) => {
+                            let regressed = live.actors.iter().any(|a| {
+                                c.actors
+                                    .get(&a.id_hash)
+                                    .is_some_and(|old| a.damage < old.damage)
+                            });
+                            let cleared_to_zero =
+                                total_dmg <= 0.0 && c.actors.values().any(|a| a.damage > 0.0);
+                            let reset = c.npc_no != live.npc_no || regressed || cleared_to_zero;
+                            let ended = c.finalized
+                                || c.ended_at_ms.is_some()
+                                || c.clock.as_ref().is_some_and(|clk| clk.end_ms.is_some());
+                            let diff_space = c.space_hash.is_some()
+                                && cur_space.is_some()
+                                && c.space_hash != cur_space;
+                            let end_anchor = c
+                                .clock
+                                .as_ref()
+                                .and_then(|clk| clk.end_ms)
+                                .or(c.ended_at_ms);
+                            let past_grace = end_anchor.is_some_and(|e| obs_ms > e + 2_500);
+                            let supplies_missing_tc = live.time_cost_seconds > 0.0
+                                && c.authoritative_seconds.is_none()
+                                && !diff_space;
+                            let stale = !reset
+                                && ended
+                                && !self.battle_active
+                                && (diff_space || (past_grace && !supplies_missing_tc));
+                            (reset, stale)
+                        }
+                        None => (false, false),
+                    };
+                    if is_stale_ended {
+                        // Ignore stale Boss 1 StatisticRpc heartbeats carried over after battle end
+                        // or after entering Boss 2's map (which otherwise keep ticking DPS & rDPS!).
+                        continue;
+                    }
                     if will_reset {
                         // Archive the completed/wiped pull BEFORE `combat.ingest` resets it!
                         self.archive_current_fight_snapshot(obs_ms);
@@ -952,6 +1041,9 @@ impl LiveOverlayEngine {
                         &live.actors,
                         self.current_clock.clone(),
                     );
+                    if let Some(sp) = cur_space {
+                        self.combat.set_current_space_hash_if_none(sp);
+                    }
                     if total_dmg > 0.0 && live.npc_no != 0 {
                         self.rdps.observe_statistic(
                             live.npc_no,
@@ -1224,6 +1316,7 @@ impl LiveOverlayEngine {
             .combat
             .current
             .as_ref()
+            .filter(|c| c.space_hash.is_none_or(|s| s == ctx.space_hash))
             .map(|c| c.npc_no)
             .or(self.last_stat_npc_no);
         let gd_sha = self
@@ -1331,6 +1424,19 @@ impl LiveOverlayEngine {
 
     fn build_current_fight_snapshot(&self, now_ms: i64) -> Option<ArchivedFightSnapshot> {
         let fight = self.combat.current.as_ref()?;
+        let cur_space = self.current_context.as_ref().map(|c| c.space_hash);
+        // Once an encounter has ended and the player entered a different boss map, keep showing
+        // its exact archived frozen snapshot so Boss 2's map context never alters Boss 1's title,
+        // duration, or DPS/rDPS!
+        if fight.finalized
+            && fight.space_hash.is_some()
+            && cur_space.is_some()
+            && fight.space_hash != cur_space
+        {
+            if let Some(archived) = self.archived_fights.iter().find(|a| a.id == fight.id) {
+                return Some(archived.clone());
+            }
+        }
         let (dur_opt, _) = fight.duration_seconds(now_ms, self.capture_live);
         let duration_secs = dur_opt.filter(|&d| d.is_finite() && d >= 0.1);
 

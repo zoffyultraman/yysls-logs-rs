@@ -586,6 +586,11 @@ impl SimpleRdpsStream {
 
     fn apply_identity_context(&mut self, ctx: &EncounterIdentityContext, initial: bool, t_ms: i64) {
         if initial && self.space_hash != Some(ctx.space_hash) {
+            if let Some(c) = self.current.as_mut() {
+                if c.end_ms.is_none() {
+                    c.end_ms = Some(t_ms);
+                }
+            }
             for (_, idx) in self.open_history.drain() {
                 if let Some(iv) = self.buff_history.get_mut(idx) {
                     iv.end_ms = iv.end_ms.min(t_ms);
