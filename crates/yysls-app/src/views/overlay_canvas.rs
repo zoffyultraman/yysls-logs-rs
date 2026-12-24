@@ -1748,15 +1748,22 @@ impl OverlayCanvasView {
                             }
                         };
 
+                        let is_self_row = row.is_self;
+
                         div()
                             .relative()
                             .h(sp(28.0))
                             .rounded(sp(3.5))
                             .overflow_hidden()
-                            .bg(if row_i % 2 == 1 {
+                            .bg(if is_self_row {
+                                rgba(0xE8C4_7C1E)
+                            } else if row_i % 2 == 1 {
                                 hud.bg_row_alt
                             } else {
                                 rgba(0x0000_0000)
+                            })
+                            .when(is_self_row, |el| {
+                                el.border_1().border_color(rgba(0xE8C4_7C88))
                             })
                             .flex()
                             .items_center()
@@ -1769,7 +1776,10 @@ impl OverlayCanvasView {
                                     .bottom_0()
                                     .left_0()
                                     .w(gpui::relative(ratio as f32))
-                                    .bg(rgb_alpha(row.school_rgb, 0.28)),
+                                    .bg(rgb_alpha(
+                                        row.school_rgb,
+                                        if is_self_row { 0.36 } else { 0.28 },
+                                    )),
                             )
                             // Crisp left school-color accent strip
                             .child(
@@ -1779,7 +1789,11 @@ impl OverlayCanvasView {
                                     .bottom_0()
                                     .left_0()
                                     .w(sp(3.0))
-                                    .bg(rgb(row.school_rgb)),
+                                    .bg(if is_self_row && privacy {
+                                        hud.accent_gold
+                                    } else {
+                                        rgb(row.school_rgb)
+                                    }),
                             )
                             .child(
                                 div()
@@ -1794,7 +1808,14 @@ impl OverlayCanvasView {
                                             .w(sp(22.0))
                                             .font_family(MONO_FONT)
                                             .text_size(sp(11.5))
-                                            .text_color(hud.text_secondary)
+                                            .when(is_self_row, |d| {
+                                                d.font_weight(gpui::FontWeight::BOLD)
+                                            })
+                                            .text_color(if is_self_row {
+                                                hud.accent_gold
+                                            } else {
+                                                hud.text_secondary
+                                            })
                                             .child(if row.is_mechanic {
                                                 "机".to_string()
                                             } else {
@@ -1810,21 +1831,28 @@ impl OverlayCanvasView {
                                             .overflow_hidden()
                                             .child(
                                                 div()
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(if row.is_self && !privacy {
+                                                    .font_weight(if is_self_row {
+                                                        gpui::FontWeight::SEMIBOLD
+                                                    } else {
+                                                        gpui::FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if is_self_row {
                                                         hud.accent_gold
                                                     } else {
                                                         hud.text_primary
                                                     })
                                                     .child(display_name),
                                             )
-                                            .when(row.is_self && !privacy, |el| {
+                                            .when(is_self_row, |el| {
                                                 el.child(
                                                     div()
                                                         .px(sp(4.0))
                                                         .rounded(sp(2.5))
-                                                        .bg(rgba(0xE8C4_7C33))
+                                                        .bg(rgba(0xE8C4_7C38))
+                                                        .border_1()
+                                                        .border_color(rgba(0xE8C4_7C77))
                                                         .text_size(sp(9.5))
+                                                        .font_weight(gpui::FontWeight::BOLD)
                                                         .text_color(hud.accent_gold)
                                                         .child("我"),
                                                 )
@@ -1842,7 +1870,14 @@ impl OverlayCanvasView {
                                             .font_family(MONO_FONT)
                                             .text_size(sp(12.0))
                                             .text_right()
-                                            .text_color(hud.text_secondary)
+                                            .when(is_self_row, |d| {
+                                                d.font_weight(gpui::FontWeight::SEMIBOLD)
+                                            })
+                                            .text_color(if is_self_row {
+                                                hud.text_primary
+                                            } else {
+                                                hud.text_secondary
+                                            })
                                             .child(col_total),
                                     )
                                     .child(
@@ -1851,7 +1886,14 @@ impl OverlayCanvasView {
                                             .font_family(MONO_FONT)
                                             .text_size(sp(12.0))
                                             .text_right()
-                                            .text_color(hud.text_secondary)
+                                            .when(is_self_row, |d| {
+                                                d.font_weight(gpui::FontWeight::SEMIBOLD)
+                                            })
+                                            .text_color(if is_self_row {
+                                                hud.text_primary
+                                            } else {
+                                                hud.text_secondary
+                                            })
                                             .child(col_rate),
                                     )
                                     .when(tab == DpsTab::Damage, |el| {
