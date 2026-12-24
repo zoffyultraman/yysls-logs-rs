@@ -14,6 +14,7 @@ use chrono::Utc;
 use gpui::prelude::*;
 use gpui::{Context, Entity, MouseButton, Window, div, px, rgb, rgba};
 use gpui_component::input::{Input, InputState};
+use gpui_component::scroll::ScrollableElement;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -727,6 +728,7 @@ impl Render for UploaderWindowView {
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .overflow_hidden()
                     // Left Sidebar: Account, Tasks, Settings, Npcap
@@ -734,6 +736,7 @@ impl Render for UploaderWindowView {
                         div()
                             .w(px(280.0))
                             .h_full()
+                            .min_h_0()
                             .p(px(12.0))
                             .bg(rgb(0x151a24))
                             .border_r_1()
@@ -741,6 +744,8 @@ impl Render for UploaderWindowView {
                             .flex()
                             .flex_col()
                             .gap(px(12.0))
+                            .overflow_y_scrollbar()
+                            .id("uploader-sidebar-scroll")
                             // Account Card
                             .child(
                                 card_box("官网账号登录")
@@ -905,6 +910,7 @@ impl Render for UploaderWindowView {
                     .child(
                         div()
                             .flex_1()
+                            .min_h_0()
                             .h_full()
                             .p(px(12.0))
                             .flex()
@@ -914,6 +920,7 @@ impl Render for UploaderWindowView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_h_0()
                                     .flex()
                                     .gap(px(10.0))
                                     .overflow_hidden()
@@ -922,6 +929,7 @@ impl Render for UploaderWindowView {
                                         div()
                                             .w(px(260.0))
                                             .h_full()
+                                            .min_h_0()
                                             .p(px(10.0))
                                             .rounded(px(6.0))
                                             .bg(rgb(0x181f2c))
@@ -943,10 +951,13 @@ impl Render for UploaderWindowView {
                                             .child(
                                                 div()
                                                     .flex_1()
+                                                    .min_h_0()
                                                     .flex()
                                                     .flex_col()
                                                     .gap(px(4.0))
-                                                    .overflow_hidden()
+                                                    .pr(px(8.0))
+                                                    .overflow_y_scrollbar()
+                                                    .id("uploader-sessions-scroll")
                                                     .when(self.sessions.is_empty(), |e| {
                                                         e.child(
                                                             div()
@@ -958,12 +969,12 @@ impl Render for UploaderWindowView {
                                                     .children(
                                                         self.sessions
                                                             .iter()
-                                                            .take(14)
                                                             .enumerate()
                                                             .map(|(idx, s)| {
                                                                 let active =
                                                                     selected_sess == Some(idx);
                                                                 div()
+                                                                    .flex_shrink_0()
                                                                     .px(px(8.0))
                                                                     .py(px(5.0))
                                                                     .rounded(px(4.0))
@@ -995,6 +1006,7 @@ impl Render for UploaderWindowView {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_h_0()
                                             .h_full()
                                             .p(px(10.0))
                                             .rounded(px(6.0))
@@ -1059,10 +1071,16 @@ impl Render for UploaderWindowView {
                                             .child(
                                                 div()
                                                     .flex_1()
+                                                    .min_h_0()
                                                     .flex()
                                                     .flex_col()
                                                     .gap(px(3.0))
-                                                    .overflow_hidden()
+                                                    .pr(px(10.0))
+                                                    .overflow_y_scrollbar()
+                                                    .id(format!(
+                                                        "uploader-battles-scroll-{}",
+                                                        selected_sess.unwrap_or(usize::MAX)
+                                                    ))
                                                     .when(self.loading_battles, |e| {
                                                         e.child(
                                                             div()
@@ -1072,13 +1090,14 @@ impl Render for UploaderWindowView {
                                                         )
                                                     })
                                                     .children(
-                                                        self.battles.iter().take(12).map(|b| {
+                                                        self.battles.iter().map(|b| {
                                                             let checked = self
                                                                 .selected_fight_paths
                                                                 .contains(&b.path);
                                                             let path_key = b.path.clone();
                                                             let is_kill = b.outcome == "kill";
                                                             div()
+                                                                .flex_shrink_0()
                                                                 .px(px(8.0))
                                                                 .py(px(4.0))
                                                                 .rounded(px(4.0))
@@ -1191,6 +1210,7 @@ impl Render for UploaderWindowView {
                             .child(
                                 div()
                                     .h(px(210.0))
+                                    .flex_shrink_0()
                                     .p(px(10.0))
                                     .rounded(px(6.0))
                                     .bg(rgb(0x181f2c))
@@ -1247,10 +1267,13 @@ impl Render for UploaderWindowView {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_h_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(4.0))
-                                            .overflow_hidden()
+                                            .pr(px(10.0))
+                                            .overflow_y_scrollbar()
+                                            .id("uploader-queue-scroll")
                                             .children(self.queue.iter().map(|q| {
                                                 let url_opt = q.report_url.clone();
                                                 let status_text = match q.status.as_str() {
@@ -1266,6 +1289,7 @@ impl Render for UploaderWindowView {
                                                     other => other.to_string(),
                                                 };
                                                 div()
+                                                    .flex_shrink_0()
                                                     .px(px(8.0))
                                                     .py(px(5.0))
                                                     .rounded(px(4.0))
