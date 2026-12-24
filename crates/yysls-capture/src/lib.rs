@@ -9,12 +9,17 @@ pub use probe::{NpcapAdapter, NpcapProbeReport, is_process_elevated, locate_wpca
 mod tests {
     use super::*;
     use crate::l2_l4::{
-        CapturedTcpPacket, DLT_EN10MB, DLT_NULL, ParsedL4Packet, parse_link_layer_packet,
+        CapturedTcpPacket, CapturedUdpPacket, DLT_EN10MB, DLT_NULL, ParsedL4Packet,
+        parse_link_layer_packet,
     };
-    use crate::session::align_tcp_init_buffer;
+    use crate::session::{align_kcp_init_buffer, align_tcp_init_buffer};
     use std::net::Ipv4Addr;
     use yysls_memory::state_reader::{Rc4SnapshotResult, TransportProtocol};
     use yysls_proto::descriptor::GateClientSchema;
+    use yysls_proto::kcp::{
+        IKCP_CMD_ACK, IKCP_CMD_PUSH, IKCP_CMD_WASK, IKCP_CMD_WINS, KcpEnvelope, RemoteEndpoint,
+        parse_segments,
+    };
     use yysls_proto::rc4::Rc4State;
 
     fn build_ipv4_tcp(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
@@ -236,6 +241,158 @@ mod tests {
         let handoff = align_tcp_init_buffer(&pkts, &snapshot, &schema).unwrap();
         assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
         assert_eq!(handoff.origin_seq, 10_000);
+    }
+
+    #[test]
+    fn kcp_init_handoff_ignores_ack_wask_zero_sn_and_aligns_rc4() {
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, Value};
+
+        fn encode_kcp_seg(conv: u32, cmd: u8, sn: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0u8; 24 + payload.len()];
+            out[0..4].copy_from_slice(&conv.to_le_bytes());
+            out[4] = cmd;
+            out[12..16].copy_from_slice(&sn.to_le_bytes());
+            out[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            out[24..].copy_from_slice(payload);
+            out
+        }
+
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+
+        let mut sample_bodies: Vec<Vec<u8>> = Vec::new();
+        for mi in 0..schema.method_count() as u16 {
+            let Some(desc) = schema.method_descriptor(mi) else {
+                continue;
+            };
+            let mut msg = DynamicMessage::new(desc.clone());
+            let mut set_any = false;
+            let mut all_req_ok = true;
+            for f in desc.fields() {
+                if f.is_list() || f.is_map() {
+                    if f.cardinality() == prost_reflect::Cardinality::Required {
+                        all_req_ok = false;
+                    }
+                    continue;
+                }
+                let val = match f.kind() {
+                    Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => Some(Value::I32(1)),
+                    Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => Some(Value::I64(1)),
+                    Kind::Uint32 | Kind::Fixed32 => Some(Value::U32(1)),
+                    Kind::Uint64 | Kind::Fixed64 => Some(Value::U64(1)),
+                    Kind::Bool => Some(Value::Bool(true)),
+                    Kind::String => Some(Value::String("ok".to_string())),
+                    Kind::Bytes => Some(Value::Bytes(vec![1, 2, 3, 4].into())),
+                    _ => None,
+                };
+                if let Some(v) = val {
+                    msg.set_field(&f, v);
+                    set_any = true;
+                } else if f.cardinality() == prost_reflect::Cardinality::Required {
+                    all_req_ok = false;
+                }
+            }
+            if set_any && all_req_ok {
+                let mut body = mi.to_le_bytes().to_vec();
+                body.extend_from_slice(&msg.encode_to_vec());
+                if schema.decode_rpc_body(&body).is_ok() {
+                    sample_bodies.push(body);
+                    if sample_bodies.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(sample_bodies.len(), 2);
+
+        let mut plain = Vec::new();
+        for idx in 0..14usize {
+            let body = &sample_bodies[idx % 2];
+            plain.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain.extend_from_slice(body);
+        }
+
+        let snap_cursor = plain.len() / 2;
+        let mut enc = Rc4State::init_from_key(b"kcp-handoff-alignment-test").unwrap();
+        let mut cipher = Vec::with_capacity(plain.len());
+        let mut snap_state = None;
+        for (idx, &b) in plain.iter().enumerate() {
+            if idx == snap_cursor {
+                snap_state = Some(enc.clone());
+            }
+            cipher.push(b ^ enc.step());
+        }
+
+        // Split into 5 KCP PUSH segments: 0..3 continuous init run, 4 arrives live, 5 arrived early!
+        let part = cipher.len() / 5;
+        let c0 = &cipher[0..part];
+        let c1 = &cipher[part..part * 2];
+        let c2 = &cipher[part * 2..part * 3];
+        let c3 = &cipher[part * 3..part * 4];
+        let c4 = &cipher[part * 4..];
+
+        let conv = 0x1234_5678u32;
+        let src_ip = Ipv4Addr::new(42, 186, 150, 22);
+        let dst_ip = Ipv4Addr::new(192, 168, 31, 222);
+        let remote = RemoteEndpoint {
+            address: src_ip,
+            port: 21308,
+        };
+        let mk_udp = |frame: u64, ts: i64, payload: Vec<u8>| CapturedUdpPacket {
+            frame,
+            observed_at_ms: ts,
+            src_ip,
+            src_port: 21308,
+            dst_ip,
+            dst_port: 63514,
+            payload,
+        };
+
+        // Mix control packets (ACK sn=12, WASK sn=0, WINS sn=0) + out-of-order PUSH + duplicate + future sn=50004
+        let mut pkt1 = encode_kcp_seg(conv, IKCP_CMD_WASK, 0, &[]);
+        pkt1.extend_from_slice(&encode_kcp_seg(conv, IKCP_CMD_ACK, 12, &[]));
+        pkt1.extend_from_slice(&encode_kcp_seg(conv, IKCP_CMD_PUSH, 50_001, c1));
+
+        let mut pkt2 = encode_kcp_seg(conv, IKCP_CMD_WINS, 0, &[]);
+        pkt2.extend_from_slice(&encode_kcp_seg(conv, IKCP_CMD_PUSH, 50_000, c0));
+
+        let pkts = vec![
+            mk_udp(1, 1000, pkt1),
+            mk_udp(2, 1500, pkt2),
+            mk_udp(3, 2000, encode_kcp_seg(conv, IKCP_CMD_PUSH, 50_001, c1)), // duplicate retransmit
+            mk_udp(4, 5000, encode_kcp_seg(conv, IKCP_CMD_PUSH, 50_002, c2)),
+            mk_udp(5, 8000, encode_kcp_seg(conv, IKCP_CMD_PUSH, 50_004, c4)), // early future segment (50_003 missing)
+        ];
+
+        let snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Kcp,
+            remote_endpoint: Some(remote),
+            rc4_state: snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145ea9438,
+            snapshot_at_ms: 4_500,
+            snapshot_at_utc: "2026-12-24T08:15:00.000Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let mut handoff =
+            align_kcp_init_buffer(&pkts, KcpEnvelope::Direct, remote, &snapshot, &schema).unwrap();
+        assert_eq!(handoff.conversation, conv);
+        assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
+
+        // Now deliver missing live sn=50_003: KcpStream must emit BOTH 50_003 and pre-buffered 50_004!
+        let seg3 = parse_segments(&encode_kcp_seg(conv, IKCP_CMD_PUSH, 50_003, c3))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let chunks = handoff.kcp_stream.push(seg3, 8500, 6, 8500).unwrap();
+        assert_eq!(chunks.len(), 2);
+        let mut recovered = Vec::new();
+        for ch in chunks {
+            recovered.extend_from_slice(&handoff.rc4_state.crypt(&ch.data));
+        }
+        assert_eq!(recovered, plain[part * 3..]);
     }
 
     #[test]
