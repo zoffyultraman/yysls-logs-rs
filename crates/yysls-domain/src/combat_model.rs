@@ -30,6 +30,7 @@ pub struct LiveEncounter {
     pub finalized: bool,
     pub estimated_start_ms: Option<i64>,
     pub saw_clean_start: bool,
+    pub saw_damage_growth: bool,
     pub clock: Option<EncounterClock>,
 }
 
@@ -76,7 +77,74 @@ pub struct CombatModel {
     pub history: Vec<LiveEncounter>,
     counter: u64,
     last_zero: Option<(i64, i64)>, // (npc_no, observed_ms)
-    had_prior_reset: bool,
+}
+
+/// Returns `true` when `live` appears to be a stale server carry-over copy of `prev`
+/// (e.g., Boss 1's cumulative damage repeated under Boss 2's `npc_no`, or a post-wipe
+/// heartbeat where teammates departed or regressed slightly while at least one actor's
+/// damage still matches `prev`).
+pub fn is_stale_carryover(
+    prev: &FxHashMap<ActorId, ActorStatisticRow>,
+    live: &[ActorStatisticRow],
+) -> bool {
+    let mut prev_total = 0.0_f64;
+    let mut prev_positive_count = 0usize;
+    for a in prev.values() {
+        if a.damage.is_finite() && a.damage > 0.0 {
+            prev_total += a.damage;
+            prev_positive_count += 1;
+        }
+    }
+    let live_total: f64 = live
+        .iter()
+        .filter(|a| a.damage.is_finite() && a.damage > 0.0)
+        .map(|a| a.damage)
+        .sum();
+    if prev_total <= 0.0 || live_total <= 0.0 {
+        return false;
+    }
+
+    let match_tol = if prev_positive_count == 1 { 1e-2 } else { 1.0 };
+    let mut exact_matches = 0usize;
+    for a in live {
+        if !a.damage.is_finite() {
+            return false;
+        }
+        if a.damage <= 0.0 {
+            continue;
+        }
+        let Some(prev_row) = prev.get(&a.id_hash) else {
+            return false;
+        };
+        let prev_dmg = prev_row.damage;
+        if !prev_dmg.is_finite() || prev_dmg <= 0.0 {
+            return false;
+        }
+        if a.damage > prev_dmg + 1.0 {
+            return false;
+        }
+        if (a.damage - prev_dmg).abs() <= match_tol {
+            exact_matches += 1;
+        }
+    }
+    exact_matches > 0
+}
+
+fn actors_grew(
+    existing: &FxHashMap<ActorId, ActorStatisticRow>,
+    incoming: &[ActorStatisticRow],
+) -> bool {
+    incoming.iter().any(|a| {
+        if !a.damage.is_finite() {
+            return false;
+        }
+        let prev_dmg = existing
+            .get(&a.id_hash)
+            .map(|old| old.damage)
+            .filter(|d| d.is_finite())
+            .unwrap_or(0.0);
+        a.damage > prev_dmg + 1e-6
+    })
 }
 
 fn clock_matches(
@@ -121,6 +189,37 @@ impl CombatModel {
         }
     }
 
+    pub fn attach_early_pull_clock(
+        &mut self,
+        mut clock: EncounterClock,
+        space_hash: Option<ActorId>,
+        obs_ms: i64,
+        max_age_ms: i64,
+    ) -> bool {
+        let Some(c) = self.current.as_mut() else {
+            return false;
+        };
+        if c.clock.is_some() || c.finalized || c.ended_at_ms.is_some() {
+            return false;
+        }
+        let space_ok = c.space_hash.is_none() || space_hash.is_none() || c.space_hash == space_hash;
+        if !space_ok {
+            return false;
+        }
+        if max_age_ms < 0 || obs_ms.abs_diff(c.first_observed_ms) > max_age_ms as u64 {
+            return false;
+        }
+        if clock.npc_no == 0 && c.npc_no != 0 {
+            clock.npc_no = c.npc_no;
+        }
+        c.clock = Some(clock);
+        c.saw_clean_start = true;
+        if c.space_hash.is_none() {
+            c.space_hash = space_hash;
+        }
+        true
+    }
+
     pub fn ingest(
         &mut self,
         session_id: &str,
@@ -134,7 +233,6 @@ impl CombatModel {
             self.archive();
             self.session = Some(session_id.to_string());
             self.last_zero = None;
-            self.had_prior_reset = false;
         }
 
         let total_damage: f64 = actors.iter().map(|a| a.damage).sum();
@@ -153,6 +251,7 @@ impl CombatModel {
             let fresh_clock_for_ended = ended
                 && c.npc_no == npc_no
                 && total_damage > 0.0
+                && !is_stale_carryover(&c.actors, actors)
                 && clock.as_ref().is_some_and(|clk| {
                     clk.end_ms.is_none()
                         && clock_matches(clk, session_id, npc_no, observed_ms)
@@ -163,7 +262,6 @@ impl CombatModel {
                 });
             if c.npc_no != npc_no || regressed || cleared_to_zero || fresh_clock_for_ended {
                 self.archive();
-                self.had_prior_reset = true;
             }
         }
 
@@ -173,11 +271,11 @@ impl CombatModel {
             } else {
                 None
             };
-            self.had_prior_reset = true;
             return;
         }
 
-        if self.current.is_none() {
+        let is_new_encounter = self.current.is_none();
+        if is_new_encounter {
             self.counter += 1;
             let clock_valid = clock
                 .as_ref()
@@ -187,10 +285,8 @@ impl CombatModel {
                 let delta = observed_ms - z_ms;
                 (z_npc == npc_no && delta > 0 && delta <= 2500).then_some((z_ms + observed_ms) / 2)
             });
-            let saw_clean_start =
-                saw_zero_same_npc || self.had_prior_reset || clock_valid;
+            let saw_clean_start = saw_zero_same_npc || clock_valid;
             self.last_zero = None;
-            self.had_prior_reset = false;
             self.current = Some(LiveEncounter {
                 id: format!("{session_id}:{}", self.counter),
                 npc_no,
@@ -207,6 +303,7 @@ impl CombatModel {
                 finalized: false,
                 estimated_start_ms,
                 saw_clean_start,
+                saw_damage_growth: false,
                 clock: None,
             });
         }
@@ -231,6 +328,9 @@ impl CombatModel {
                 && fight.authoritative_seconds.is_none()
                 && end_anchor.is_none_or(|e| observed_ms <= e.saturating_add(10_000));
             if within_settle_grace || supplies_missing_tc {
+                if !is_new_encounter && actors_grew(&fight.actors, actors) {
+                    fight.saw_damage_growth = true;
+                }
                 for a in actors {
                     fight.actors.insert(a.id_hash, a.clone());
                 }
@@ -241,6 +341,9 @@ impl CombatModel {
             return;
         }
 
+        if !is_new_encounter && actors_grew(&fight.actors, actors) {
+            fight.saw_damage_growth = true;
+        }
         for a in actors {
             fight.actors.insert(a.id_hash, a.clone());
         }
@@ -273,7 +376,6 @@ impl CombatModel {
                 let excess = self.history.len() - 50;
                 self.history.drain(..excess);
             }
-            self.had_prior_reset = true;
         }
     }
 }

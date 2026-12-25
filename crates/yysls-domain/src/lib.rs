@@ -6,6 +6,7 @@ pub mod policy;
 pub mod resistance;
 pub mod rdps_stream;
 
+pub use combat_model::is_stale_carryover;
 pub use policy::{DomainContext, GameDataIdentity, RdpsRuleSet};
 pub use rdps_stream::SimpleRdpsStream;
 
@@ -676,6 +677,324 @@ mod tests {
         assert!(!pull2.finalized);
         assert_eq!(pull2.space_hash, Some(ActorId(0x2222)));
         assert!((pull2.duration_seconds(52_000, true).0.unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn combat_model_is_stale_carryover_detects_copies_and_rejects_real_pulls() {
+        use rustc_hash::FxHashMap;
+
+        let p1 = ActorId(1);
+        let p2 = ActorId(2);
+        let p3 = ActorId(3);
+        let p4 = ActorId(4);
+        let mk = |id: ActorId, dmg: f64| ActorStatisticRow {
+            id_hash: id,
+            damage: dmg,
+            heal: 0.0,
+            absorb_dmg: 0.0,
+        };
+
+        let mut prev: FxHashMap<ActorId, ActorStatisticRow> = FxHashMap::default();
+        prev.insert(p1, mk(p1, 60_013_010.57677803));
+        prev.insert(p2, mk(p2, 45_000_000.0));
+        prev.insert(p3, mk(p3, 30_000_000.0));
+
+        // 1. Exact Boss 1 -> Boss 2 carry-over copy
+        assert!(is_stale_carryover(
+            &prev,
+            &[
+                mk(p1, 60_013_010.57677803),
+                mk(p2, 45_000_000.0),
+                mk(p3, 30_000_000.0),
+            ],
+        ));
+
+        // 2. Partial post-wipe regression with departed teammate (p3 departed, p2 regressed, p1 exact)
+        assert!(is_stale_carryover(
+            &prev,
+            &[mk(p1, 60_013_010.57677803), mk(p2, 44_900_000.0)],
+        ));
+
+        // 3. Real growth on any actor rejected even when another actor matches
+        assert!(!is_stale_carryover(
+            &prev,
+            &[
+                mk(p1, 60_013_010.57677803),
+                mk(p2, 45_005_000.0),
+                mk(p3, 30_000_000.0),
+            ],
+        ));
+
+        // 4. New positive actor rejected even when existing actors match
+        assert!(!is_stale_carryover(
+            &prev,
+            &[
+                mk(p1, 60_013_010.57677803),
+                mk(p2, 45_000_000.0),
+                mk(p4, 5_000.0),
+            ],
+        ));
+        // Zero-damage new actor is ignored, so carry-over still detected
+        assert!(is_stale_carryover(
+            &prev,
+            &[
+                mk(p1, 60_013_010.57677803),
+                mk(p2, 45_000_000.0),
+                mk(p4, 0.0),
+            ],
+        ));
+
+        // 5. Brand-new pull with low fresh damage rejected
+        assert!(!is_stale_carryover(
+            &prev,
+            &[mk(p1, 5_531.0), mk(p2, 12_000.0), mk(p3, 8_000.0)],
+        ));
+
+        // 6. Single-positive-actor prev uses tighter 1e-2 tolerance
+        let mut prev_single: FxHashMap<ActorId, ActorStatisticRow> = FxHashMap::default();
+        prev_single.insert(p1, mk(p1, 5_000.0));
+        prev_single.insert(p2, mk(p2, 0.0));
+        assert!(is_stale_carryover(&prev_single, &[mk(p1, 5_000.0)]));
+        assert!(is_stale_carryover(&prev_single, &[mk(p1, 5_000.005)]));
+        assert!(!is_stale_carryover(&prev_single, &[mk(p1, 5_000.5)]));
+        assert!(!is_stale_carryover(&prev_single, &[mk(p1, 4_999.5)]));
+        assert!(!is_stale_carryover(&prev_single, &[mk(p1, 5_000.0), mk(p2, 100.0)]));
+
+        // 7. Empty or zero-total maps/slices never match
+        let empty: FxHashMap<ActorId, ActorStatisticRow> = FxHashMap::default();
+        assert!(!is_stale_carryover(&empty, &[mk(p1, 5_000.0)]));
+        assert!(!is_stale_carryover(&prev, &[]));
+        assert!(!is_stale_carryover(&prev, &[mk(p1, 0.0)]));
+
+        // 8. `fresh_clock_for_ended` in `CombatModel::ingest` is gated by `!is_stale_carryover`
+        let mut cm = combat_model::CombatModel::new();
+        let clk1 = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 151,
+            start_ms: 10_000,
+            end_ms: None,
+            space_hash: Some(ActorId(0x1111)),
+        };
+        cm.ingest(
+            "s1",
+            151,
+            0.0,
+            11_000,
+            &[mk(p1, 500_000.0), mk(p2, 400_000.0)],
+            Some(clk1),
+        );
+        cm.mark_clock_ended(20_000);
+        let fresh_clk = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 151,
+            start_ms: 50_000,
+            end_ms: None,
+            space_hash: Some(ActorId(0x1111)),
+        };
+        // Exact stale copy must NOT split/archive the ended pull even with a fresh clock
+        cm.ingest(
+            "s1",
+            151,
+            0.0,
+            51_000,
+            &[mk(p1, 500_000.0), mk(p2, 400_000.0)],
+            Some(fresh_clk.clone()),
+        );
+        assert!(cm.history.is_empty());
+        assert!(cm.current.as_ref().unwrap().finalized);
+
+        // Real new pull damage DOES archive the ended pull and start pull #2
+        cm.ingest(
+            "s1",
+            151,
+            0.0,
+            52_000,
+            &[mk(p1, 600_000.0), mk(p2, 400_000.0)],
+            Some(fresh_clk),
+        );
+        assert_eq!(cm.history.len(), 1);
+        assert!(!cm.current.as_ref().unwrap().finalized);
+    }
+
+    #[test]
+    fn combat_model_no_fabricated_clean_start_and_tracks_saw_damage_growth() {
+        let mut cm = combat_model::CombatModel::new();
+        let p1 = ActorId(1);
+        let p2 = ActorId(2);
+        let mk = |id: ActorId, dmg: f64| ActorStatisticRow {
+            id_hash: id,
+            damage: dmg,
+            heal: 0.0,
+            absorb_dmg: 0.0,
+        };
+
+        // 1. Boss 1 finishes with a valid server clock
+        let clk1 = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 157,
+            start_ms: 100_000,
+            end_ms: None,
+            space_hash: Some(ActorId(0xaaaa)),
+        };
+        cm.ingest("s1", 157, 0.0, 101_000, &[mk(p1, 100_000.0)], Some(clk1.clone()));
+        assert!(!cm.current.as_ref().unwrap().saw_damage_growth);
+        cm.ingest("s1", 157, 519.841, 620_000, &[mk(p1, 60_013_010.58)], Some(clk1));
+        assert!(cm.current.as_ref().unwrap().saw_damage_growth);
+        cm.mark_clock_ended(620_100);
+
+        // 2. Unclocked new npcNo (without prior zero for 158) must NOT fabricate saw_clean_start!
+        cm.ingest("s1", 158, 0.0, 700_000, &[mk(p1, 60_013_010.58)], None);
+        assert_eq!(cm.history.len(), 1);
+        let cur = cm.current.as_ref().unwrap();
+        assert!(!cur.saw_clean_start);
+        assert!(!cur.saw_damage_growth);
+        assert_eq!(cur.duration_seconds(700_328, true).0, None);
+
+        // 3. Static repeat tick keeps saw_damage_growth == false
+        cm.ingest("s1", 158, 0.0, 701_000, &[mk(p1, 60_013_010.58)], None);
+        let cur = cm.current.as_ref().unwrap();
+        assert!(!cur.saw_damage_growth);
+        assert!(!cur.saw_clean_start);
+
+        // 4. Subsequent tick with > 1e-6 damage increase sets saw_damage_growth == true
+        cm.ingest(
+            "s1",
+            158,
+            0.0,
+            702_000,
+            &[mk(p1, 60_013_010.58), mk(p2, 5_000.0)],
+            None,
+        );
+        assert!(cm.current.as_ref().unwrap().saw_damage_growth);
+
+        // 5. Explicit archive() without subsequent zero does NOT grant saw_clean_start
+        cm.archive();
+        cm.ingest("s1", 158, 0.0, 710_000, &[mk(p1, 123_456.0)], None);
+        let unclocked = cm.current.as_ref().unwrap();
+        assert!(!unclocked.saw_clean_start);
+        assert!(!unclocked.saw_damage_growth);
+        assert_eq!(unclocked.duration_seconds(711_000, true).0, None);
+
+        // 6. Zero tick for a DIFFERENT npcNo does not grant saw_clean_start for npc 158
+        cm.ingest("s1", 157, 0.0, 720_000, &[mk(p1, 0.0)], None);
+        cm.ingest("s1", 158, 0.0, 721_000, &[mk(p1, 10_000.0)], None);
+        assert!(!cm.current.as_ref().unwrap().saw_clean_start);
+
+        // 7. Zero tick for the SAME npcNo DOES grant saw_clean_start
+        cm.ingest("s1", 158, 0.0, 730_000, &[mk(p1, 0.0)], None);
+        cm.ingest("s1", 158, 0.0, 740_000, &[mk(p1, 10_000.0)], None);
+        let clean = cm.current.as_ref().unwrap();
+        assert!(clean.saw_clean_start);
+        assert!(!clean.saw_damage_growth);
+        cm.ingest("s1", 158, 0.0, 745_000, &[mk(p1, 25_000.0)], None);
+        let clean = cm.current.as_ref().unwrap();
+        assert!(clean.saw_damage_growth);
+        assert!((clean.duration_seconds(745_000, true).0.unwrap() - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn combat_model_attach_early_pull_clock_handles_valid_and_rejected_cases() {
+        let p1 = ActorId(1);
+        let space1 = ActorId(0x1111);
+        let space2 = ActorId(0x2222);
+        let mk = |dmg: f64| ActorStatisticRow {
+            id_hash: p1,
+            damage: dmg,
+            heal: 0.0,
+            absorb_dmg: 0.0,
+        };
+        let mk_clk = |start_ms: i64, sp: Option<ActorId>| combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 0,
+            start_ms,
+            end_ms: None,
+            space_hash: sp,
+        };
+
+        // 1. Empty model rejects attach
+        let mut cm = combat_model::CombatModel::new();
+        assert!(!cm.attach_early_pull_clock(mk_clk(100_047, Some(space1)), Some(space1), 100_047, 1_000));
+
+        // 2. Early-arriving StatisticRpc (-47ms before BossBattleState) attaches cleanly
+        cm.ingest("s1", 158, 0.0, 100_000, &[mk(5_531.0)], None);
+        {
+            let cur = cm.current.as_ref().unwrap();
+            assert!(cur.clock.is_none());
+            assert!(!cur.saw_clean_start);
+            assert_eq!(cur.space_hash, None);
+        }
+        assert!(cm.attach_early_pull_clock(
+            mk_clk(100_047, Some(space1)),
+            Some(space1),
+            100_047,
+            1_000,
+        ));
+        {
+            let cur = cm.current.as_ref().unwrap();
+            assert!(cur.saw_clean_start);
+            assert_eq!(cur.space_hash, Some(space1));
+            let clk = cur.clock.as_ref().expect("clock attached");
+            assert_eq!(clk.start_ms, 100_047);
+            assert_eq!(clk.npc_no, 158);
+        }
+        // Second attach on already-clocked fight returns false
+        assert!(!cm.attach_early_pull_clock(
+            mk_clk(100_100, Some(space1)),
+            Some(space1),
+            100_100,
+            1_000,
+        ));
+        // Subsequent tick runs normally on attached clock
+        let live_clk = cm.current.as_ref().unwrap().clock.clone();
+        cm.ingest("s1", 158, 0.0, 102_047, &[mk(250_000.0)], live_clk);
+        let cur = cm.current.as_ref().unwrap();
+        assert!(cur.saw_damage_growth);
+        let (dur, basis) = cur.duration_seconds(102_047, true);
+        assert_eq!(basis, "server-battle-state-received");
+        assert!((dur.unwrap() - 2.0).abs() < 1e-6);
+
+        // 3. Rejects when age exceeds max_age_ms
+        let mut cm_old = combat_model::CombatModel::new();
+        cm_old.ingest("s1", 158, 0.0, 100_000, &[mk(5_531.0)], None);
+        assert!(!cm_old.attach_early_pull_clock(
+            mk_clk(101_001, Some(space1)),
+            Some(space1),
+            101_001,
+            1_000,
+        ));
+        assert!(cm_old.current.as_ref().unwrap().clock.is_none());
+        assert!(!cm_old.current.as_ref().unwrap().saw_clean_start);
+
+        // 4. Rejects when space_hash mismatches, accepts when space_hash matches
+        let mut cm_sp = combat_model::CombatModel::new();
+        cm_sp.ingest("s1", 158, 0.0, 100_000, &[mk(5_531.0)], None);
+        cm_sp.set_current_space_hash_if_none(space1);
+        assert!(!cm_sp.attach_early_pull_clock(
+            mk_clk(100_050, Some(space2)),
+            Some(space2),
+            100_050,
+            1_000,
+        ));
+        assert!(cm_sp.current.as_ref().unwrap().clock.is_none());
+        assert!(cm_sp.attach_early_pull_clock(
+            mk_clk(100_050, Some(space1)),
+            Some(space1),
+            100_050,
+            1_000,
+        ));
+        assert!(cm_sp.current.as_ref().unwrap().clock.is_some());
+
+        // 5. Rejects when encounter is already finalized / ended
+        let mut cm_end = combat_model::CombatModel::new();
+        cm_end.ingest("s1", 158, 0.0, 100_000, &[mk(5_531.0)], None);
+        cm_end.mark_clock_ended(100_010);
+        assert!(!cm_end.attach_early_pull_clock(
+            mk_clk(100_050, Some(space1)),
+            Some(space1),
+            100_050,
+            1_000,
+        ));
+        assert!(cm_end.current.as_ref().unwrap().clock.is_none());
     }
 
     #[test]
