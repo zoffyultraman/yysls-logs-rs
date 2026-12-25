@@ -14,6 +14,7 @@ use yysls_types::ActorId;
 pub struct FrozenJumpSnapshot {
     pub game_data: GameDataIdentity,
     pub schema_preset: Option<usize>,
+    pub target_state_known: bool,
     pub effects: Arc<Vec<ActiveEffect>>,
     pub revisions: Arc<FxHashMap<ActorId, u64>>,
     pub attributes: Arc<FxHashMap<ActorId, ActorAttributesSnapshot>>,
@@ -125,6 +126,7 @@ type EffectSignatureTuple<'a> = (
     i64,
     bool,
     Option<bool>,
+    Option<&'a [ActorId]>,
 );
 
 fn relevant_effect_signature<'a>(
@@ -148,6 +150,7 @@ fn relevant_effect_signature<'a>(
                 e.level,
                 e.ambiguous_stack_owner,
                 e.resource_change_success,
+                e.chain_providers.as_deref(),
             )
         })
         .collect();
@@ -234,6 +237,7 @@ pub fn reconstruct_gap_jump(
             damage_flags: None,
             personal_damage_bonus: None,
             conditional_damage_eligible: None,
+            target_state_known: window.jump.target_state_known,
         },
     )?;
 

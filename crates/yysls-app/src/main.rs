@@ -36,7 +36,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use yysls_capture::session::{CaptureServiceEvent, CaptureServiceHandle};
-use yysls_config::{MonitorBuffCatalog, resolve_resources_dir, verify_core_digests};
+use yysls_config::{
+    MonitorBuffCatalog, OverlaySchoolsCatalog, RdpsDisplayOverlay, resolve_resources_dir,
+    verify_core_digests,
+};
 use yysls_storage::session_store::default_data_dir;
 use yysls_types::{ClickThroughMode, OverlayTheme};
 
@@ -126,13 +129,29 @@ fn main() {
     let buff_catalog = Arc::new(
         resources_dir
             .as_deref()
-            .and_then(|d| MonitorBuffCatalog::load(d).ok())
+            .and_then(|d| {
+                MonitorBuffCatalog::load_with_20261225_overlay(d)
+                    .or_else(|_| MonitorBuffCatalog::load(d))
+                    .ok()
+            })
             .unwrap_or_default(),
     );
+    let schools_catalog = resources_dir
+        .as_deref()
+        .and_then(|d| {
+            OverlaySchoolsCatalog::load_with_20261225_overlay(d)
+                .or_else(|_| OverlaySchoolsCatalog::load(d))
+                .ok()
+        })
+        .unwrap_or_default();
+    let display_overlay = resources_dir
+        .as_deref()
+        .and_then(|d| RdpsDisplayOverlay::load(d).ok());
     log_line(&format!(
-        "Loaded MonitorBuffCatalog: {} raw entries -> {} folded groups",
+        "Loaded MonitorBuffCatalog: {} raw entries -> {} folded groups (20261225 overlay={})",
         buff_catalog.raw_count,
-        buff_catalog.entries.len()
+        buff_catalog.entries.len(),
+        display_overlay.is_some(),
     ));
 
     let npcap_report = yysls_capture::probe_npcap();
@@ -152,9 +171,16 @@ fn main() {
         prompt_install_npcap_async();
     }
 
-    let mut live_engine_opt = resources_dir
-        .as_deref()
-        .and_then(|d| LiveOverlayEngine::new(d, data_dir.clone(), Arc::clone(&buff_catalog)).ok());
+    let mut live_engine_opt = resources_dir.as_deref().and_then(|d| {
+        LiveOverlayEngine::new(
+            d,
+            data_dir.clone(),
+            Arc::clone(&buff_catalog),
+            schools_catalog,
+            display_overlay.as_ref(),
+        )
+        .ok()
+    });
     let now_ms = Utc::now().timestamp_millis();
     let initial_buff_snap = live_engine_opt
         .as_mut()

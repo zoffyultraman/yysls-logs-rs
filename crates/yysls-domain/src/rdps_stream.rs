@@ -21,6 +21,7 @@ struct LiveBuff {
     effect: ActiveEffect,
     bag: Option<String>,
     duration: Option<f64>,
+    duration_seconds: Option<f64>,
     raw_start_ts: Option<f64>,
     expires_ms: i64,
 }
@@ -43,6 +44,18 @@ pub struct BuffInterval {
     pub resource_change_success: Option<bool>,
     #[serde(rename = "ambiguousStackOwner")]
     pub ambiguous_stack_owner: bool,
+    #[serde(
+        rename = "chainProviders",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chain_providers: Option<Vec<ActorId>>,
+    #[serde(
+        rename = "stackParts",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stack_parts: Option<Vec<(ActorId, i64)>>,
     #[serde(rename = "startMs")]
     pub start_ms: i64,
     #[serde(rename = "endMs")]
@@ -63,6 +76,7 @@ struct RecordedHit {
     source_attrs: ActorAttributesSnapshot,
     target_attrs: ActorAttributesSnapshot,
     target_weak: Option<bool>,
+    target_state_known: bool,
     schema_preset: Option<usize>,
     school_key: Option<u16>,
     result: HitCreditResult,
@@ -167,6 +181,8 @@ pub struct SimpleRdpsStream {
     space_hash: Option<ActorId>,
     schema_preset: Option<usize>,
     resynced: Option<FxHashSet<ActorId>>,
+    uncertain_targets: FxHashSet<ActorId>,
+    just_removed: Option<(i64, Option<u64>, LiveBuff)>,
     current: Option<CurrentEncounter>,
     pending: Vec<RecordedHit>,
     last_time_ms: i64,
@@ -198,6 +214,8 @@ impl SimpleRdpsStream {
             space_hash: None,
             schema_preset: None,
             resynced: None,
+            uncertain_targets: FxHashSet::default(),
+            just_removed: None,
             current: None,
             pending: Vec::new(),
             last_time_ms: 0,
@@ -225,6 +243,7 @@ impl SimpleRdpsStream {
     }
 
     pub fn mark_gap(&mut self) {
+        self.just_removed = None;
         let t = self.last_time_ms;
         for (_, idx) in self.open_history.drain() {
             if let Some(iv) = self.buff_history.get_mut(idx) {
@@ -286,7 +305,29 @@ impl SimpleRdpsStream {
         bag: Option<&str>,
         t_ms: i64,
     ) {
-        self.last_time_ms = self.last_time_ms.max(t_ms);
+        self.observe_monitor_invalidate_with_reason(target, bag, t_ms, None);
+    }
+
+    pub fn observe_monitor_invalidate_with_reason(
+        &mut self,
+        target: Option<ActorId>,
+        bag: Option<&str>,
+        obs_ms: i64,
+        reason: Option<&str>,
+    ) {
+        self.last_time_ms = self.last_time_ms.max(obs_ms);
+        self.just_removed = None;
+        if reason != Some("bag_snapshot") {
+            if let Some(actor) = target {
+                self.uncertain_targets.insert(actor);
+                if let Some(rs_set) = self.resynced.as_mut() {
+                    rs_set.remove(&actor);
+                }
+            } else {
+                self.resynced = Some(FxHashSet::default());
+                self.uncertain_targets.clear();
+            }
+        }
         let keys: Vec<(ActorId, String)> = self
             .buffs
             .iter()
@@ -297,7 +338,7 @@ impl SimpleRdpsStream {
             .map(|(k, _)| k.clone())
             .collect();
         for k in keys {
-            let closed = self.close_history(&k, t_ms);
+            let closed = self.close_history(&k, obs_ms);
             if let Some(b) = self.buffs.remove(&k) {
                 if !closed {
                     *self
@@ -315,7 +356,7 @@ impl SimpleRdpsStream {
                 .cloned()
                 .collect();
             for k in remaining_open {
-                self.close_history(&k, t_ms);
+                self.close_history(&k, obs_ms);
             }
             self.invalidate_boss_identity(target);
             if let Some(actor) = target {
@@ -438,8 +479,51 @@ impl SimpleRdpsStream {
     }
 
     pub fn observe_buff(&mut self, e: &BuffEvent, t_ms: i64) {
+        self.observe_buff_with_ordinal(e, t_ms, None);
+    }
+
+    pub fn observe_buff_with_ordinal(&mut self, e: &BuffEvent, t_ms: i64, ordinal: Option<u64>) {
         self.last_time_ms = self.last_time_ms.max(t_ms);
-        if e.kind == "unknown_operation" {
+        let domain = Arc::clone(&self.domain);
+        let rs = domain.ruleset_for(&self.game_data_identity);
+
+        let is_clear = e.kind.contains("clear") || e.kind.contains("aoi") || e.kind.contains("leave");
+        let is_unknown_op = e.kind == "unknown_operation";
+
+        if is_clear {
+            if e.bag.is_none() {
+                self.invalidate_boss_identity(e.target_actor_hash);
+            }
+            for (&actor, a) in self.attrs.iter_mut() {
+                if e.target_actor_hash.is_none() || e.target_actor_hash == Some(actor) {
+                    a.self_shield_value = None;
+                    a.total_shield_value = None;
+                    a.combat_resource_53 = None;
+                    a.flying = None;
+                    a.controlled = None;
+                    a.be_hit = None;
+                    a.final_effective_crit_prob = None;
+                    a.final_effective_bash_prob = None;
+                    a.absent_own_personal_buffs.clear();
+                    a.absent_personal_buffs.clear();
+                }
+            }
+        }
+
+        if is_clear || is_unknown_op {
+            self.just_removed = None;
+            if let Some(actor) = e.target_actor_hash {
+                self.uncertain_targets.insert(actor);
+                if let Some(resynced) = self.resynced.as_mut() {
+                    resynced.remove(&actor);
+                }
+            } else {
+                self.resynced = Some(FxHashSet::default());
+                self.uncertain_targets.clear();
+            }
+        }
+
+        if is_unknown_op {
             if let Some(actor) = e.target_actor_hash {
                 let keys: Vec<_> = self
                     .buffs
@@ -465,31 +549,16 @@ impl SimpleRdpsStream {
             }
             return;
         }
-        let is_clear = e.kind.contains("clear") || e.kind.contains("aoi") || e.kind.contains("leave");
-        if is_clear {
-            if e.bag.is_none() {
-                self.invalidate_boss_identity(e.target_actor_hash);
-            }
-            for (&actor, a) in self.attrs.iter_mut() {
-                if e.target_actor_hash.is_none() || e.target_actor_hash == Some(actor) {
-                    a.self_shield_value = None;
-                    a.total_shield_value = None;
-                    a.combat_resource_53 = None;
-                    a.flying = None;
-                    a.controlled = None;
-                    a.be_hit = None;
-                    a.final_effective_crit_prob = None;
-                    a.final_effective_bash_prob = None;
-                    a.absent_own_personal_buffs.clear();
-                    a.absent_personal_buffs.clear();
+
+        if let Some(actor) = e.target_actor_hash {
+            if e.initial || e.kind == "snapshot" {
+                self.uncertain_targets.remove(&actor);
+                if let Some(resynced) = self.resynced.as_mut() {
+                    resynced.insert(actor);
                 }
             }
         }
-        if let (Some(resynced), Some(actor)) = (self.resynced.as_mut(), e.target_actor_hash) {
-            if e.initial || e.kind == "snapshot" {
-                resynced.insert(actor);
-            }
-        }
+
         let Some(actor) = e.target_actor_hash else {
             return;
         };
@@ -512,56 +581,122 @@ impl SimpleRdpsStream {
         let key = (actor, inst.clone());
         if e.kind == "remove_candidate" || is_clear {
             let prev = self.buffs.remove(&key);
+            if rs.is_20261225 && e.kind == "remove_candidate" {
+                if let Some(ref p) = prev {
+                    if Some(p.effect.buff_no) == rs.huanming_regular_id {
+                        self.just_removed = Some((t_ms, ordinal, p.clone()));
+                    }
+                }
+            }
             self.close_history(&key, t_ms);
             if e.kind == "remove_candidate" {
                 if let Some(b) = prev {
                     self.note_personal_absence(&b.effect, t_ms);
+                } else if let Some(bno) = e.buff_no {
+                    let synth = ActiveEffect {
+                        buff_no: bno,
+                        level: e.level.unwrap_or(1),
+                        charge_level: e.charge_level.unwrap_or(1),
+                        buff_instance_hash: inst.clone(),
+                        target_actor_hash: actor,
+                        source_actor_hash: e.source_actor_hash,
+                        ambiguous_stack_owner: false,
+                        resource_change_success: e.resource_change_success,
+                        chain_providers: None,
+                        stack_parts: None,
+                    };
+                    self.note_personal_absence(&synth, t_ms);
                 }
             }
             return;
         }
 
         let Some(buff_no) = e.buff_no else { return };
-        let relevant = self.domain.rules_by_id.contains_key(&buff_no)
-            || self.domain.personal_buff_ids.contains(&buff_no)
-            || self.domain.context_buff_ids.contains(&buff_no);
-        if !relevant {
+        if !rs.is_buff_relevant(buff_no) {
+            return;
+        }
+
+        let prior: Option<LiveBuff> = if rs.is_20261225 {
+            self.buffs.get(&key).filter(|b| b.expires_ms > t_ms).cloned()
+        } else {
+            self.buffs.get(&key).cloned()
+        };
+
+        if rs.is_20261225
+            && prior.is_none()
+            && (e.kind == "field_patch"
+                || (e.kind == "update" && e.start_ts_changed == Some(false)))
+        {
             return;
         }
 
         let dur = e.duration_seconds;
         let permanent = dur == Some(-1.0)
-            && (self.domain.personal_buff_ids.contains(&buff_no)
-                || self.domain.context_buff_ids.contains(&buff_no));
+            && (rs.personal_buff_ids.contains(&buff_no) || rs.context_buff_ids.contains(&buff_no));
         if !permanent && !dur.is_some_and(|d| d.is_finite() && d > 0.0) {
             return;
         }
 
-        let prior = self.buffs.get(&key);
-        let refresh = prior.is_none()
-            || prior.and_then(|p| p.raw_start_ts) != e.raw_start_timestamp
-            || prior.and_then(|p| p.duration) != e.duration;
-        let expires_ms = if permanent {
-            i64::MAX / 2
-        } else if refresh {
-            t_ms.saturating_add((dur.unwrap_or(0.0) * 1000.0).round() as i64)
-                .min(i64::MAX / 2)
+        let (refresh, expires_ms) = if rs.is_20261225 {
+            let same_clock = prior.as_ref().is_some_and(|p| {
+                p.effect.buff_no == buff_no
+                    && e.raw_start_timestamp.is_some_and(|s| s.is_finite())
+                    && p.raw_start_ts == e.raw_start_timestamp
+            });
+            let refresh = prior.as_ref().is_none_or(|p| {
+                p.effect.buff_no != buff_no
+                    || p.raw_start_ts != e.raw_start_timestamp
+                    || p.duration != e.duration
+                    || p.duration_seconds != e.duration_seconds
+            });
+            let expires_ms = if permanent {
+                i64::MAX / 2
+            } else if !refresh {
+                prior.as_ref().map(|p| p.expires_ms).unwrap_or(t_ms)
+            } else if same_clock
+                && prior
+                    .as_ref()
+                    .and_then(|p| p.duration_seconds)
+                    .is_some_and(|pd| pd.is_finite() && pd > 0.0)
+            {
+                let p = prior.as_ref().unwrap();
+                let prior_dur = p.duration_seconds.unwrap();
+                let delta_ms = ((dur.unwrap_or(0.0) - prior_dur) * 1000.0).round() as i64;
+                p.expires_ms.saturating_add(delta_ms).min(i64::MAX / 2)
+            } else {
+                t_ms.saturating_add((dur.unwrap_or(0.0) * 1000.0).round() as i64)
+                    .min(i64::MAX / 2)
+            };
+            (refresh, expires_ms)
         } else {
-            prior.map(|p| p.expires_ms).unwrap_or(t_ms)
+            let refresh = prior.is_none()
+                || prior.as_ref().and_then(|p| p.raw_start_ts) != e.raw_start_timestamp
+                || prior.as_ref().and_then(|p| p.duration) != e.duration;
+            let expires_ms = if permanent {
+                i64::MAX / 2
+            } else if refresh {
+                t_ms.saturating_add((dur.unwrap_or(0.0) * 1000.0).round() as i64)
+                    .min(i64::MAX / 2)
+            } else {
+                prior.as_ref().map(|p| p.expires_ms).unwrap_or(t_ms)
+            };
+            (refresh, expires_ms)
         };
 
-        let multi_stack = self
-            .domain
+        let multi_stack = rs
             .rules_by_id
             .get(&buff_no)
             .and_then(|r| r.max_stacks)
             .unwrap_or(1)
             > 1
-            || self.domain.source_bound_stack_ids.contains(&buff_no);
-        let ambiguous_owner = prior.map(|p| p.effect.ambiguous_stack_owner).unwrap_or(false)
+            || rs.source_bound_stack_ids.contains(&buff_no);
+        let ambiguous_owner = prior
+            .as_ref()
+            .map(|p| p.effect.ambiguous_stack_owner)
+            .unwrap_or(false)
             || (e.source_changed && multi_stack && e.charge_level.unwrap_or(1) > 1);
 
-        let next_eff = ActiveEffect {
+        let mut next_eff = ActiveEffect {
             buff_no,
             level: e.level.unwrap_or(1),
             charge_level: e.charge_level.unwrap_or(1),
@@ -570,10 +705,167 @@ impl SimpleRdpsStream {
             source_actor_hash: e.source_actor_hash,
             ambiguous_stack_owner: ambiguous_owner,
             resource_change_success: e.resource_change_success,
+            chain_providers: None,
+            stack_parts: None,
         };
 
+        // 2026-12-25 `幻鸣 (10250131)` -> `幻鸣·固 (10250136)` stack-chain provenance linking
+        if rs.is_20261225 {
+            if let Some(rule) = rs.rules_by_id.get(&buff_no) {
+                if let Some(stack_chain) = rule.stack_chain.as_deref() {
+                    let regular_id = rs.huanming_regular_id;
+                    let is_base = |b: &LiveBuff| Some(b.effect.buff_no) == regular_id;
+                    let upgraded = stack_chain == "upgraded";
+                    let same: Option<LiveBuff> = prior
+                        .as_ref()
+                        .filter(|p| {
+                            p.effect.target_actor_hash == actor
+                                && p.expires_ms > t_ms
+                                && (p.effect.buff_no == buff_no || (upgraded && is_base(p)))
+                        })
+                        .cloned();
+                    let incoming = next_eff.source_actor_hash;
+                    let mut before = same;
+                    if upgraded {
+                        let mut linked: Vec<LiveBuff> = Vec::new();
+                        let mut consumed_keys: Vec<(ActorId, String)> = Vec::new();
+                        for (k, b) in &self.buffs {
+                            if b.effect.target_actor_hash == actor
+                                && b.expires_ms > t_ms
+                                && is_base(b)
+                                && *k != key
+                            {
+                                linked.push(b.clone());
+                                consumed_keys.push(k.clone());
+                            }
+                        }
+                        for ck in consumed_keys {
+                            self.close_history(&ck, t_ms);
+                            self.buffs.remove(&ck);
+                        }
+                        let removed = self.just_removed.take();
+                        if before.is_none() && linked.is_empty() {
+                            if let Some((rem_t, rem_ord, rem_buff)) = removed {
+                                if rem_t == t_ms
+                                    && rem_ord == ordinal
+                                    && rem_buff.effect.target_actor_hash == actor
+                                    && rem_buff.expires_ms > t_ms
+                                    && is_base(&rem_buff)
+                                {
+                                    linked.push(rem_buff);
+                                }
+                            }
+                        }
+                        if before.is_none() && linked.len() == 1 {
+                            before = Some(linked[0].clone());
+                        }
+                        let linked_providers: Vec<ActorId> = linked
+                            .iter()
+                            .flat_map(|b| live_effect_providers(&b.effect))
+                            .collect();
+                        next_eff.chain_providers = Some(linked_providers);
+                    }
+
+                    let n = next_eff.charge_level;
+                    let max_stacks = rule.max_stacks.unwrap_or(1);
+                    if n >= 1 && n <= max_stacks {
+                        let mut known: Vec<ActorId> = Vec::new();
+                        if let Some(ref bef) = before {
+                            for id in live_effect_providers(&bef.effect) {
+                                if !known.contains(&id) {
+                                    known.push(id);
+                                }
+                            }
+                        }
+                        if let Some(ref cps) = next_eff.chain_providers {
+                            for &id in cps {
+                                if !known.contains(&id) {
+                                    known.push(id);
+                                }
+                            }
+                        }
+                        if let Some(inc) = incoming {
+                            if !known.contains(&inc) {
+                                known.push(inc);
+                            }
+                        }
+
+                        let snapshot = e.initial || e.kind == "snapshot";
+                        let mut parts: Option<Vec<(ActorId, f64)>> = None;
+                        if let Some(ref bef) = before {
+                            let previous = bef.effect.charge_level;
+                            if previous > 0 {
+                                if let Some(ref bef_parts) = bef.effect.stack_parts {
+                                    let same_instance = bef.effect.buff_instance_hash
+                                        == next_eff.buff_instance_hash
+                                        && e.raw_start_timestamp.is_some_and(|s| s.is_finite())
+                                        && e.raw_start_timestamp == bef.raw_start_ts;
+                                    if (!snapshot || same_instance)
+                                        && n == previous
+                                        && known
+                                            .iter()
+                                            .all(|k| bef_parts.iter().any(|(p, _)| p == k))
+                                    {
+                                        parts = Some(bef_parts.clone());
+                                    }
+                                    if !snapshot && n == previous + 1 {
+                                        if let Some(inc) = incoming {
+                                            if known.iter().all(|k| {
+                                                *k == inc
+                                                    || bef_parts.iter().any(|(p, _)| p == k)
+                                            }) {
+                                                let mut tally = bef_parts.clone();
+                                                if let Some(slot) =
+                                                    tally.iter_mut().find(|(p, _)| *p == inc)
+                                                {
+                                                    slot.1 += 1.0;
+                                                } else {
+                                                    tally.push((inc, 1.0));
+                                                }
+                                                parts = Some(tally);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!upgraded || n == 1)
+                            && incoming.is_some()
+                            && (n == 1 || (!next_eff.ambiguous_stack_owner && known.len() == 1))
+                        {
+                            parts = Some(vec![(incoming.unwrap(), n as f64)]);
+                        }
+                        if let Some(p) = parts {
+                            next_eff.chain_providers =
+                                Some(p.iter().map(|(id, _)| *id).collect());
+                            next_eff.stack_parts = Some(p);
+                        } else {
+                            next_eff.stack_parts = None;
+                            next_eff.chain_providers = Some(known);
+                        }
+                        if upgraded
+                            && next_eff
+                                .chain_providers
+                                .as_ref()
+                                .is_some_and(|v| !v.is_empty())
+                        {
+                            next_eff.ambiguous_stack_owner = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        let chain_changed = next_eff.chain_providers.is_some()
+            && prior.as_ref().is_none_or(|p| {
+                p.effect.chain_providers != next_eff.chain_providers
+                    || p.effect.stack_parts != next_eff.stack_parts
+            });
+
         let changed = refresh
+            || chain_changed
             || prior
+                .as_ref()
                 .map(|p| {
                     p.effect.buff_no != next_eff.buff_no
                         || p.effect.level != next_eff.level
@@ -594,6 +886,15 @@ impl SimpleRdpsStream {
         let hist_charge = next_eff.charge_level;
         let hist_rcs = next_eff.resource_change_success;
         let hist_ambig = next_eff.ambiguous_stack_owner;
+        let hist_chain_providers = next_eff.chain_providers.clone();
+        let hist_stack_parts = if hist_chain_providers.is_some() {
+            next_eff
+                .stack_parts
+                .as_ref()
+                .map(|ps| ps.iter().map(|&(id, c)| (id, c.round() as i64)).collect())
+        } else {
+            None
+        };
 
         self.buffs.insert(
             key.clone(),
@@ -601,18 +902,19 @@ impl SimpleRdpsStream {
                 effect: next_eff,
                 bag: e.bag.clone(),
                 duration: e.duration,
+                duration_seconds: e.duration_seconds,
                 raw_start_ts: e.raw_start_timestamp,
                 expires_ms,
             },
         );
 
         if let Some(a) = self.attrs.get_mut(&actor) {
-            if self.domain.own_absence_buff_ids.contains(&buff_no)
+            if rs.own_absence_buff_ids.contains(&buff_no)
                 && (e.source_actor_hash == Some(actor) || e.source_actor_hash.is_none())
             {
                 a.absent_own_personal_buffs.retain(|&id| id != buff_no);
             }
-            if self.domain.absence_buff_ids.contains(&buff_no) {
+            if rs.absence_buff_ids.contains(&buff_no) {
                 a.absent_personal_buffs.retain(|&id| id != buff_no);
             }
         }
@@ -630,6 +932,8 @@ impl SimpleRdpsStream {
                 charge_level: hist_charge,
                 resource_change_success: hist_rcs,
                 ambiguous_stack_owner: hist_ambig,
+                chain_providers: hist_chain_providers,
+                stack_parts: hist_stack_parts,
                 start_ms: t_ms,
                 end_ms: expires_ms,
             });
@@ -666,8 +970,9 @@ impl SimpleRdpsStream {
     }
 
     fn note_personal_absence(&mut self, eff: &ActiveEffect, t_ms: i64) {
+        let rs = self.domain.ruleset_for(&self.game_data_identity);
         let actor = eff.target_actor_hash;
-        if self.domain.own_absence_buff_ids.contains(&eff.buff_no)
+        if rs.own_absence_buff_ids.contains(&eff.buff_no)
             && eff.source_actor_hash == Some(actor)
         {
             let still_active = self.buffs.values().any(|b| {
@@ -683,7 +988,7 @@ impl SimpleRdpsStream {
                 }
             }
         }
-        if self.domain.absence_buff_ids.contains(&eff.buff_no) {
+        if rs.absence_buff_ids.contains(&eff.buff_no) {
             let still_active = self.buffs.values().any(|b| {
                 b.effect.target_actor_hash == actor
                     && b.effect.buff_no == eff.buff_no
@@ -763,6 +1068,8 @@ impl SimpleRdpsStream {
 
     fn apply_identity_context(&mut self, ctx: &EncounterIdentityContext, initial: bool, t_ms: i64) {
         if initial && self.space_hash != Some(ctx.space_hash) {
+            self.uncertain_targets.clear();
+            self.just_removed = None;
             if let Some(c) = self.current.as_mut() {
                 if c.end_ms.is_none() {
                     c.end_ms = Some(t_ms);
@@ -944,6 +1251,11 @@ impl SimpleRdpsStream {
             .cloned()
             .unwrap_or_default();
         let target_weak = self.weak.get(&hit.target_actor_hash).copied().flatten();
+        let target_state_known = !self.uncertain_targets.contains(&hit.target_actor_hash)
+            && self
+                .resynced
+                .as_ref()
+                .is_none_or(|r| r.contains(&hit.target_actor_hash));
 
         let Ok(result) = simple_hit_credit(
             &self.domain,
@@ -964,14 +1276,16 @@ impl SimpleRdpsStream {
                 damage_flags: Some(hit.damage_flags),
                 personal_damage_bonus: None,
                 conditional_damage_eligible: None,
+                target_state_known,
             },
         ) else {
             return;
         };
 
         let mut context_issues = Vec::new();
-        if let Some(rs) = &self.resynced {
-            if !rs.contains(&hit.source_actor_hash) || !rs.contains(&hit.target_actor_hash) {
+        if let Some(rs_set) = &self.resynced {
+            if !rs_set.contains(&hit.source_actor_hash) || !rs_set.contains(&hit.target_actor_hash)
+            {
                 context_issues.push("buff_state_unknown_after_transport_gap".to_string());
             }
         }
@@ -989,6 +1303,7 @@ impl SimpleRdpsStream {
             source_attrs,
             target_attrs,
             target_weak,
+            target_state_known,
             schema_preset: self.schema_preset,
             school_key: None,
             result,
@@ -1064,6 +1379,7 @@ impl SimpleRdpsStream {
         let jump = Arc::new(FrozenJumpSnapshot {
             game_data: self.game_data_identity.clone(),
             schema_preset: self.schema_preset,
+            target_state_known: self.resynced.is_none() && self.uncertain_targets.is_empty(),
             effects: Arc::new(live_effects),
             revisions: Arc::new(self.buff_revisions.clone()),
             attributes: Arc::new(self.attrs.clone()),
@@ -1084,10 +1400,11 @@ impl SimpleRdpsStream {
     }
 
     pub fn snapshot(&mut self) -> RdpsSnapshot {
+        let rs = self.domain.ruleset_for(&self.game_data_identity);
         let base_unavail = |reason: &str| RdpsSnapshot {
             status: "unavailable".to_string(),
-            model: self.domain.policy.id.clone(),
-            policy_sha256: self.domain.policy_sha256.clone(),
+            model: rs.policy.id.clone(),
+            policy_sha256: rs.policy_sha256.clone(),
             difficulty: "normal".to_string(),
             npc_no: None,
             encounter_anchor: None,
@@ -1102,7 +1419,7 @@ impl SimpleRdpsStream {
         let Some(c) = self.current.as_mut() else {
             return base_unavail("waiting_for_encounter_and_statistics");
         };
-        if !self.domain.policy.enabled || c.counters.is_empty() || c.npc_no.is_none() || c.overflow {
+        if !rs.policy.enabled || c.counters.is_empty() || c.npc_no.is_none() || c.overflow {
             return base_unavail("waiting_for_encounter_and_statistics");
         }
 
@@ -1128,8 +1445,7 @@ impl SimpleRdpsStream {
             })
             .collect();
 
-        let mut mechanics: BTreeMap<String, RdpsMechanicSummary> = self
-            .domain
+        let mut mechanics: BTreeMap<String, RdpsMechanicSummary> = rs
             .policy
             .mechanic_providers
             .iter()
@@ -1175,8 +1491,7 @@ impl SimpleRdpsStream {
             admitted_indices.push(idx);
 
             if let Some(sc) =
-                self.domain
-                    .resolve_encounter_school(h.raw_skill_id, h.raw_calcpoint_id, None)
+                rs.resolve_encounter_school(h.raw_skill_id, h.raw_calcpoint_id, None)
             {
                 school_choices
                     .entry(actor.id)
@@ -1221,6 +1536,7 @@ impl SimpleRdpsStream {
                         damage_flags: h.damage_flags,
                         personal_damage_bonus: None,
                         conditional_damage_eligible: None,
+                        target_state_known: h.target_state_known,
                     },
                 ) {
                     h.result = res;
@@ -1432,7 +1748,7 @@ impl SimpleRdpsStream {
         }
 
         let difficulty = if self.buff_history.iter().any(|iv| {
-            self.domain.challenge_buff_ids.contains(&iv.buff_no)
+            rs.challenge_buff_ids.contains(&iv.buff_no)
                 && roster.contains(&iv.target_actor_hash)
                 && iv.start_ms <= c.counters_observed_ms
                 && iv.end_ms > c.start_ms
@@ -1452,8 +1768,8 @@ impl SimpleRdpsStream {
 
         RdpsSnapshot {
             status: "estimated".to_string(),
-            model: self.domain.policy.id.clone(),
-            policy_sha256: self.domain.policy_sha256.clone(),
+            model: rs.policy.id.clone(),
+            policy_sha256: rs.policy_sha256.clone(),
             difficulty,
             npc_no: c.npc_no,
             encounter_anchor: Some(c.start_observed_at.clone()),
@@ -1496,5 +1812,13 @@ impl SimpleRdpsStream {
     #[cfg(test)]
     pub(crate) fn actor_is_boss(&self, actor: ActorId) -> Option<bool> {
         self.attrs.get(&actor).and_then(|a| a.is_boss)
+    }
+}
+
+fn live_effect_providers(e: &ActiveEffect) -> Vec<ActorId> {
+    if let Some(cp) = &e.chain_providers {
+        cp.clone()
+    } else {
+        e.source_actor_hash.into_iter().collect()
     }
 }

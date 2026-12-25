@@ -1,17 +1,19 @@
-//! 7-pool log-additive `simple_hit_credit` (`yysls-original-pool-credit-channel-post-weight-v5`)
+//! Log-additive `simple_hit_credit` (`yysls-original-pool-credit-channel-post-weight-v5`)
 //! and `recorded_component_credit` for delayed/recorded damage (`步乱 221004`).
 //!
-//! Faithful Rust port of `resources/modules/domain/hit-credit.cjs` and `recorded-credit.cjs`.
+//! Faithful Rust port of `resources/modules/domain/hit-credit.cjs`,
+//! `resources/modules/rdps-20261225/{hit-credit,effects}.cjs`, and `recorded-credit.cjs`.
 
 use crate::personal_baseline::{
-    ActiveEffect, ActorAttributesSnapshot, PersonalEvalContext, calcpoint_type, full_channel_index,
-    normal_damage_eligible, observed_personal_baseline,
+    ActiveEffect, ActorAttributesSnapshot, PersonalEvalContext, calcpoint_has_tag, calcpoint_type,
+    full_channel_index, normal_damage_eligible, observed_personal_baseline,
 };
-use crate::policy::{DomainContext, GameDataIdentity, LiupaiInfo, SharedRule};
+use crate::policy::{DomainContext, GameDataIdentity, LiupaiInfo, RdpsRuleSet, SharedRule};
 use crate::resistance::{defense_multiplier, physical_resistance_multiplier};
 use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use yysls_types::ActorId;
 
 /// Provider identifier: either a player `ActorId` or an encounter mechanic (`mechanic:xueji` / `mechanic:pohe`).
@@ -52,6 +54,7 @@ pub struct HitCreditInput<'a> {
     pub damage_flags: Option<i64>,
     pub personal_damage_bonus: Option<f64>,
     pub conditional_damage_eligible: Option<bool>,
+    pub target_state_known: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,21 +122,135 @@ struct PoolBuild {
     attack_components: Option<[AttackChannelComponent; 2]>,
 }
 
+fn effect_providers(e: &ActiveEffect) -> Vec<ActorId> {
+    if let Some(cp) = &e.chain_providers {
+        cp.clone()
+    } else {
+        e.source_actor_hash.into_iter().collect()
+    }
+}
+
+fn normalize_chain<'a>(
+    effects: &'a [ActiveEffect],
+    target: Option<ActorId>,
+    rs: &RdpsRuleSet,
+    issues: &mut Vec<String>,
+) -> Cow<'a, [ActiveEffect]> {
+    let (Some(target), Some(regular), Some(upgraded)) =
+        (target, rs.huanming_regular_id, rs.huanming_upgraded_id)
+    else {
+        return Cow::Borrowed(effects);
+    };
+    let is_relevant = |e: &ActiveEffect| {
+        e.target_actor_hash == target && (e.buff_no == upgraded || e.buff_no == regular)
+    };
+    if !effects
+        .iter()
+        .any(|e| e.buff_no == upgraded && is_relevant(e))
+    {
+        return Cow::Borrowed(effects);
+    }
+
+    let mut members: Vec<&ActiveEffect> = Vec::new();
+    let mut chain: Vec<&ActiveEffect> = Vec::new();
+    let mut others: Vec<ActiveEffect> = Vec::new();
+    for e in effects {
+        if is_relevant(e) {
+            members.push(e);
+            if e.buff_no == upgraded {
+                chain.push(e);
+            }
+        } else {
+            others.push(e.clone());
+        }
+    }
+
+    let mut owners: Vec<ActorId> = members.iter().flat_map(|e| effect_providers(e)).collect();
+    owners.sort_unstable();
+    owners.dedup();
+
+    let total = chain[0].charge_level;
+    let max = rs
+        .rules_by_id
+        .get(&upgraded)
+        .and_then(|r| r.max_stacks)
+        .unwrap_or(1);
+    if total < 1 || total > max || chain.iter().any(|e| e.charge_level != total) {
+        issues.push(format!("unknown_stacks:{upgraded}"));
+        return Cow::Owned(others);
+    }
+    if owners.is_empty() {
+        issues.push("missing_provider:huanming".to_string());
+        return Cow::Owned(others);
+    }
+
+    let valid_parts = if chain.len() == 1 {
+        chain[0].stack_parts.as_ref().filter(|parts| {
+            if parts.len() != owners.len() {
+                return false;
+            }
+            let mut seen = FxHashSet::default();
+            let mut sum = 0i64;
+            for &(id, n) in *parts {
+                if !owners.contains(&id)
+                    || !seen.insert(id)
+                    || !n.is_finite()
+                    || n.fract() != 0.0
+                    || n < 1.0
+                {
+                    return false;
+                }
+                sum += n as i64;
+            }
+            sum == total
+        })
+    } else {
+        None
+    };
+
+    let parts: Vec<(ActorId, f64)> = if let Some(p) = valid_parts {
+        p.clone()
+    } else {
+        let share = (total as f64) / (owners.len() as f64);
+        issues.push(format!(
+            "huanming_equal_confirmed_providers:{}",
+            owners.len()
+        ));
+        owners.iter().map(|&id| (id, share)).collect()
+    };
+
+    let mut merged = chain[0].clone();
+    merged.ambiguous_stack_owner = false;
+    merged.source_actor_hash = Some(parts[0].0);
+    merged.stack_parts = Some(parts);
+    others.push(merged);
+    Cow::Owned(others)
+}
+
 pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> Result<HitCreditResult> {
     if !input.amount.is_finite() || input.amount < 0.0 {
         bail!("invalid_simple_hit");
     }
+    let rs = domain.ruleset_for(input.game_data);
     let cond_eligible = input.conditional_damage_eligible.or_else(|| {
-        normal_damage_eligible(domain, input.raw_calcpoint_id, input.schema_preset)
+        normal_damage_eligible(rs, input.raw_calcpoint_id, input.schema_preset)
     });
 
-    let fixed_school = if domain.policy.fixed_encounter_school.enabled {
+    let mut issues: Vec<String> = Vec::new();
+    let normalized_effects = if rs.is_20261225 {
+        normalize_chain(input.effects, input.target_actor_hash, rs, &mut issues)
+    } else {
+        Cow::Borrowed(input.effects)
+    };
+    let effects: &[ActiveEffect] = normalized_effects.as_ref();
+
+    let fixed_school = if rs.policy.fixed_encounter_school.enabled {
         input.encounter_school
     } else {
         None
     };
     let resolved_school_owned = if fixed_school.is_none() {
-        domain.resolve_encounter_school(
+        rs.resolve_encounter_school(
             input.raw_skill_id,
             input.raw_calcpoint_id,
             input.current_kungfu,
@@ -142,14 +259,13 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
         None
     };
     let school = fixed_school.or(resolved_school_owned.as_ref());
-    let composition = school.and_then(|s| domain.damage_composition.get(&s.liupai_id));
-    let attack_weight = school.and_then(|s| domain.attack_weights.get(&s.liupai_id));
+    let composition = school.and_then(|s| rs.damage_composition.get(&s.liupai_id));
+    let attack_weight = school.and_then(|s| rs.attack_weights.get(&s.liupai_id));
 
-    let mut issues: Vec<String> = Vec::new();
     let mut chosen: FxHashMap<String, ChosenEffect<'_>> = FxHashMap::default();
 
-    for eff in input.effects {
-        let Some(base_rule) = domain.rules_by_id.get(&eff.buff_no) else {
+    for eff in effects {
+        let Some(base_rule) = rs.rules_by_id.get(&eff.buff_no) else {
             continue;
         };
         let expected_holder = if base_rule.holder == "source" {
@@ -160,7 +276,7 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
         if expected_holder != Some(eff.target_actor_hash) {
             continue;
         }
-        let Some(rule) = domain.resolve_shared_rule(eff.buff_no, input.game_data) else {
+        let Some(rule) = rs.resolve_shared_rule(eff.buff_no, input.game_data) else {
             issues.push(format!("game_data_version_unknown:{}", eff.buff_no));
             continue;
         };
@@ -171,7 +287,7 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
             }
         }
         if rule.requires_normal_damage {
-            let elig = normal_damage_eligible(domain, input.raw_calcpoint_id, input.schema_preset);
+            let elig = normal_damage_eligible(rs, input.raw_calcpoint_id, input.schema_preset);
             if elig != Some(true) {
                 if elig.is_none() {
                     issues.push(format!("normal_damage_unknown:{}", eff.buff_no));
@@ -298,10 +414,10 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
         }
     }
 
-    let observed_personal = observed_personal_baseline(
+    let mut observed_personal = observed_personal_baseline(
         domain,
         &PersonalEvalContext {
-            effects: input.effects,
+            effects,
             excluded_baseline_buff_nos: &replaced,
             source_actor_hash: input.source_actor_hash,
             target_actor_hash: input.target_actor_hash,
@@ -328,18 +444,67 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
     };
 
     let mut pools: Vec<PoolBuild> = Vec::new();
-    let mut resistance_items: Vec<(&ActiveEffect, &ProviderId, &SharedRule, f64)> = Vec::new();
+    let mut resistance_items: Vec<(&ActiveEffect, ProviderId, &SharedRule, f64)> = Vec::new();
     let mut attr_res_items: Vec<(&ActiveEffect, &ProviderId, &SharedRule, f64, bool)> = Vec::new();
     let mut defense_items: Vec<(&ActiveEffect, &ProviderId, &SharedRule, f64)> = Vec::new();
     let mut damage_items: Vec<(&ActiveEffect, &ProviderId, &SharedRule, f64)> = Vec::new();
     let mut attack_items: Vec<(&ActiveEffect, &ProviderId, &SharedRule, f64)> = Vec::new();
     let mut separate_items: Vec<(&ActiveEffect, &ProviderId, &SharedRule, f64)> = Vec::new();
+    let mut typed_items: Vec<(&ActiveEffect, &ProviderId, &SharedRule, f64)> = Vec::new();
 
     for (eff, provider, rule, stacks) in &active {
+        if rs.is_20261225 && rule.pool.as_deref() == Some("typedDamage") {
+            let mut rate = rule.rate;
+            if !rule.tags.is_empty() {
+                let states: Vec<Option<bool>> = rule
+                    .tags
+                    .iter()
+                    .map(|&tag| {
+                        calcpoint_has_tag(rs, input.raw_calcpoint_id, tag, input.schema_preset)
+                    })
+                    .collect();
+                if states.contains(&Some(true)) {
+                    rate += rule.tag_rate.unwrap_or(0.0);
+                    if let Some(att_buff) = rule.attacker_buff {
+                        if effects.iter().any(|b| {
+                            b.target_actor_hash == input.source_actor_hash
+                                && b.buff_no == att_buff
+                        }) {
+                            let pr = rule.personal_rate.unwrap_or(0.0);
+                            for slot in &mut observed_personal.typed_damage {
+                                *slot += pr;
+                            }
+                            observed_personal.entry_count += 1;
+                        }
+                    }
+                } else if states.contains(&None) {
+                    issues.push(format!("typed_damage_tag_unknown:{}", eff.buff_no));
+                }
+            }
+            typed_items.push((eff, provider, rule, rate));
+            continue;
+        }
+
         let mut rate = rule.rate;
+        if rs.is_20261225 {
+            if let Some(absent_buff) = rule.absent_target_buff {
+                let present = input.target_actor_hash.is_some_and(|t| {
+                    effects
+                        .iter()
+                        .any(|b| b.target_actor_hash == t && b.buff_no == absent_buff)
+                });
+                if !present {
+                    if input.target_state_known {
+                        rate += rule.absent_rate.unwrap_or(0.0);
+                    } else {
+                        issues.push(format!("target_buff_absence_unknown:{}", eff.buff_no));
+                    }
+                }
+            }
+        }
         if let Some(dot_rate) = rule.dot_rate_per_stack {
             rate = 0.0;
-            let kind = calcpoint_type(domain, input.raw_calcpoint_id, input.schema_preset);
+            let kind = calcpoint_type(rs, input.raw_calcpoint_id, input.schema_preset);
             if cond_eligible == Some(true) && kind == Some(2) {
                 rate = dot_rate * (*stacks as f64);
                 if let Some(cond_dot) = rule.dot_conditional_rate_per_stack {
@@ -377,7 +542,7 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
             };
             let eligibility = if cond_eligible.is_none()
                 && fixed_school.is_some()
-                && domain
+                && rs
                     .policy
                     .fixed_encounter_school
                     .unknown_hp_damage_type
@@ -401,6 +566,11 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
             }
         }
 
+        if let Some(full_attr_res) = rule.full_stack_attribute_resistance {
+            if Some(*stacks) == rule.max_stacks && full_attr_res != 0.0 {
+                attr_res_items.push((eff, provider, rule, full_attr_res, false));
+            }
+        }
         if let Some(attr_red) = rule.attribute_resistance_reduction {
             attr_res_items.push((eff, provider, rule, attr_red, false));
         }
@@ -428,13 +598,25 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
             attack_items.push((eff, provider, rule, rate));
             continue;
         }
+        if rs.is_20261225 && rule.stack_chain.as_deref() == Some("upgraded") {
+            if let Some(parts) = &eff.stack_parts {
+                let rps = rule.resistance_per_stack.unwrap_or(0.0);
+                for &(prov_actor, count) in parts {
+                    let red = rps * count;
+                    if red != 0.0 {
+                        resistance_items.push((eff, ProviderId::Actor(prov_actor), rule, red));
+                    }
+                }
+            }
+            continue;
+        }
         if rule.resistance_per_stack.is_some() || rule.full_stack_resistance.is_some() {
             let mut red = rule.resistance_per_stack.unwrap_or(0.0) * (*stacks as f64);
             if Some(*stacks) == rule.max_stacks {
                 red += rule.full_stack_resistance.unwrap_or(0.0);
             }
             if red != 0.0 {
-                resistance_items.push((eff, provider, rule, red));
+                resistance_items.push((eff, provider.clone(), rule, red));
             }
         }
         if let Some(dps) = rule.defense_per_stack {
@@ -453,6 +635,68 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
                 }],
                 attack_components: None,
             });
+        }
+    }
+
+    // Shared typedDamage pool (2026-12-25: 裁云 / 裁云·翊 / 离猎 / 泉威 + attacker 浮梁一夜)
+    if rs.is_20261225 {
+        let ext_typed: Vec<_> = typed_items
+            .iter()
+            .filter(|(_, p, _, _)| !p.is_actor(input.source_actor_hash))
+            .collect();
+        let ext_typed_sum: f64 = ext_typed.iter().map(|x| x.3).sum();
+        let self_typed_sum: f64 = typed_items
+            .iter()
+            .filter(|(_, p, _, _)| p.is_actor(input.source_actor_hash))
+            .map(|x| x.3)
+            .sum();
+        if ext_typed_sum > 0.0 {
+            let fraction = |idx: usize| -> f64 {
+                ext_typed_sum
+                    / (1.0
+                        + self_typed_sum
+                        + observed_personal.typed_damage[idx]
+                        + ext_typed_sum)
+            };
+            let removed = match (
+                composition,
+                school.and_then(|s| full_channel_index(&s.channel)),
+            ) {
+                (Some(comp), Some(attr_idx)) => {
+                    Some(fraction(0) * comp.physical + fraction(attr_idx) * comp.attribute)
+                }
+                _ => {
+                    let first = observed_personal.typed_damage[0];
+                    if observed_personal.typed_damage[1..]
+                        .iter()
+                        .all(|&v| v == first)
+                    {
+                        Some(fraction(0))
+                    } else {
+                        issues.push("typed_damage_school_unknown".to_string());
+                        None
+                    }
+                }
+            };
+            if let Some(rem) = removed {
+                if rem > 0.0 && rem < 1.0 {
+                    pools.push(PoolBuild {
+                        id: "typed-damage".to_string(),
+                        log_gain: -(-rem).ln_1p(),
+                        credit_weight: 1.0,
+                        entries: ext_typed
+                            .iter()
+                            .map(|(e, p, r, rate)| PoolBuildEntry {
+                                provider_id: (*p).clone(),
+                                rule_id: e.buff_no.to_string(),
+                                name: r.name.clone(),
+                                weight: *rate / ext_typed_sum,
+                            })
+                            .collect(),
+                        attack_components: None,
+                    });
+                }
+            }
         }
     }
 
@@ -633,7 +877,7 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
                         entries: ext_res
                             .iter()
                             .map(|(e, p, r, red)| PoolBuildEntry {
-                                provider_id: (*p).clone(),
+                                provider_id: p.clone(),
                                 rule_id: e.buff_no.to_string(),
                                 name: r.name.clone(),
                                 weight: *red / ext,
@@ -655,7 +899,7 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
         let all: f64 = defense_items.iter().map(|x| x.3).sum();
         let ext: f64 = ext_def.iter().map(|x| x.3).sum();
         match input.target_attrs.base_defense.and_then(|d| {
-            defense_multiplier(d, all, ext, domain.policy.defense_damage_gain_per_point)
+            defense_multiplier(d, all, ext, rs.policy.defense_damage_gain_per_point)
         }) {
             Some(mult) => {
                 pools.push(PoolBuild {

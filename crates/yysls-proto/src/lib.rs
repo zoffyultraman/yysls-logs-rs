@@ -8,6 +8,7 @@ pub mod streams;
 pub mod tcp;
 
 pub use schema_dict::{DecoderProof, REQUIRED_CORE_SCHEMA_KEYS, SchemaDictionary, SchemaSource};
+pub use streams::BuffEvent;
 
 #[cfg(test)]
 mod tests {
@@ -1660,5 +1661,169 @@ mod tests {
         // Legacy JSON without `decoderProof` deserializes cleanly with `None`.
         let parsed_legacy: EncounterIdentityContext = serde_json::from_value(builtin_val).unwrap();
         assert_eq!(parsed_legacy.decoder_proof, None);
+    }
+
+    #[test]
+    fn streams_buff_event_tracks_start_ts_changed_across_apply_duration_patch_and_resource_patch() {
+        use crate::streams::ProtoDecoderWorker;
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, ReflectMessage, Value};
+        use rustc_hash::FxHashMap;
+
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&dir).unwrap();
+        let dict = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+
+        let set_f = |m: &mut DynamicMessage, name: &str, v: Value| {
+            let f = m
+                .descriptor()
+                .fields()
+                .find(|fd| fd.name() == name)
+                .unwrap();
+            m.set_field(&f, v);
+        };
+        let sub_desc = |parent: &prost_reflect::MessageDescriptor, field: &str| {
+            let f = parent.fields().find(|fd| fd.name() == field).unwrap();
+            match f.kind() {
+                Kind::Message(d) => d,
+                _ => panic!("expected message field {field}"),
+            }
+        };
+
+        let aoi_prop_desc = schema.method_descriptor(10).unwrap().clone();
+        let prop_item_desc = sub_desc(&aoi_prop_desc, "props");
+        let prop_value_desc = sub_desc(&prop_item_desc, "name");
+        let prop_dict_desc = sub_desc(&prop_item_desc, "dict");
+        let create_desc = schema.method_descriptor(12).unwrap().clone();
+
+        let pv_sindex = |name: &str| {
+            let idx = dict.index_of(name).unwrap();
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "sindex", Value::U32(idx));
+            Value::Message(m)
+        };
+        let pv_bytes = |b: &[u8]| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "svalue", Value::Bytes(b.to_vec().into()));
+            Value::Message(m)
+        };
+        let pv_i64 = |v: i64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "ivalue", Value::I64(v));
+            Value::Message(m)
+        };
+        let pv_f64 = |v: f64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "dvalue", Value::F64(v));
+            Value::Message(m)
+        };
+        let encode_rpc = |mi: u16, msg: &DynamicMessage| {
+            let mut body = mi.to_le_bytes().to_vec();
+            body.extend_from_slice(&msg.encode_to_vec());
+            body
+        };
+
+        let mut rules = FxHashMap::default();
+        rules.insert(1870156u32, -2i64);
+        let mut worker = ProtoDecoderWorker::new(schema, dict.clone(), rules);
+
+        let mut create_boss = DynamicMessage::new(create_desc);
+        set_f(&mut create_boss, "name", Value::Bytes(b"Npc".to_vec().into()));
+        set_f(
+            &mut create_boss,
+            "id",
+            Value::Bytes(b"mijin_boss".to_vec().into()),
+        );
+        set_f(&mut create_boss, "guid", Value::U64(90));
+        worker.decode_body(&encode_rpc(12, &create_boss)).unwrap();
+
+        // 1. Apply with start_ts + duration -> start_ts_changed == Some(true)
+        let mut no_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut no_item, "name", pv_sindex("No"));
+        set_f(&mut no_item, "value", pv_i64(1870156));
+        let mut dur_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut dur_item, "name", pv_sindex("duration"));
+        set_f(&mut dur_item, "value", pv_f64(150.0));
+        let mut st_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut st_item, "name", pv_sindex("start_ts"));
+        set_f(&mut st_item, "value", pv_f64(5000.0));
+        let mut d1 = DynamicMessage::new(prop_dict_desc.clone());
+        set_f(
+            &mut d1,
+            "item",
+            Value::List(vec![
+                Value::Message(no_item),
+                Value::Message(dur_item),
+                Value::Message(st_item),
+            ]),
+        );
+        let mut apply_inst = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut apply_inst, "oper", Value::U32(11));
+        set_f(
+            &mut apply_inst,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut apply_inst, "name", pv_bytes(b"inst_mijin"));
+        set_f(&mut apply_inst, "dict", Value::Message(d1));
+        let mut p1 = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p1, "guid", Value::U64(90));
+        set_f(&mut p1, "props", Value::List(vec![Value::Message(apply_inst)]));
+        let out1 = worker.decode_body(&encode_rpc(10, &p1)).unwrap();
+        assert_eq!(out1.buff_events.len(), 1);
+        assert_eq!(out1.buff_events[0].kind, "apply_candidate");
+        assert_eq!(out1.buff_events[0].start_ts_changed, Some(true));
+
+        // 2. Update with ONLY duration (no start_ts) -> start_ts_changed == Some(false)
+        let mut dur_item2 = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut dur_item2, "name", pv_sindex("duration"));
+        set_f(&mut dur_item2, "value", pv_f64(180.0));
+        let mut d2 = DynamicMessage::new(prop_dict_desc);
+        set_f(&mut d2, "item", Value::List(vec![Value::Message(dur_item2)]));
+        let mut upd_inst = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut upd_inst, "oper", Value::U32(12));
+        set_f(
+            &mut upd_inst,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut upd_inst, "name", pv_bytes(b"inst_mijin"));
+        set_f(&mut upd_inst, "dict", Value::Message(d2));
+        let mut p2 = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p2, "guid", Value::U64(90));
+        set_f(&mut p2, "props", Value::List(vec![Value::Message(upd_inst)]));
+        let out2 = worker.decode_body(&encode_rpc(10, &p2)).unwrap();
+        assert_eq!(out2.buff_events.len(), 1);
+        assert_eq!(out2.buff_events[0].kind, "update");
+        assert_eq!(out2.buff_events[0].start_ts_changed, Some(false));
+        assert_eq!(out2.buff_events[0].duration_seconds, Some(18.0));
+        assert_eq!(out2.buff_events[0].raw_start_timestamp, Some(5000.0));
+
+        // 3. res_changed_record synthesized field_patch -> start_ts_changed == Some(false)
+        let mut res_item = DynamicMessage::new(prop_item_desc);
+        set_f(&mut res_item, "oper", Value::U32(7));
+        set_f(
+            &mut res_item,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("res_changed_record"),
+                pv_i64(-2),
+            ]),
+        );
+        set_f(&mut res_item, "value", pv_f64(0.0));
+        let mut p3 = DynamicMessage::new(aoi_prop_desc);
+        set_f(&mut p3, "guid", Value::U64(90));
+        set_f(&mut p3, "props", Value::List(vec![Value::Message(res_item)]));
+        let out3 = worker.decode_body(&encode_rpc(10, &p3)).unwrap();
+        assert_eq!(out3.buff_events.len(), 1);
+        assert_eq!(out3.buff_events[0].kind, "field_patch");
+        assert_eq!(out3.buff_events[0].start_ts_changed, Some(false));
+        assert_eq!(out3.buff_events[0].resource_change_success, Some(true));
     }
 }

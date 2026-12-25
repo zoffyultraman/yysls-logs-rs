@@ -56,6 +56,25 @@ fn ensure_core_digests_verified(report: &yysls_config::DigestVerificationReport)
     Ok(())
 }
 
+fn format_domain_policy_lines(domain: &DomainContext) -> (String, String) {
+    let legacy = format!(
+        "domain policy (legacy): {} (sha256={}, shared_rules={}, personal_rules={})",
+        domain.policy.id,
+        domain.policy_sha256,
+        domain.rules_by_id.len(),
+        domain.personal_buff_ids.len()
+    );
+    let v49 = domain.rdps_20261225();
+    let current = format!(
+        "domain policy (20261225): {} (sha256={}, shared_rules={}, personal_rules={})",
+        v49.policy.id,
+        v49.policy_sha256,
+        v49.rules_by_id.len(),
+        v49.personal_buff_ids.len()
+    );
+    (legacy, current)
+}
+
 fn cmd_verify_config() -> Result<()> {
     let res_dir = yysls_config::resolve_resources_dir()?;
     println!("resources dir: {}", res_dir.display());
@@ -67,13 +86,9 @@ fn cmd_verify_config() -> Result<()> {
     );
 
     let domain = DomainContext::load(&res_dir)?;
-    println!(
-        "domain policy: {} (sha256={}, shared_rules={}, personal_rules={})",
-        domain.policy.id,
-        domain.policy_sha256,
-        domain.rules_by_id.len(),
-        domain.personal_buff_ids.len()
-    );
+    let (legacy_policy, current_policy) = format_domain_policy_lines(&domain);
+    println!("{legacy_policy}");
+    println!("{current_policy}");
 
     let schema = GateClientSchema::load_from_resources(&res_dir)?;
     println!("protobuf schema: {} IGateClient methods", schema.method_count());
@@ -514,5 +529,48 @@ mod tests {
         let mut diffs_eq = Vec::new();
         diff_parsed_fight(1, &b_extra, &counts, &b_extra, &counts, &mut diffs_eq);
         assert!(diffs_eq.is_empty(), "expected no diffs, got {diffs_eq:?}");
+    }
+
+    #[test]
+    fn verify_config_formats_both_legacy_and_20261225_policies() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = DomainContext::load(&res_dir).unwrap();
+        let (legacy_line, current_line) = format_domain_policy_lines(&domain);
+
+        assert!(
+            legacy_line.contains("yysls-cn-simple-rdps-20261108-v48"),
+            "missing legacy policy id in: {legacy_line}"
+        );
+        assert!(
+            legacy_line.contains(&domain.policy_sha256),
+            "missing legacy sha256 in: {legacy_line}"
+        );
+        assert!(
+            legacy_line.contains(&format!("shared_rules={}", domain.rules_by_id.len())),
+            "missing legacy shared_rules in: {legacy_line}"
+        );
+        assert!(
+            legacy_line.contains(&format!("personal_rules={}", domain.personal_buff_ids.len())),
+            "missing legacy personal_rules in: {legacy_line}"
+        );
+
+        let v49 = domain.rdps_20261225();
+        assert!(
+            current_line.contains("yysls-cn-simple-rdps-20261225-v49"),
+            "missing 20261225 policy id in: {current_line}"
+        );
+        assert!(
+            current_line.contains(&v49.policy_sha256),
+            "missing 20261225 sha256 in: {current_line}"
+        );
+        assert_eq!(v49.rules_by_id.len(), 34);
+        assert!(
+            current_line.contains(&format!("shared_rules={}", v49.rules_by_id.len())),
+            "missing 20261225 shared_rules in: {current_line}"
+        );
+        assert!(
+            current_line.contains(&format!("personal_rules={}", v49.personal_buff_ids.len())),
+            "missing 20261225 personal_rules in: {current_line}"
+        );
     }
 }

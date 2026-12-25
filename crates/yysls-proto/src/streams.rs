@@ -102,6 +102,12 @@ pub struct BuffEvent {
     pub raw_start_timestamp: Option<f64>,
     #[serde(rename = "startTimestampSeconds")]
     pub start_timestamp_seconds: Option<f64>,
+    #[serde(
+        rename = "startTsChanged",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_ts_changed: Option<bool>,
     #[serde(rename = "sourceActorHash")]
     pub source_actor_hash: Option<ActorId>,
     #[serde(rename = "sourceChanged")]
@@ -1672,6 +1678,7 @@ impl ProtoDecoderWorker {
                         start_timestamp_seconds: st
                             .raw_start_ts
                             .map(|s| s * 0.1 + 1_576_080_000.0),
+                        start_ts_changed: Some(false),
                         source_actor_hash: st.source,
                         source_changed: false,
                         resource_change_remaining: effective_rem,
@@ -1701,6 +1708,7 @@ impl ProtoDecoderWorker {
             before.clone()
         };
 
+        let mut start_ts_changed = false;
         let mut core_changed = false;
         for ch in children {
             if let (Some(field), Some(val)) = (ch.leaf_field.as_deref(), ch.value) {
@@ -1722,6 +1730,7 @@ impl ProtoDecoderWorker {
                         next.duration = v;
                     }
                     "start_ts" => {
+                        start_ts_changed = true;
                         let v = val.as_f64();
                         if v != before.raw_start_ts {
                             core_changed = true;
@@ -1785,6 +1794,7 @@ impl ProtoDecoderWorker {
             duration_seconds,
             raw_start_timestamp: view.raw_start_ts,
             start_timestamp_seconds,
+            start_ts_changed: Some(start_ts_changed),
             source_actor_hash: view.source,
             source_changed: before.source.is_some() && before.source != view.source,
             resource_change_remaining: rem,

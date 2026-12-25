@@ -2009,6 +2009,955 @@
           }
         }
       ]
+    },
+    "fd03a960ec1d04795e420cb9f11eb40c6d3bd5d673409edac2821660de43c78d": {
+      "schemaProfileIds": [
+        "cn-20261212-34ee58-preset10487"
+      ],
+      "entries": [
+        {
+          "bossName": "桃靥剑姬",
+          "dungeonName": "霜催落月",
+          "match": {
+            "dungeonSid": 188,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 116,
+            "npcTemplateNo": 24900001,
+            "customValueId": 6930060,
+            "serialId": 26,
+            "dungeonSerialId": 26
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-8468812238824083623",
+            "localePageSha256": "26f98400d87dc67d4cb59ed194a6a0913a17203afb6a3f12382ee86a73d60cf6",
+            "rowSha256": "da3d1cae5a994d107eb656e07d4d5968849fb95a046a4df38b8677adfb67bd23",
+            "instanceSha256": "ad02b6721d2b7462cc6139b6e8facb18041ca5cd53bcb783ac3a018712fcc19b",
+            "game": 86,
+            "teamSha256": "de9b864889273d58745a45d5dcd160b98c9b550e6ee9652f75f3c108889eb90f",
+            "space": 68005,
+            "spaceRowSha256": "928e923f3e24a7407e6385aeb5c2852ec35a285ec468d13905e1fef93bf370c5",
+            "entityValueSha256": "c8e137d5a53a46895a1a5d29af1d6a79a72e7eed3c9ddf8c973aec647b492785",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "耶律阿不里",
+          "dungeonName": "霜催落月",
+          "match": {
+            "dungeonSid": 189,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 117,
+            "npcTemplateNo": 210000200,
+            "customValueId": 6930063,
+            "serialId": 100,
+            "dungeonSerialId": 100
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "1971741100411094462",
+            "localePageSha256": "a987b958a8c0e987db7c48de54a4031750bf95ecc8ba26a1950a186fcff56095",
+            "rowSha256": "7304b470c05f3c9b4c142012f6e1a23f1f78931b99de4065d968a6e02e663c65",
+            "instanceSha256": "b520eb813ac7c7d328249716c161ee4a2fa3e55d2f6a617dc33e2df72f75f55c",
+            "game": 86,
+            "teamSha256": "de9b864889273d58745a45d5dcd160b98c9b550e6ee9652f75f3c108889eb90f",
+            "space": 68004,
+            "spaceRowSha256": "475d736ba764f28a0e05ca435f7bab529f176ac7ff0cb86ed4edf38ea41c498e",
+            "entityValueSha256": "7e6e960474875ce07fc4cc1953e06ef931ed0d412ea1fc431a7b4fe5d4662183",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "dungeonName": "壁影扫秋",
+          "match": {
+            "dungeonSid": 254,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "5528505109785368584",
+            "localePageSha256": "da8761db2e400176eef8f3dfb1f6b65c5631c1b03df3fbc671e8c99caff24ecd",
+            "rowSha256": "44c3957e2aef89a8cd5ffc0fec7a5604b9600871f727827a6533dfbebb8631f0",
+            "instanceSha256": "6624d245160cab94ed920855713bae48c2ebb367625dfb8f2b5feeba1bcb6b90",
+            "game": 114,
+            "teamSha256": "ec63f5ddd527e0c84373c6111d344b0da39bd88dda7ced0fa7415658c8840b42",
+            "space": 68009,
+            "spaceRowSha256": "4066093e57b7a9170a5da91557e62125c9ab0f23d1ec14a57fdda4122ef20e45",
+            "entityValueSha256": "da4572527a41434969fbde1d7caaf6d81f35888a553f19425c69d0f4f64f9982",
+            "customValueBasis": "absent",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "dungeonName": "壁影扫秋·普通竞速",
+          "match": {
+            "dungeonSid": 255,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005001,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "5528505109785368584",
+            "localePageSha256": "da8761db2e400176eef8f3dfb1f6b65c5631c1b03df3fbc671e8c99caff24ecd",
+            "rowSha256": "44c3957e2aef89a8cd5ffc0fec7a5604b9600871f727827a6533dfbebb8631f0",
+            "instanceSha256": "6aef9f61776c764005472634c4c0d43257b3c563c14c884e781b5833dd4a1883",
+            "game": 116,
+            "teamSha256": "13d11d2bb75984bbe558a975b8758dcf7ce28279869340b90df165dfbeed5e87",
+            "space": 68009,
+            "spaceRowSha256": "4066093e57b7a9170a5da91557e62125c9ab0f23d1ec14a57fdda4122ef20e45",
+            "entityValueSha256": "c2045af0f6f8b3f3d23bc3bf4ba0f8e4d12271712e85a531b46157465be04a2d",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "dungeonName": "壁影扫秋·挑战竞速",
+          "match": {
+            "dungeonSid": 256,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005002,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "5528505109785368584",
+            "localePageSha256": "da8761db2e400176eef8f3dfb1f6b65c5631c1b03df3fbc671e8c99caff24ecd",
+            "rowSha256": "44c3957e2aef89a8cd5ffc0fec7a5604b9600871f727827a6533dfbebb8631f0",
+            "instanceSha256": "ff75457cca1df34d4997c2833426875bbb1c5cc0f793724455b20be81c12a020",
+            "game": 115,
+            "teamSha256": "770fbb57abdf03a71bc6ac18e770736f88472f16e6a0bba0c92e2b6811d340de",
+            "space": 68009,
+            "spaceRowSha256": "4066093e57b7a9170a5da91557e62125c9ab0f23d1ec14a57fdda4122ef20e45",
+            "entityValueSha256": "1d12509687ec9b0f59a65e29ef61d3719021cf021dd0f1c6a82db78b0908ce90",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "dungeonName": "斜月共潮生",
+          "match": {
+            "dungeonSid": 257,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "1833727195342583178",
+            "localePageSha256": "cb29f99081f9f55234bf6aec32c849d20ba354b1b0b675953657e3abf85e27bf",
+            "rowSha256": "561beac2436d16c06b90da3d584dd56b0f8d3b0958e2cc5237147c674db4fa37",
+            "instanceSha256": "51c7b210cbc4b2bd4616fbc49091396b6aa867888885742c97ed0df63b33b115",
+            "game": 111,
+            "teamSha256": "9cf10f651f7813acc650022ce110889161e0b5d151e35ab1bca0356d876bd5c6",
+            "space": 112004,
+            "spaceRowSha256": "282d6a52f5aeacc094230f2bac1d98994e0334619138b6e833a858427217de81",
+            "entityValueSha256": "8069c8454e62d16f28adfb16cbf7a4ce9dd9cbeb1183fe3de4ae7b4d43846c1f",
+            "customValueBasis": "absent",
+            "season": 8,
+            "challengeSha256": "2c1163f2f3dc5a602de9a03b99192949ee05bba8cc0b4dcd89f20c4d31e52c47"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "dungeonName": "斜月共潮生·挑战竞速",
+          "match": {
+            "dungeonSid": 258,
+            "dungeonGameId": 602,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000132,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "1833727195342583178",
+            "localePageSha256": "cb29f99081f9f55234bf6aec32c849d20ba354b1b0b675953657e3abf85e27bf",
+            "rowSha256": "561beac2436d16c06b90da3d584dd56b0f8d3b0958e2cc5237147c674db4fa37",
+            "instanceSha256": "2a747eea21c2247701a2a7e31e80dadb3520ed7bc526e3778c53643c906ca6d0",
+            "game": 112,
+            "teamSha256": "193a2c1b513f642a7cd165ae47fa10823bfaeb47ea73fef9f5414b7107d964be",
+            "space": 112004,
+            "spaceRowSha256": "282d6a52f5aeacc094230f2bac1d98994e0334619138b6e833a858427217de81",
+            "entityValueSha256": "da5c2ef39e45b36e71282d110d7a7600cfc468eb8b3d2a06ec2fc075141eae22",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 8,
+            "challengeSha256": "2c1163f2f3dc5a602de9a03b99192949ee05bba8cc0b4dcd89f20c4d31e52c47"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "枕月",
+          "dungeonName": "斜月共潮生",
+          "match": {
+            "dungeonSid": 259,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 152,
+            "npcTemplateNo": 117000001,
+            "customValueId": null,
+            "serialId": 2,
+            "dungeonSerialId": 2
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "8745519149387173861",
+            "localePageSha256": "3805a8dd8863e40ff576628d3848559eb666b571e3fd1586c46619442f4b71f8",
+            "rowSha256": "e1e0eb43ebb6e6f07d3be9619ef49a81c89552a0c2b6d25c75e01e4929fdfd7c",
+            "instanceSha256": "7c956964af432c92ed1412119c8f0b13bc1b6c027d977432b1b85fe52e8ce6d2",
+            "game": 111,
+            "teamSha256": "9cf10f651f7813acc650022ce110889161e0b5d151e35ab1bca0356d876bd5c6",
+            "space": 63031,
+            "spaceRowSha256": "b9d8e11f37addbbf428e1d617bc5af4d506755ae8ae6e5036d9b865520771be6",
+            "entityValueSha256": "1bbdf98b7ab64fa49da46af1c695c1df0327571b9bb1e53efe44edc02d00ee35",
+            "customValueBasis": "absent",
+            "season": 8,
+            "challengeSha256": "2c1163f2f3dc5a602de9a03b99192949ee05bba8cc0b4dcd89f20c4d31e52c47"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "dungeonName": "斜月共潮生·普通竞速",
+          "match": {
+            "dungeonSid": 261,
+            "dungeonGameId": 603,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000131,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "1833727195342583178",
+            "localePageSha256": "cb29f99081f9f55234bf6aec32c849d20ba354b1b0b675953657e3abf85e27bf",
+            "rowSha256": "561beac2436d16c06b90da3d584dd56b0f8d3b0958e2cc5237147c674db4fa37",
+            "instanceSha256": "2af53a75a526369089b47b6fabf2187a6a23da3fc7dbd73c2596e1585253b759",
+            "game": 113,
+            "teamSha256": "4275e725168228e4afde20cf2d61ca987a8f72dbd90e371bbb4cd727e1baf118",
+            "space": 112004,
+            "spaceRowSha256": "282d6a52f5aeacc094230f2bac1d98994e0334619138b6e833a858427217de81",
+            "entityValueSha256": "ecc73e9f0b73428506e5969a1ce4aa389fbc39434663c771398e37edc28c5035",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 8,
+            "challengeSha256": "2c1163f2f3dc5a602de9a03b99192949ee05bba8cc0b4dcd89f20c4d31e52c47"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "dungeonName": "壁影扫秋",
+          "match": {
+            "dungeonSid": 263,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "3676539627476834039",
+            "localePageSha256": "d5b21ed9d95dc0db159c06ba3242fd79a8453f77c484e2ca486840fbaafbb8b5",
+            "rowSha256": "a77d176bdce0ae8bb5746a8242d123ecf4e0980a89a3ca72a2ed05c7a1e9044e",
+            "instanceSha256": "08b9687e19b18e6d00669a62ae32f6cc79a8730c6fe2a4588a8a00776f3cd26b",
+            "game": 114,
+            "teamSha256": "ec63f5ddd527e0c84373c6111d344b0da39bd88dda7ced0fa7415658c8840b42",
+            "space": 58015,
+            "spaceRowSha256": "3975150ca1192163a05d87a6eeb0cac00feea4a6e3b295450cc3c0cde4d66a44",
+            "entityValueSha256": "610a1d4c2c02119e1ddecf074b92c04e01f050bff4a10dd7811a62008308ade1",
+            "customValueBasis": "absent",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "dungeonName": "壁影扫秋·普通竞速",
+          "match": {
+            "dungeonSid": 264,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000031,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "3676539627476834039",
+            "localePageSha256": "d5b21ed9d95dc0db159c06ba3242fd79a8453f77c484e2ca486840fbaafbb8b5",
+            "rowSha256": "a77d176bdce0ae8bb5746a8242d123ecf4e0980a89a3ca72a2ed05c7a1e9044e",
+            "instanceSha256": "93ec650e4b58992a16ffe1ba8b6dbc82d119135919d50f2e4c6d246c405c03ad",
+            "game": 116,
+            "teamSha256": "13d11d2bb75984bbe558a975b8758dcf7ce28279869340b90df165dfbeed5e87",
+            "space": 58015,
+            "spaceRowSha256": "3975150ca1192163a05d87a6eeb0cac00feea4a6e3b295450cc3c0cde4d66a44",
+            "entityValueSha256": "79626d7b8bffb3ad8d745587136c1da67b8b3eed65bdb4671a0f2ce2d5f8cfb5",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "dungeonName": "壁影扫秋·挑战竞速",
+          "match": {
+            "dungeonSid": 265,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000032,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "3676539627476834039",
+            "localePageSha256": "d5b21ed9d95dc0db159c06ba3242fd79a8453f77c484e2ca486840fbaafbb8b5",
+            "rowSha256": "a77d176bdce0ae8bb5746a8242d123ecf4e0980a89a3ca72a2ed05c7a1e9044e",
+            "instanceSha256": "f2ee165309770b1a5fb6b08200771bf49acc4f00c19fb901ecb820f7c0405a2f",
+            "game": 115,
+            "teamSha256": "770fbb57abdf03a71bc6ac18e770736f88472f16e6a0bba0c92e2b6811d340de",
+            "space": 58015,
+            "spaceRowSha256": "3975150ca1192163a05d87a6eeb0cac00feea4a6e3b295450cc3c0cde4d66a44",
+            "entityValueSha256": "099b1e13f19f7222767909fd3323cc36f0ceebf73f2dcf3ad843b735b52d87a7",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "骰子兄弟",
+          "dungeonName": "人间恶相",
+          "match": {
+            "dungeonSid": 278,
+            "dungeonGameId": 620,
+            "statisticNpcNo": 155,
+            "npcTemplateNo": 24800015,
+            "customValueId": null,
+            "serialId": 6,
+            "dungeonSerialId": 6
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6108413160628193383",
+            "localePageSha256": "04ba911cf04ab8c115a13dc9aa7e80ddaba981d05450bfc65744974fe09193b6",
+            "rowSha256": "0515fe8c0619724afbcd9f059996201dfa795d6f013f9c925ef047d406a750e2",
+            "instanceSha256": "fe3940895f1e8bec64b0dac50c187268a5bcad2ab40db716a88725764e98df4a",
+            "game": 119,
+            "teamSha256": "f4b542addbd983979d4625d9f1e89e3c3b4c076f2a7a49afc4634ad8b2bd157c",
+            "space": 130002,
+            "spaceRowSha256": "bdd2e8dd90dc4ce2cb6c9abe168dfb26a06e18c636f40eaeac7dc87df612d959",
+            "entityValueSha256": "ddd554d7a9a5ad96773ddc6e93f5a5b3aa2be5e9a35f718a7d8ac00178d990c9",
+            "customValueBasis": "absent",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "骰子兄弟",
+          "dungeonName": "人间恶相·挑战",
+          "match": {
+            "dungeonSid": 279,
+            "dungeonGameId": 621,
+            "statisticNpcNo": 155,
+            "npcTemplateNo": 24800015,
+            "customValueId": 248000152,
+            "serialId": 6,
+            "dungeonSerialId": 6
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6108413160628193383",
+            "localePageSha256": "04ba911cf04ab8c115a13dc9aa7e80ddaba981d05450bfc65744974fe09193b6",
+            "rowSha256": "0515fe8c0619724afbcd9f059996201dfa795d6f013f9c925ef047d406a750e2",
+            "instanceSha256": "62a34c34c015ada498ee7376814485023e3e5127ce5b2b511ef599c93eb49bba",
+            "game": 120,
+            "teamSha256": "6062742a376f730535e65821193fa5bd92af1bf30617d810f7a396917796392b",
+            "space": 130002,
+            "spaceRowSha256": "bdd2e8dd90dc4ce2cb6c9abe168dfb26a06e18c636f40eaeac7dc87df612d959",
+            "entityValueSha256": "d1682c1cb6ac9d852c5655a29d8ddc0e5c9734dc3b8b129419cc8a557e3a1a73",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "婴母",
+          "dungeonName": "人间恶相",
+          "match": {
+            "dungeonSid": 280,
+            "dungeonGameId": 620,
+            "statisticNpcNo": 156,
+            "npcTemplateNo": 24900036,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6585691634942606202",
+            "localePageSha256": "8f35a55ed07ea45c7cb286cd6c78b9552321e7979a9e34d8489785da5593489f",
+            "rowSha256": "71bb4f804511d2f0ab017b0f2f6521512993c56ed81bb1e39e0e22dedf23516e",
+            "instanceSha256": "f7c022967fa2898a2e5e8c01a3d798af77fd1e92620f48b9c657de0ac4a74b46",
+            "game": 119,
+            "teamSha256": "f4b542addbd983979d4625d9f1e89e3c3b4c076f2a7a49afc4634ad8b2bd157c",
+            "space": 57505,
+            "spaceRowSha256": "4619238a520e9f9884f535928488b664bc95e906b808750e7fd9f5faf6376afc",
+            "entityValueSha256": "b20dab5037a8c37f881c7c62854333e1582298326f6f40ffc8b383459fdc6790",
+            "customValueBasis": "absent",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "婴母",
+          "dungeonName": "人间恶相·挑战",
+          "match": {
+            "dungeonSid": 281,
+            "dungeonGameId": 621,
+            "statisticNpcNo": 156,
+            "npcTemplateNo": 24900036,
+            "customValueId": 249000362,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6585691634942606202",
+            "localePageSha256": "8f35a55ed07ea45c7cb286cd6c78b9552321e7979a9e34d8489785da5593489f",
+            "rowSha256": "71bb4f804511d2f0ab017b0f2f6521512993c56ed81bb1e39e0e22dedf23516e",
+            "instanceSha256": "749d7a47a8b34163c1a9c4ed514676933f010b5bd54eef1c31de7b5065e27c17",
+            "game": 120,
+            "teamSha256": "6062742a376f730535e65821193fa5bd92af1bf30617d810f7a396917796392b",
+            "space": 57505,
+            "spaceRowSha256": "4619238a520e9f9884f535928488b664bc95e906b808750e7fd9f5faf6376afc",
+            "entityValueSha256": "a193cdc1997a34c1b1c26adbb03a103563481cf828bf77a16a84dd1fb43ec916",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "骰子兄弟",
+          "dungeonName": "人间恶相·普通竞速",
+          "match": {
+            "dungeonSid": 282,
+            "dungeonGameId": 622,
+            "statisticNpcNo": 155,
+            "npcTemplateNo": 24800015,
+            "customValueId": 248000151,
+            "serialId": 6,
+            "dungeonSerialId": 6
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6108413160628193383",
+            "localePageSha256": "04ba911cf04ab8c115a13dc9aa7e80ddaba981d05450bfc65744974fe09193b6",
+            "rowSha256": "0515fe8c0619724afbcd9f059996201dfa795d6f013f9c925ef047d406a750e2",
+            "instanceSha256": "6150c0408763aff452a01f9a75de76244b32b6f5aec281c7de2f8449a9abd9ca",
+            "game": 121,
+            "teamSha256": "da815d4dec1c55b75316911b334f5dda851aea948f526526ad50e6e593b953ab",
+            "space": 130002,
+            "spaceRowSha256": "bdd2e8dd90dc4ce2cb6c9abe168dfb26a06e18c636f40eaeac7dc87df612d959",
+            "entityValueSha256": "228b48b28380d8f54159449485c6366961c97169f213d606584914e562f1eb4b",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "婴母",
+          "dungeonName": "人间恶相·普通竞速",
+          "match": {
+            "dungeonSid": 283,
+            "dungeonGameId": 622,
+            "statisticNpcNo": 156,
+            "npcTemplateNo": 24900036,
+            "customValueId": 249000361,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6585691634942606202",
+            "localePageSha256": "8f35a55ed07ea45c7cb286cd6c78b9552321e7979a9e34d8489785da5593489f",
+            "rowSha256": "71bb4f804511d2f0ab017b0f2f6521512993c56ed81bb1e39e0e22dedf23516e",
+            "instanceSha256": "8619d66b1c69a4c69e2a2c4a6e4005e620476f21d0cc1a898cd44a8380f257ee",
+            "game": 121,
+            "teamSha256": "da815d4dec1c55b75316911b334f5dda851aea948f526526ad50e6e593b953ab",
+            "space": 57505,
+            "spaceRowSha256": "4619238a520e9f9884f535928488b664bc95e906b808750e7fd9f5faf6376afc",
+            "entityValueSha256": "6a0d916c8f4998a2ab0e2bd2ed16c234454463b080979412d701c2ae9c6f837d",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "妙算",
+          "dungeonName": "尔欲几时休",
+          "match": {
+            "dungeonSid": 284,
+            "dungeonGameId": 623,
+            "statisticNpcNo": 157,
+            "npcTemplateNo": 22800014,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-4600573152598548354",
+            "localePageSha256": "8fdb77aed1b151d50d4e8ba0ae3213bf908ff25f07be4f76ff70237c9f3ac2e3",
+            "rowSha256": "a1ba038570d7ca4c23968841f6b07214fcea35a53e39fd8d4eb2b2b3ffad5f84",
+            "instanceSha256": "65e92b240e47a6c0ed90dbd235260c85dde86da26871b31aeb5387b7d2dd670c",
+            "game": 122,
+            "teamSha256": "f05b74bf5594e7f9aedb088da79078f834c9356899e22a51c8e480e2feb29b1f",
+            "space": 140002,
+            "spaceRowSha256": "7d2ca00c314d0daeb213c39e574f1a01aae002871837e2ebebd5c5d603d2b754",
+            "entityValueSha256": "a76d195a945adfb36529331b6ea91f900a8b1d98bebb04233483e1d5081603b3",
+            "customValueBasis": "absent",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "妙算",
+          "dungeonName": "尔欲几时休·挑战竞速",
+          "match": {
+            "dungeonSid": 285,
+            "dungeonGameId": 624,
+            "statisticNpcNo": 157,
+            "npcTemplateNo": 22800014,
+            "customValueId": 228000142,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-4600573152598548354",
+            "localePageSha256": "8fdb77aed1b151d50d4e8ba0ae3213bf908ff25f07be4f76ff70237c9f3ac2e3",
+            "rowSha256": "a1ba038570d7ca4c23968841f6b07214fcea35a53e39fd8d4eb2b2b3ffad5f84",
+            "instanceSha256": "2fb1bb041b2b3e110ce148b5ba936a678ae17f57b31927358539010b05235dd5",
+            "game": 123,
+            "teamSha256": "e2a949a3a7ad0a627a25727307f55d5bcbf77d238064e52b774365fd6fe54f2e",
+            "space": 140002,
+            "spaceRowSha256": "7d2ca00c314d0daeb213c39e574f1a01aae002871837e2ebebd5c5d603d2b754",
+            "entityValueSha256": "8cb148ff4c9d12b1a9e10fc12a8cf00c9e42491f8d2464514aeeb2e0ae33837d",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "虚妄身",
+          "dungeonName": "尔欲几时休",
+          "match": {
+            "dungeonSid": 286,
+            "dungeonGameId": 623,
+            "statisticNpcNo": 158,
+            "npcTemplateNo": 18500041,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "2334081521908526203",
+            "localePageSha256": "a5e1309b515287e986c6323eaca17cc0bd481c0bc69c78ee7d44b0577d72f3b8",
+            "rowSha256": "befc47aa56ea789bb9a1cdc1280c1329547ca805a8d96f65b2f63d996f9c5acf",
+            "instanceSha256": "9ef738392296be2bdc501ae3fd00a723a796f08824da42e2e57b7ed646952d62",
+            "game": 122,
+            "teamSha256": "f05b74bf5594e7f9aedb088da79078f834c9356899e22a51c8e480e2feb29b1f",
+            "space": 105004,
+            "spaceRowSha256": "6672a8aba3a3d1ad8329da449470f2655a30b423059fd104bc92ce2866c3d4c4",
+            "entityValueSha256": "adacbf6f11fb1484dda7d1e72580b7363ea507887ec040cf616adb426cdd0039",
+            "customValueBasis": "absent",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "虚妄身",
+          "dungeonName": "尔欲几时休·挑战竞速",
+          "match": {
+            "dungeonSid": 287,
+            "dungeonGameId": 624,
+            "statisticNpcNo": 158,
+            "npcTemplateNo": 18500041,
+            "customValueId": 185000412,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "2334081521908526203",
+            "localePageSha256": "a5e1309b515287e986c6323eaca17cc0bd481c0bc69c78ee7d44b0577d72f3b8",
+            "rowSha256": "befc47aa56ea789bb9a1cdc1280c1329547ca805a8d96f65b2f63d996f9c5acf",
+            "instanceSha256": "dec2fe5cd101d1dfe5601486368e1cde2c9f4e798dfa45e79be54cbd56b71dfe",
+            "game": 123,
+            "teamSha256": "e2a949a3a7ad0a627a25727307f55d5bcbf77d238064e52b774365fd6fe54f2e",
+            "space": 105004,
+            "spaceRowSha256": "6672a8aba3a3d1ad8329da449470f2655a30b423059fd104bc92ce2866c3d4c4",
+            "entityValueSha256": "47d34e8e3bc39cbc33df0989badaf054d004ea07efe5d1f878428ae8663aee26",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "妙算",
+          "dungeonName": "尔欲几时休·普通竞速",
+          "match": {
+            "dungeonSid": 288,
+            "dungeonGameId": 625,
+            "statisticNpcNo": 157,
+            "npcTemplateNo": 22800014,
+            "customValueId": 228000141,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-4600573152598548354",
+            "localePageSha256": "8fdb77aed1b151d50d4e8ba0ae3213bf908ff25f07be4f76ff70237c9f3ac2e3",
+            "rowSha256": "a1ba038570d7ca4c23968841f6b07214fcea35a53e39fd8d4eb2b2b3ffad5f84",
+            "instanceSha256": "77d7c494bfb3d88fddb215c0556eb9efec64e38e090c02f10d38de6461303570",
+            "game": 124,
+            "teamSha256": "7805427c2a48fe5c675575a3c4fd53385fb850022b2332e12635bfbf11a3c551",
+            "space": 140002,
+            "spaceRowSha256": "7d2ca00c314d0daeb213c39e574f1a01aae002871837e2ebebd5c5d603d2b754",
+            "entityValueSha256": "ea0ea9bcb8f7b0e66f79691b14e31fe1347057bb28ff8c3b33f114fa5c199867",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "虚妄身",
+          "dungeonName": "尔欲几时休·普通竞速",
+          "match": {
+            "dungeonSid": 289,
+            "dungeonGameId": 625,
+            "statisticNpcNo": 158,
+            "npcTemplateNo": 18500041,
+            "customValueId": 185000411,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "2334081521908526203",
+            "localePageSha256": "a5e1309b515287e986c6323eaca17cc0bd481c0bc69c78ee7d44b0577d72f3b8",
+            "rowSha256": "befc47aa56ea789bb9a1cdc1280c1329547ca805a8d96f65b2f63d996f9c5acf",
+            "instanceSha256": "d105641e06a24415895be8c6812559391b58b2db2371bd99c0773af1e194e156",
+            "game": 124,
+            "teamSha256": "7805427c2a48fe5c675575a3c4fd53385fb850022b2332e12635bfbf11a3c551",
+            "space": 105004,
+            "spaceRowSha256": "6672a8aba3a3d1ad8329da449470f2655a30b423059fd104bc92ce2866c3d4c4",
+            "entityValueSha256": "2bf9a6e46cc3fea3f3f7087f8f7f794c3b34b1969fae249099bfe8fb5a3ca983",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "无相皇",
+          "dungeonName": "仇渊孽海",
+          "match": {
+            "dungeonSid": 313,
+            "dungeonGameId": 646,
+            "statisticNpcNo": 84,
+            "npcTemplateNo": 22000076,
+            "customValueId": 6930099,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "8416428453125119985",
+            "localePageSha256": "b597344467699d00ef9d76784837ed08dc240bf43777c1980a408494ef69be78",
+            "rowSha256": "bb453ffba213d675aebb676a0a11ed47180a8f00f918d207245b9bcbd045e2e9",
+            "instanceSha256": "1d07aba878b06c742ae848d5fb78317789b88e3b0982854e5ef46a8011e87522",
+            "game": 134,
+            "teamSha256": "743be45b6b0a9ee823194cacc33afecad83555de1be5a51e65593ca85101e9cb",
+            "space": 34063,
+            "spaceRowSha256": "0f68705d498920e30606bfafb49b2b765f61dce180e40d867aa6658e4f6fdf2c",
+            "entityValueSha256": "b262b43450c28f3edcb972ce00c6078ef3f64dbe86c55c849864fb16281dcf2b",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "小十七",
+          "dungeonName": "仇渊孽海",
+          "match": {
+            "dungeonSid": 314,
+            "dungeonGameId": 646,
+            "statisticNpcNo": 85,
+            "npcTemplateNo": 14003813,
+            "customValueId": 6930100,
+            "serialId": 27,
+            "dungeonSerialId": 27
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-6635522763000056555",
+            "localePageSha256": "ab178bdc7c84262d55d0105250d410b86b6a31386bd02a4fb07e722eacd82db6",
+            "rowSha256": "05c49275aa2b0dc4b7839e6091eb09fcfc0d5411e69bdcb977b527a578318194",
+            "instanceSha256": "e5fdfe53a4d66e4a59e14a5b196eada571ce06b172dac793988708481470f96c",
+            "game": 134,
+            "teamSha256": "743be45b6b0a9ee823194cacc33afecad83555de1be5a51e65593ca85101e9cb",
+            "space": 34064,
+            "spaceRowSha256": "9a2704744b2bde00174995e26eeb625554b57d8073b31c7e74fdedf62f57628c",
+            "entityValueSha256": "0b0072f9d0879a60dddda8e5da043093f5a0fd218ccaf226e504b073051a2b66",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "dungeonName": "壁影扫秋",
+          "match": {
+            "dungeonSid": 315,
+            "dungeonGameId": 647,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 210000513,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "5528505109785368584",
+            "localePageSha256": "da8761db2e400176eef8f3dfb1f6b65c5631c1b03df3fbc671e8c99caff24ecd",
+            "rowSha256": "44c3957e2aef89a8cd5ffc0fec7a5604b9600871f727827a6533dfbebb8631f0",
+            "instanceSha256": "1fae84d7d3045ee38a832e7585b9d99a556c579e5329b404c7363622580f76ff",
+            "game": 135,
+            "teamSha256": "73054a72a99c1c7bb2fcc727559aa562bd687bbb5e024a5317a4feb12b719c4e",
+            "space": 68009,
+            "spaceRowSha256": "4066093e57b7a9170a5da91557e62125c9ab0f23d1ec14a57fdda4122ef20e45",
+            "entityValueSha256": "561271eae98ac9d90e049a050c236ca602081acde40918622142648e5642fec0",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "dungeonName": "壁影扫秋",
+          "match": {
+            "dungeonSid": 316,
+            "dungeonGameId": 647,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000039,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "3676539627476834039",
+            "localePageSha256": "d5b21ed9d95dc0db159c06ba3242fd79a8453f77c484e2ca486840fbaafbb8b5",
+            "rowSha256": "a77d176bdce0ae8bb5746a8242d123ecf4e0980a89a3ca72a2ed05c7a1e9044e",
+            "instanceSha256": "e8131b03ede6be4ffe803a045710f79ddecbc4697ead5fd7462b2ff2aa47b3ee",
+            "game": 135,
+            "teamSha256": "73054a72a99c1c7bb2fcc727559aa562bd687bbb5e024a5317a4feb12b719c4e",
+            "space": 58015,
+            "spaceRowSha256": "3975150ca1192163a05d87a6eeb0cac00feea4a6e3b295450cc3c0cde4d66a44",
+            "entityValueSha256": "a2ee94481291c2514b1e7667ff7370e1ab6ef258f301a8d87a1052cf0f6272ee",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "茧中老人",
+          "dungeonName": "苍影妖铃",
+          "match": {
+            "dungeonSid": 317,
+            "dungeonGameId": 648,
+            "statisticNpcNo": 148,
+            "npcTemplateNo": 24800009,
+            "customValueId": 248000099,
+            "serialId": 2,
+            "dungeonSerialId": 2
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-355607873723677012",
+            "localePageSha256": "de988983e8f13071bc682b6b57499bde7c9a401202a88b037e62a84031b2db6b",
+            "rowSha256": "52fd9fba24882fac21cb1b0ece63953dec7d5ceb9d762a5712434e2d729d159e",
+            "instanceSha256": "6cfc2ecdca82cf77ffbe91a1b56297b55cbba09dd94aab57522b4e5e44b39405",
+            "game": 136,
+            "teamSha256": "d87693a0b4a7f6bb7608a236b60ba583dd87429b4eba8fa0524a76c206a9bd48",
+            "space": 130001,
+            "spaceRowSha256": "57b2086f4779d36988ea22e2220764ab7ef7b4cd84bf6857385350ccc7f2abce",
+            "entityValueSha256": "c50d8e793db3afe83c97eb773917ff771deb9bacb55c77b85b0e86f72a1f3460",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "愁铃客",
+          "dungeonName": "苍影妖铃",
+          "match": {
+            "dungeonSid": 318,
+            "dungeonGameId": 648,
+            "statisticNpcNo": 149,
+            "npcTemplateNo": 22800004,
+            "customValueId": 228000049,
+            "serialId": 2,
+            "dungeonSerialId": 2
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-7107678764625569675",
+            "localePageSha256": "10703ab2c104ee9fdb18463677c181dc5786d9f62a4231c0396e57b18c1ae454",
+            "rowSha256": "9845d4062ddb509b25e9051d4ae2086923dda691d4aa28d4df061c1e0df63840",
+            "instanceSha256": "2174a21f2f7ef1f70c52ba96992e8553119904c7930fd8465fc12f87679997ed",
+            "game": 136,
+            "teamSha256": "d87693a0b4a7f6bb7608a236b60ba583dd87429b4eba8fa0524a76c206a9bd48",
+            "space": 140001,
+            "spaceRowSha256": "9c31dd3077a2b9a9877afd168d4962539db91314f784593294876a80441c7a8c",
+            "entityValueSha256": "637d9a65971d74e90ecf576ff9f181aeaa60ced5651a097797fcf79e8e998bd6",
+            "customValueBasis": "instance-override",
+            "peerValueSha256": "12151b8810b3ab314a76b6953811c30f4c85117ae6cbf51829e2f0475ba08f27",
+            "peerSpaceSha256": "3c762231e552797e1da047b62e00c21b33bf3249501fb3690646e8c1736f76a5"
+          },
+          "splitPeer": {
+            "npcTemplateNo": 22800007,
+            "customValueId": 228000079,
+            "serialId": 4,
+            "dungeonSerialId": 4
+          }
+        }
+      ]
     }
   },
   "splitHp": [

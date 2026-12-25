@@ -368,6 +368,114 @@
         "gameDataSha256": "string",
         "rows": "array"
       }
+    },
+    "config/rdps-20261225/personal-buff-baselines.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "rules": "object",
+        "calcpointFields": "array",
+        "calcpoints": "object"
+      }
+    },
+    "config/rdps-20261225/kungfu-attribute-channels.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "basis": "string",
+        "byLiupai": "object",
+        "byKungfu": "object",
+        "bySkill": "object",
+        "byCalcpoint": "object",
+        "placeholderKungfuIds": "array"
+      }
+    },
+    "config/rdps-20261225/rd-damage-composition.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "basis": "string",
+        "workbook": "string",
+        "workbookSha256": "string",
+        "byLiupai": "object"
+      }
+    },
+    "config/rdps-20261225/attack-source-weights.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "basis": "string",
+        "byLiupai": "object"
+      }
+    },
+    "config/rdps-20261225/game-data-profiles.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "schemaVersion": "number",
+        "id": "string",
+        "profiles": "object",
+        "versionedRuleIds": "array",
+        "legacyWithoutMarker": "string"
+      }
+    },
+    "config/rdps-20261225/registry.json": {
+      "domain": "attribution",
+      "required": {
+        "manifestSha256": "string",
+        "rules": "object"
+      },
+      "schemaVersion": 1
+    },
+    "config/rdps-20261225/display.json": {
+      "domain": "attribution",
+      "required": {
+        "manifestSha256": "string",
+        "kungfu": "object",
+        "skills": "object",
+        "calcpoints": "object",
+        "buffNames": "object"
+      },
+      "schemaVersion": 1
+    },
+    "config/rdps-20261225/rdps-simple-v1.json": {
+      "domain": "attribution",
+      "schemaVersion": 1,
+      "required": {
+        "id": "string",
+        "enabled": "boolean",
+        "label": "string",
+        "resource": "string",
+        "defenseModel": "string",
+        "defenseDamageGainPerPoint": "number",
+        "timingModel": "string",
+        "unobservedDamagePolicy": "string",
+        "allocationPolicy": "string",
+        "rules": "object",
+        "gapReconstruction": "object",
+        "personalBuffBaseline": "object",
+        "kungfuAttributeChannels": "object",
+        "damageComposition": "object",
+        "attackSourceWeights": "object",
+        "fixedEncounterSchool": "object"
+      }
+    },
+    "config/rdps-20261225/route.json": {
+      "domain": "attribution",
+      "required": {
+        "manifestSha256": "string",
+        "policySha256": "string",
+        "policyId": "string"
+      },
+      "schemaVersion": 1
     }
   }
 }

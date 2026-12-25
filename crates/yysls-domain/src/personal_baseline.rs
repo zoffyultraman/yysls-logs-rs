@@ -1,10 +1,12 @@
-//! 178-rule 3-valued logic personal buff baseline evaluator.
+//! Multi-rule 3-valued logic personal buff baseline evaluator.
 //!
-//! Faithful Rust port of `resources/modules/domain/personal-buff-baselines.cjs`.
+//! Faithful Rust port of `resources/modules/domain/personal-buff-baselines.cjs`
+//! and `resources/modules/rdps-20261225/personal-buff-baselines.cjs`.
 
-use crate::policy::{DomainContext, GameDataIdentity, LiupaiInfo};
+use crate::policy::{DomainContext, GameDataIdentity, LiupaiInfo, RdpsRuleSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use yysls_types::ActorId;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,6 +82,8 @@ pub struct ActiveEffect {
     pub source_actor_hash: Option<ActorId>,
     pub ambiguous_stack_owner: bool,
     pub resource_change_success: Option<bool>,
+    pub chain_providers: Option<Vec<ActorId>>,
+    pub stack_parts: Option<Vec<(ActorId, f64)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,47 +143,61 @@ pub struct PersonalEvalContext<'a> {
 }
 
 pub fn calcpoint_record<'a>(
-    ctx: &'a DomainContext,
+    rs: &'a RdpsRuleSet,
     raw_calcpoint_id: Option<i64>,
     schema_preset: Option<usize>,
 ) -> Option<&'a serde_json::Value> {
     let cp_id = raw_calcpoint_id?;
     let key = cp_id.to_string();
-    if ctx.versioned_calcpoints.contains(&key) {
+    if rs.versioned_calcpoints.contains(&key) {
         let preset_key = schema_preset?.to_string();
-        let prof = ctx.personal_buffs.schema_profiles.get(&preset_key)?;
+        let prof = rs.personal_buffs.schema_profiles.get(&preset_key)?;
         if let Some(ov) = prof.get("calcpointOverrides").and_then(|v| v.get(&key)) {
             return Some(ov);
         }
-        return ctx.personal_buffs.calcpoints.get(&key);
+        return rs.personal_buffs.calcpoints.get(&key);
     }
-    ctx.personal_buffs.calcpoints.get(&key)
+    rs.personal_buffs.calcpoints.get(&key)
 }
 
 pub fn normal_damage_eligible(
-    ctx: &DomainContext,
+    rs: &RdpsRuleSet,
     raw_calcpoint_id: Option<i64>,
     schema_preset: Option<usize>,
 ) -> Option<bool> {
-    let rec = calcpoint_record(ctx, raw_calcpoint_id, schema_preset)?;
+    let rec = calcpoint_record(rs, raw_calcpoint_id, schema_preset)?;
     rec.as_array()?.first()?.as_i64().map(|v| v == 1)
 }
 
 pub fn calcpoint_type(
-    ctx: &DomainContext,
+    rs: &RdpsRuleSet,
     raw_calcpoint_id: Option<i64>,
     schema_preset: Option<usize>,
 ) -> Option<i64> {
-    calcpoint_record(ctx, raw_calcpoint_id, schema_preset)?
+    calcpoint_record(rs, raw_calcpoint_id, schema_preset)?
         .as_array()?
         .get(2)?
         .as_i64()
+}
+
+pub fn calcpoint_has_tag(
+    rs: &RdpsRuleSet,
+    raw_calcpoint_id: Option<i64>,
+    tag: i64,
+    schema_preset: Option<usize>,
+) -> Option<bool> {
+    let tags = calcpoint_record(rs, raw_calcpoint_id, schema_preset)?
+        .as_array()?
+        .get(3)?
+        .as_array()?;
+    Some(tags.iter().any(|x| x.as_i64() == Some(tag)))
 }
 
 pub fn observed_personal_baseline(
     domain: &DomainContext,
     eval: &PersonalEvalContext<'_>,
 ) -> PersonalBaselineTotals {
+    let rs = domain.ruleset_for(eval.game_data);
     let hit_result: Option<&'static str> = eval.damage_flags.filter(|&f| f >= 0).and_then(|f| {
         match (f as u64) >> 24 {
             0 => Some("normal"),
@@ -205,7 +223,7 @@ pub fn observed_personal_baseline(
     let mut entries: Vec<Entry> = Vec::new();
     let mut mutex_groups: FxHashMap<String, Entry> = FxHashMap::default();
 
-    let versioned_rules: FxHashSet<u32> = domain
+    let versioned_rules: FxHashSet<u32> = rs
         .personal_buffs
         .versioned_rule_ids
         .iter()
@@ -214,11 +232,11 @@ pub fn observed_personal_baseline(
     let preset_key = eval.schema_preset.map(|p| p.to_string());
     let profile = preset_key
         .as_deref()
-        .and_then(|k| domain.personal_buffs.schema_profiles.get(k));
+        .and_then(|k| rs.personal_buffs.schema_profiles.get(k));
 
     for eff in eval.effects {
         let buff_key = eff.buff_no.to_string();
-        if !domain.personal_buffs.rules.contains_key(&buff_key)
+        if !rs.personal_buffs.rules.contains_key(&buff_key)
             || eval.excluded_baseline_buff_nos.contains(&eff.buff_no)
         {
             continue;
@@ -232,7 +250,7 @@ pub fn observed_personal_baseline(
         let rule = profile
             .and_then(|p| p.get("ruleOverrides"))
             .and_then(|m| m.get(&buff_key))
-            .unwrap_or(&domain.personal_buffs.rules[&buff_key]);
+            .unwrap_or(&rs.personal_buffs.rules[&buff_key]);
 
         let holder_is_target = rule.get("holder").and_then(|v| v.as_str()) == Some("target");
         let holder = if holder_is_target {
@@ -296,12 +314,26 @@ pub fn observed_personal_baseline(
         };
 
         let partial = rule.get("partialBaseline").and_then(|v| v.as_bool()) == Some(true);
-        let mutex_family = rule.get("mutexFamily").and_then(|v| v.as_str());
+        let mutex_family: Option<Cow<'_, str>> = rule.get("mutexFamily").and_then(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(Cow::Borrowed)
+                .or_else(|| {
+                    v.as_i64()
+                        .filter(|&n| n != 0)
+                        .map(|n| Cow::Owned(n.to_string()))
+                })
+                .or_else(|| {
+                    v.as_u64()
+                        .filter(|&n| n != 0)
+                        .map(|n| Cow::Owned(n.to_string()))
+                })
+        });
 
         for part in parts {
             let cond = part.get("condition");
             let eligible = match cond {
-                Some(c) => matches_condition(domain, c, eval, hit_result),
+                Some(c) => matches_condition(rs, c, eval, hit_result),
                 None => Some(true),
             };
             match eligible {
@@ -367,7 +399,7 @@ pub fn observed_personal_baseline(
                 rate,
             };
 
-            if let Some(mf) = mutex_family {
+            if let Some(mf) = mutex_family.as_deref() {
                 let gkey = format!("{mf}:{pool}:{}", channel.as_deref().unwrap_or(""));
                 let replace = mutex_groups
                     .get(&gkey)
@@ -427,7 +459,7 @@ pub fn observed_personal_baseline(
 
 /// Exact 3-valued logic evaluator (`Some(true)`, `Some(false)`, `None` = unknown).
 fn matches_condition(
-    domain: &DomainContext,
+    rs: &RdpsRuleSet,
     c: &serde_json::Value,
     eval: &PersonalEvalContext<'_>,
     hit_result: Option<&str>,
@@ -436,19 +468,19 @@ fn matches_condition(
         return Some(true);
     };
 
-    let cp = calcpoint_record(domain, eval.raw_calcpoint_id, eval.schema_preset)
+    let cp = calcpoint_record(rs, eval.raw_calcpoint_id, eval.schema_preset)
         .and_then(|v| v.as_array());
     let profile = eval
         .schema_preset
-        .and_then(|p| domain.personal_buffs.schema_profiles.get(&p.to_string()));
+        .and_then(|p| rs.personal_buffs.schema_profiles.get(&p.to_string()));
     let skill_class: Option<i64> = eval.raw_skill_id.and_then(|sk| {
         let key = sk.to_string();
-        if !domain.personal_buffs.schema_profiles.is_empty() {
+        if !rs.personal_buffs.schema_profiles.is_empty() {
             let basis = profile
                 .and_then(|p| p.get("skillClassesBasis"))
                 .and_then(|v| v.as_str());
             if basis == Some("legacy-table") {
-                domain.personal_buffs.skill_classes.get(&key).copied()
+                rs.personal_buffs.skill_classes.get(&key).copied()
             } else {
                 profile
                     .and_then(|p| p.get("skillClasses"))
@@ -456,7 +488,7 @@ fn matches_condition(
                     .and_then(|v| v.as_i64())
             }
         } else {
-            domain.personal_buffs.skill_classes.get(&key).copied()
+            rs.personal_buffs.skill_classes.get(&key).copied()
         }
     });
 
@@ -477,7 +509,7 @@ fn matches_condition(
         record(None);
     }
     if obj.contains_key("archerWeakpoint") {
-        let flags = domain
+        let flags = rs
             .personal_buffs
             .hit_conditions
             .as_ref()
@@ -533,7 +565,7 @@ fn matches_condition(
         }
     }
     if obj.contains_key("targetPlayer") {
-        let res = if domain.personal_buffs.combat_mode.as_deref() == Some("pve-only") {
+        let res = if rs.personal_buffs.combat_mode.as_deref() == Some("pve-only") {
             Some(false)
         } else {
             None
@@ -543,7 +575,7 @@ fn matches_condition(
         }
     }
     if obj.contains_key("pveTarget") {
-        let res = if domain.personal_buffs.combat_mode.as_deref() == Some("pve-only") {
+        let res = if rs.personal_buffs.combat_mode.as_deref() == Some("pve-only") {
             Some(true)
         } else {
             None
@@ -620,7 +652,7 @@ fn matches_condition(
     }
     if let Some(arr) = obj.get("calcpointClassAny").and_then(|v| v.as_array()) {
         let orig = cp.and_then(|a| a.get(1)).and_then(|v| v.as_i64());
-        let resolved = domain.resolve_calcpoint_class(
+        let resolved = rs.resolve_calcpoint_class(
             eval.raw_calcpoint_id,
             eval.schema_preset,
             eval.game_data,
@@ -804,7 +836,7 @@ fn matches_condition(
 
     if let Some(all_arr) = obj.get("all").and_then(|v| v.as_array()) {
         for node in all_arr {
-            if !record(matches_condition(domain, node, eval, hit_result)) {
+            if !record(matches_condition(rs, node, eval, hit_result)) {
                 return Some(false);
             }
         }
@@ -813,7 +845,7 @@ fn matches_condition(
         let mut any_true = false;
         let mut any_unknown = false;
         for node in any_arr {
-            match matches_condition(domain, node, eval, hit_result) {
+            match matches_condition(rs, node, eval, hit_result) {
                 Some(true) => {
                     any_true = true;
                     break;

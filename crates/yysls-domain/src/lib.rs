@@ -6,7 +6,8 @@ pub mod policy;
 pub mod resistance;
 pub mod rdps_stream;
 
-pub use policy::GameDataIdentity;
+pub use policy::{DomainContext, GameDataIdentity, RdpsRuleSet};
+pub use rdps_stream::SimpleRdpsStream;
 
 #[cfg(test)]
 mod tests {
@@ -69,6 +70,8 @@ mod tests {
             source_actor_hash: Some(healer),
             ambiguous_stack_owner: false,
             resource_change_success: None,
+            chain_providers: None,
+            stack_parts: None,
         }];
         let attrs = ActorAttributesSnapshot::default();
         let res = simple_hit_credit(
@@ -90,6 +93,7 @@ mod tests {
                 damage_flags: None,
                 personal_damage_bonus: Some(0.0),
                 conditional_damage_eligible: Some(true),
+                target_state_known: true,
             },
         )
         .unwrap();
@@ -139,6 +143,8 @@ mod tests {
             source_actor_hash: Some(sup_lin),
             ambiguous_stack_owner: false,
             resource_change_success: None,
+            chain_providers: None,
+            stack_parts: None,
         }];
         let origin = simple_hit_credit(
             &domain,
@@ -159,6 +165,7 @@ mod tests {
                 damage_flags: None,
                 personal_damage_bonus: Some(0.0),
                 conditional_damage_eligible: Some(true),
+                target_state_known: true,
             },
         )
         .unwrap();
@@ -239,6 +246,7 @@ mod tests {
                 duration_seconds: Some(15.0),
                 raw_start_timestamp: Some(100.0),
                 start_timestamp_seconds: None,
+                start_ts_changed: None,
                 source_actor_hash: Some(healer),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -262,6 +270,7 @@ mod tests {
                 duration_seconds: Some(10.0),
                 raw_start_timestamp: Some(101.0),
                 start_timestamp_seconds: None,
+                start_ts_changed: None,
                 source_actor_hash: Some(dps),
                 source_changed: false,
                 resource_change_remaining: Some(0.0),
@@ -727,6 +736,7 @@ mod tests {
                 duration_seconds: Some(1e18),
                 raw_start_timestamp: Some(10.0),
                 start_timestamp_seconds: None,
+                start_ts_changed: None,
                 source_actor_hash: Some(healer),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -758,6 +768,7 @@ mod tests {
                 duration_seconds: Some(15.0),
                 raw_start_timestamp: Some(20.0),
                 start_timestamp_seconds: None,
+                start_ts_changed: None,
                 source_actor_hash: Some(outsider),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -797,6 +808,7 @@ mod tests {
         let prev_jump = Arc::new(FrozenJumpSnapshot {
             game_data: GameDataIdentity::LegacyUnversioned,
             schema_preset: Some(10487),
+            target_state_known: true,
             effects: Arc::new(vec![ActiveEffect {
                 buff_no: 1058032,
                 level: 1,
@@ -806,6 +818,8 @@ mod tests {
                 source_actor_hash: Some(healer),
                 ambiguous_stack_owner: false,
                 resource_change_success: None,
+                chain_providers: None,
+                stack_parts: None,
             }]),
             revisions: Arc::new(FxHashMap::default()),
             attributes: Arc::new(FxHashMap::default()),
@@ -814,6 +828,7 @@ mod tests {
         let cur_jump = Arc::new(FrozenJumpSnapshot {
             game_data: GameDataIdentity::LegacyUnversioned,
             schema_preset: Some(10487),
+            target_state_known: true,
             effects: Arc::new(Vec::new()),
             revisions: Arc::new(FxHashMap::default()),
             attributes: Arc::new(FxHashMap::default()),
@@ -938,6 +953,7 @@ mod tests {
                 duration_seconds: Some(15.0),
                 raw_start_timestamp: Some(50.0),
                 start_timestamp_seconds: None,
+                start_ts_changed: None,
                 source_actor_hash: Some(healer),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -1220,6 +1236,8 @@ mod tests {
                 source_actor_hash: Some(sup),
                 ambiguous_stack_owner: false,
                 resource_change_success: None,
+                chain_providers: None,
+                stack_parts: None,
             },
             ActiveEffect {
                 buff_no: 200177, // 惊春: checks calcpointClassAny [104]
@@ -1230,6 +1248,8 @@ mod tests {
                 source_actor_hash: Some(dps),
                 ambiguous_stack_owner: false,
                 resource_change_success: None,
+                chain_providers: None,
+                stack_parts: None,
             },
         ];
 
@@ -1257,6 +1277,7 @@ mod tests {
                     damage_flags: None,
                     personal_damage_bonus: None,
                     conditional_damage_eligible: Some(true),
+                    target_state_known: true,
                 },
             )
             .unwrap()
@@ -1348,6 +1369,7 @@ mod tests {
                 duration_seconds: Some(15.0),
                 raw_start_timestamp: Some(100.0),
                 start_timestamp_seconds: None,
+                start_ts_changed: None,
                 source_actor_hash: Some(sup),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -1446,6 +1468,7 @@ mod tests {
                 duration_seconds: Some(15.0),
                 raw_start_timestamp: Some(100.0),
                 start_timestamp_seconds: None,
+                start_ts_changed: None,
                 source_actor_hash: Some(sup),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -1555,5 +1578,1268 @@ mod tests {
             Some(1),
         );
         assert_eq!(stream.actor_is_boss(boss), Some(true));
+    }
+
+    const HD_20261225_SHA: &str =
+        "fd03a960ec1d04795e420cb9f11eb40c6d3bd5d673409edac2821660de43c78d";
+    const HD_20261225_POLICY_SHA: &str =
+        "7c207096720add39772176a85e21fce8915ff1b1af303728689451fdbdc74ada";
+
+    fn mk_eff(
+        buff_no: u32,
+        target: ActorId,
+        source: Option<ActorId>,
+        stacks: i64,
+        inst: &str,
+    ) -> ActiveEffect {
+        ActiveEffect {
+            buff_no,
+            level: 1,
+            charge_level: stacks,
+            buff_instance_hash: inst.to_string(),
+            target_actor_hash: target,
+            source_actor_hash: source,
+            ambiguous_stack_owner: false,
+            resource_change_success: None,
+            chain_providers: None,
+            stack_parts: None,
+        }
+    }
+
+    fn mk_buff(
+        kind: &str,
+        target: ActorId,
+        source: Option<ActorId>,
+        buff_no: u32,
+        stacks: i64,
+        inst: &str,
+        dur_secs: f64,
+        raw_start_ts: f64,
+        start_ts_changed: Option<bool>,
+        source_changed: bool,
+    ) -> BuffEvent {
+        BuffEvent {
+            kind: kind.to_string(),
+            raw_operation: None,
+            target_actor_hash: Some(target),
+            target_class: Some("Npc".to_string()),
+            initial: false,
+            bag: Some("ac_buffs".to_string()),
+            buff_instance_hash: Some(inst.to_string()),
+            buff_no: Some(buff_no),
+            level: Some(1),
+            charge_level: Some(stacks),
+            duration: Some(dur_secs * 10.0),
+            duration_seconds: Some(dur_secs),
+            raw_start_timestamp: Some(raw_start_ts),
+            start_timestamp_seconds: None,
+            start_ts_changed,
+            source_actor_hash: source,
+            source_changed,
+            resource_change_remaining: None,
+            resource_change_success: None,
+        }
+    }
+
+    #[test]
+    fn rdps_20261225_routing_and_policy_verification() {
+        let domain = load_domain();
+        let gd_new = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let gd_1212 = GameDataIdentity::Manifest(
+            "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2".to_string(),
+        );
+
+        assert!(domain.is_20261225(&gd_new));
+        assert!(!domain.is_20261225(&gd_1212));
+        assert!(!domain.is_20261225(&GameDataIdentity::LegacyUnversioned));
+        assert!(!domain.is_20261225(&GameDataIdentity::ExplicitUnknown));
+
+        let rs = domain.ruleset_for(&gd_new);
+        assert!(rs.is_20261225);
+        assert_eq!(rs.policy.id, "yysls-cn-simple-rdps-20261225-v49");
+        assert_eq!(rs.policy_sha256, HD_20261225_POLICY_SHA);
+        assert_eq!(rs.rules_by_id.len(), 34);
+        assert_eq!(rs.personal_buff_ids.len(), 207);
+        assert_eq!(rs.huanming_regular_id, Some(10250131));
+        assert_eq!(rs.huanming_upgraded_id, Some(10250136));
+        assert!((rs.recorded_damage_rate() - 0.25).abs() < 1e-12);
+        for ctx_id in [2090011u32, 10275230, 10280211, 10280221, 10280230] {
+            assert!(
+                rs.context_buff_ids.contains(&ctx_id),
+                "missing 2026-12-25 context buff {ctx_id}"
+            );
+        }
+
+        for old_gd in [
+            &gd_1212,
+            &GameDataIdentity::LegacyUnversioned,
+            &GameDataIdentity::ExplicitUnknown,
+        ] {
+            let leg = domain.ruleset_for(old_gd);
+            assert!(!leg.is_20261225);
+            assert_eq!(leg.policy.id, "yysls-cn-simple-rdps-20261108-v48");
+            assert!((leg.recorded_damage_rate() - 0.20).abs() < 1e-12);
+        }
+
+        let mut stream = SimpleRdpsStream::with_game_data_identity(Arc::clone(&domain), gd_new);
+        let snap = stream.snapshot();
+        assert_eq!(snap.model, "yysls-cn-simple-rdps-20261225-v49");
+        assert_eq!(snap.policy_sha256, HD_20261225_POLICY_SHA);
+    }
+
+    #[test]
+    fn rdps_20261225_lieshi_xiao_school_weights_and_shared_skill_tie_breaking() {
+        let domain = load_domain();
+        let rs = domain.rdps_20261225();
+
+        let s_20802 = rs
+            .resolve_encounter_school(Some(20802001), None, None)
+            .expect("20802 skill resolves to 裂石·霄");
+        let s_21101 = rs
+            .resolve_encounter_school(Some(21101001), None, None)
+            .expect("21101 skill resolves to 裂石·霄");
+        assert_eq!(s_20802.liupai_id, 16);
+        assert_eq!(s_20802.channel, "B");
+        assert_eq!(s_21101.liupai_id, 16);
+
+        let comp = &rs.damage_composition[&16];
+        assert!((comp.physical - 0.6810345236147715).abs() < 1e-12);
+        assert!((comp.attribute - 0.31896547638522854).abs() < 1e-12);
+        let aw = &rs.attack_weights[&16];
+        assert_eq!(aw.physical, 0.74);
+        assert_eq!(aw.attribute, 0.26);
+
+        // Shared 横刀 skill 20801010 ([20801, 20802]) must stay ambiguous without exact calcpoint/kungfu.
+        assert!(
+            rs.resolve_encounter_school(Some(20801010), None, None)
+                .is_none()
+        );
+        assert!(
+            rs.resolve_encounter_school(Some(20801010), Some(2080101001), None)
+                .is_none()
+        );
+        // Exact calcpoint or observed currentKungfu breaks the tie cleanly.
+        assert_eq!(
+            rs.resolve_encounter_school(Some(20801010), Some(2080200101), None)
+                .unwrap()
+                .liupai_id,
+            16
+        );
+        assert_eq!(
+            rs.resolve_encounter_school(Some(20801010), None, Some(20802))
+                .unwrap()
+                .liupai_id,
+            16
+        );
+        assert_eq!(
+            rs.resolve_encounter_school(Some(20801010), None, Some(20801))
+                .unwrap()
+                .liupai_id,
+            2
+        );
+    }
+
+    #[test]
+    fn rdps_20261225_mijin_absence_conditional_and_non_normal_gate() {
+        let domain = load_domain();
+        let gd = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let dps = ActorId(0x1010);
+        let sup = ActorId(0x1020);
+        let boss = ActorId(0x9010);
+        let attrs = ActorAttributesSnapshot::default();
+
+        // 1. With 易伤 200100 (self-applied) active on target: 迷津 gives base 3% only.
+        let eff_with_ys = vec![
+            mk_eff(21000281, boss, Some(sup), 1, "mj"),
+            mk_eff(200100, boss, Some(dps), 1, "ys"),
+        ];
+        let r_with_ys = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_with_ys,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: Some(20101),
+                encounter_school: None,
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2037301), // normal damageType=1
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: None,
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        let exp_with_ys = 10000.0 * (0.03 / 1.11);
+        assert!((r_with_ys.gain - exp_with_ys).abs() < 1e-9);
+
+        // 2. Without 200100 & target_state_known == true: 迷津 gives 3% + 3% = 6%.
+        let eff_mijin = vec![mk_eff(21000281, boss, Some(sup), 1, "mj")];
+        let r_absent_known = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_mijin,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: Some(20101),
+                encounter_school: None,
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2037301),
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: None,
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert!((r_absent_known.gain - 10000.0 * (0.06 / 1.06)).abs() < 1e-9);
+
+        // 3. Without 200100 & target_state_known == false: 3% only + target_buff_absence_unknown:21000281.
+        let r_absent_unknown = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_mijin,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: Some(20101),
+                encounter_school: None,
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2037301),
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: None,
+                target_state_known: false,
+            },
+        )
+        .unwrap();
+        assert!((r_absent_unknown.gain - 10000.0 * (0.03 / 1.03)).abs() < 1e-9);
+        assert!(
+            r_absent_unknown
+                .issues
+                .iter()
+                .any(|i| i == "target_buff_absence_unknown:21000281")
+        );
+
+        // 4. 裂石·霄 (kungfu 20802) adds +6% conditional -> 12% total.
+        let r_xiao = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_mijin,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: Some(20802),
+                encounter_school: None,
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2037301),
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: None,
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert!((r_xiao.gain - 10000.0 * (0.12 / 1.12)).abs() < 1e-9);
+
+        // 5. Non-normal calcpoint 2037701 (damageType=2): skipped completely.
+        let r_non_normal = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_mijin,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: Some(20802),
+                encounter_school: None,
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2037701),
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: None,
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_non_normal.gain, 0.0);
+    }
+
+    #[test]
+    fn rdps_20261225_same_clock_duration_extension_and_no_resurrection() {
+        let domain = load_domain();
+        let gd = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let mut stream = SimpleRdpsStream::with_game_data_identity(domain, gd);
+        let sup = ActorId(0x2001);
+        let boss = ActorId(0x9020);
+
+        // Apply 迷津 (21000281) 15s at t=1000 -> expires at 16_000.
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "apply_candidate",
+                boss,
+                Some(sup),
+                21000281,
+                1,
+                "mijin_1",
+                15.0,
+                5000.0,
+                Some(true),
+                false,
+            ),
+            1_000,
+            Some(1),
+        );
+        assert_eq!(stream.buff_history().len(), 1);
+        assert_eq!(stream.buff_history()[0].end_ms, 16_000);
+
+        // 覆泽 (10280211) from contextIds is retained in buff_history.
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "apply_candidate",
+                sup,
+                Some(sup),
+                10280211,
+                1,
+                "fuze_1",
+                10.0,
+                5045.0,
+                Some(true),
+                false,
+            ),
+            5_500,
+            Some(2),
+        );
+        assert!(stream.buff_history().iter().any(|iv| iv.buff_no == 10280211));
+
+        // Same-clock duration delta extension at t=6000 (+3s -> 18s): expires at 19_000 (NOT 24_000!).
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "update",
+                boss,
+                Some(sup),
+                21000281,
+                1,
+                "mijin_1",
+                18.0,
+                5000.0,
+                Some(false),
+                false,
+            ),
+            6_000,
+            Some(3),
+        );
+        let mijin_ivs: Vec<_> = stream
+            .buff_history()
+            .iter()
+            .filter(|iv| iv.buff_no == 21000281)
+            .collect();
+        assert_eq!(mijin_ivs.len(), 2);
+        assert_eq!(mijin_ivs[0].end_ms, 6_000);
+        assert_eq!(mijin_ivs[1].start_ms, 6_000);
+        assert_eq!(mijin_ivs[1].end_ms, 19_000);
+
+        // Post-expiry update without start_ts change & field_patch MUST NOT resurrect!
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "update",
+                boss,
+                Some(sup),
+                21000281,
+                1,
+                "mijin_1",
+                21.0,
+                5000.0,
+                Some(false),
+                false,
+            ),
+            20_000,
+            Some(4),
+        );
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "field_patch",
+                boss,
+                Some(sup),
+                21000281,
+                1,
+                "mijin_1",
+                22.0,
+                5000.0,
+                Some(false),
+                false,
+            ),
+            20_500,
+            Some(5),
+        );
+        let mijin_count = stream
+            .buff_history()
+            .iter()
+            .filter(|iv| iv.buff_no == 21000281)
+            .count();
+        assert_eq!(mijin_count, 2);
+    }
+
+    #[test]
+    fn rdps_20261225_quanwei_fuliangyiye_and_shared_typed_damage_pool() {
+        let domain = load_domain();
+        let gd = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let xiao = domain.rdps_20261225().liupai_by_id.get(&16).unwrap();
+        let dps = ActorId(0x3001);
+        let sup1 = ActorId(0x3002);
+        let sup2 = ActorId(0x3003);
+        let sup3 = ActorId(0x3004);
+        let boss = ActorId(0x9030);
+        let attrs = ActorAttributesSnapshot::default();
+
+        // 1. Untagged normal calcpoint 2037301 + external 泉威 404017 -> base 3%.
+        let eff_qw = vec![mk_eff(404017, boss, Some(sup3), 1, "qw")];
+        let r_base = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_qw,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2037301),
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: None,
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert!((r_base.gain - 10000.0 * (0.03 / 1.03)).abs() < 1e-9);
+
+        // 2. Tagged normal calcpoint 2020420101 (tag 1142 in 1141..1148) -> 3% + 5% = 8%.
+        let r_tagged = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_qw,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2020420101),
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: None,
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert!((r_tagged.gain - 10000.0 * (0.08 / 1.08)).abs() < 1e-9);
+
+        // 3. Attacker 浮梁一夜 10275230 adds +8% personal typedDamage (dilutes external share, no extra GIVEN).
+        let eff_qw_flyy = vec![
+            mk_eff(404017, boss, Some(sup3), 1, "qw"),
+            mk_eff(10275230, dps, Some(dps), 1, "flyy"),
+        ];
+        let r_flyy = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_qw_flyy,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2020420101),
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: None,
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert!((r_flyy.gain - 10000.0 * (0.08 / 1.16)).abs() < 1e-9);
+        assert_eq!(r_flyy.credit.len(), 1);
+        assert_eq!(r_flyy.credit[0].provider_id, ProviderId::Actor(sup3));
+        assert_eq!(r_flyy.observed_personal_entries, 1);
+
+        // 4. 裁云 109803 (2%) + 离猎 221005 (2%) + 泉威 404017 (8%) pool additively in typed-damage.
+        let eff_pooled = vec![
+            mk_eff(109803, dps, Some(sup1), 1, "cy"),
+            mk_eff(221005, boss, Some(sup2), 1, "ll"),
+            mk_eff(404017, boss, Some(sup3), 1, "qw"),
+        ];
+        let r_pool = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_pooled,
+                source_attrs: &attrs,
+                target_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2020420101),
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: None,
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        let exp_pool = 10000.0 * (0.12 / 1.12);
+        assert!((r_pool.gain - exp_pool).abs() < 1e-9);
+        assert_eq!(r_pool.pools.len(), 1);
+        assert_eq!(r_pool.pools[0].id, "typed-damage");
+        let c1 = r_pool
+            .credit
+            .iter()
+            .find(|c| c.provider_id == ProviderId::Actor(sup1))
+            .unwrap()
+            .credited_damage;
+        let c2 = r_pool
+            .credit
+            .iter()
+            .find(|c| c.provider_id == ProviderId::Actor(sup2))
+            .unwrap()
+            .credited_damage;
+        let c3 = r_pool
+            .credit
+            .iter()
+            .find(|c| c.provider_id == ProviderId::Actor(sup3))
+            .unwrap()
+            .credited_damage;
+        assert!((c1 - exp_pool * (0.02 / 0.12)).abs() < 1e-9);
+        assert!((c2 - exp_pool * (0.02 / 0.12)).abs() < 1e-9);
+        assert!((c3 - exp_pool * (0.08 / 0.12)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rdps_20261225_huanming_gu_chain_provenance_just_removed_and_equal_split() {
+        let domain = load_domain();
+        let gd = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let xiao = domain.rdps_20261225().liupai_by_id.get(&16).unwrap();
+        let dps = ActorId(0x4001);
+        let sup1 = ActorId(0x4002);
+        let sup2 = ActorId(0x4003);
+        let boss = ActorId(0x9040);
+        let space = ActorId(0x5040);
+
+        // 1. Stream test: confirmed 1->2 stacks on 10250131 + same-ordinal remove -> 10250136 at 3 stacks.
+        let mut stream =
+            SimpleRdpsStream::with_game_data_identity(Arc::clone(&domain), gd.clone());
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(278),
+            dungeon_game_id: Some(620),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(24800015),
+                custom_value_id: None,
+                serial_id: Some(6),
+                dungeon_serial_id: 6,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-25T10:00:00.000Z",
+            1_000_000,
+        );
+        stream.observe_attribute(&AttributeEvent {
+            target_actor_hash: Some(boss),
+            target_class: Some("Npc".to_string()),
+            attribute: Some("W_ATK_PEN_RDC".to_string()),
+            initial: true,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(80.0),
+            reason: None,
+        });
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "apply_candidate",
+                boss,
+                Some(sup1),
+                10250131,
+                1,
+                "hm_base",
+                10.0,
+                100.0,
+                Some(true),
+                false,
+            ),
+            1_000_100,
+            Some(1),
+        );
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "update",
+                boss,
+                Some(sup2),
+                10250131,
+                2,
+                "hm_base",
+                10.0,
+                101.0,
+                Some(true),
+                true,
+            ),
+            1_000_200,
+            Some(2),
+        );
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "remove_candidate",
+                boss,
+                Some(sup2),
+                10250131,
+                2,
+                "hm_base",
+                10.0,
+                101.0,
+                Some(false),
+                false,
+            ),
+            1_000_300,
+            Some(3),
+        );
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "apply_candidate",
+                boss,
+                Some(sup2),
+                10250136,
+                3,
+                "hm_gu",
+                10.0,
+                102.0,
+                Some(true),
+                false,
+            ),
+            1_000_300,
+            Some(3),
+        );
+
+        let gu_iv = stream
+            .buff_history()
+            .iter()
+            .rev()
+            .find(|iv| iv.buff_no == 10250136)
+            .expect("10250136 interval recorded");
+        assert_eq!(gu_iv.stack_parts, Some(vec![(sup1, 1), (sup2, 2)]));
+
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20802001),
+                raw_calcpoint_id: Some(2037301),
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_500,
+            Some(4),
+        );
+        stream.observe_statistic(
+            155,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 10000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: sup1,
+                    damage: 0.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: sup2,
+                    damage: 0.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T10:00:01.000Z",
+            1_001_000,
+            Some(5),
+        );
+        let snap = stream.snapshot();
+        assert_eq!(snap.status, "estimated");
+        assert!(
+            !snap
+                .reasons
+                .iter()
+                .any(|r| r.starts_with("huanming_equal_confirmed_providers"))
+        );
+        let g1 = snap
+            .actors
+            .iter()
+            .find(|a| a.id == sup1)
+            .unwrap()
+            .external_given;
+        let g2 = snap
+            .actors
+            .iter()
+            .find(|a| a.id == sup2)
+            .unwrap()
+            .external_given;
+        assert!(g1 > 0.0 && g2 > 0.0);
+        assert!((g2 / g1 - 2.0).abs() < 1e-6, "expected 1:2 split, got g1={g1} g2={g2}");
+
+        // 2. Unresolved batched stacks (missing stack_parts): equal split across confirmed providers.
+        let mut target_attrs = ActorAttributesSnapshot::default();
+        target_attrs.base_resistance = Some(80.0);
+        let source_attrs = ActorAttributesSnapshot::default();
+        let mut eff_unresolved = mk_eff(10250136, boss, Some(sup2), 4, "hm_gu_jump");
+        eff_unresolved.ambiguous_stack_owner = true;
+        eff_unresolved.chain_providers = Some(vec![sup2, sup1]);
+        let r_eq = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &[eff_unresolved],
+                source_attrs: &source_attrs,
+                target_attrs: &target_attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2037301),
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: Some(true),
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            r_eq.issues
+                .iter()
+                .any(|i| i == "huanming_equal_confirmed_providers:2")
+        );
+        assert_eq!(r_eq.credit.len(), 2);
+        assert!((r_eq.credit[0].weight - 0.5).abs() < 1e-12);
+        assert!((r_eq.credit[1].weight - 0.5).abs() < 1e-12);
+        assert!((r_eq.credit[0].credited_damage - r_eq.credit[1].credited_damage).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rdps_20261225_qingyimei_full_stack_attr_res_fufeng_dual_and_shuogu_200280_200281() {
+        let domain = load_domain();
+        let gd_new = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let xiao = domain.rdps_20261225().liupai_by_id.get(&16).unwrap();
+        let jun_legacy = domain.liupai_by_id.get(&2).unwrap();
+        let dps = ActorId(0x5001);
+        let sup = ActorId(0x5002);
+        let boss = ActorId(0x9050);
+        let source_attrs = ActorAttributesSnapshot::default();
+        let mut target_attrs = ActorAttributesSnapshot::default();
+        target_attrs.base_defense = Some(1000.0);
+        target_attrs.base_resistance = Some(80.0);
+        target_attrs.set_attr_res("B", Some(40.0));
+
+        // 1. 青衣魅 10204218 at 5 stacks -> defense (0.06) + resistance (6) + attribute-resistance (6).
+        let eff_qym5 = vec![mk_eff(10204218, boss, Some(sup), 5, "qym5")];
+        let r_qym5 = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_qym5,
+                source_attrs: &source_attrs,
+                target_attrs: &target_attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd_new,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: None,
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: Some(true),
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert!(r_qym5.pools.iter().any(|p| p.id == "defense"));
+        assert!(r_qym5.pools.iter().any(|p| p.id == "resistance"));
+        assert!(r_qym5.pools.iter().any(|p| p.id == "attribute-resistance"));
+
+        // At 4 stacks: defense only.
+        let eff_qym4 = vec![mk_eff(10204218, boss, Some(sup), 4, "qym4")];
+        let r_qym4 = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_qym4,
+                source_attrs: &source_attrs,
+                target_attrs: &target_attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd_new,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: None,
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: Some(true),
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_qym4.pools.len(), 1);
+        assert_eq!(r_qym4.pools[0].id, "defense");
+
+        // 2. 扶风 200225 on 2026-12-25: 3% across BOTH physical (0.74) & attribute (0.26).
+        let eff_ff = vec![mk_eff(200225, dps, Some(sup), 1, "ff")];
+        let r_ff_new = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_ff,
+                source_attrs: &source_attrs,
+                target_attrs: &target_attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd_new,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: None,
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: Some(true),
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        let exp_ff_new = 10000.0 * (1.0 - 1.0 / 1.03) * (0.74 + 0.26);
+        assert!((r_ff_new.gain - exp_ff_new).abs() < 1e-9);
+
+        // Legacy v48 扶风 200225 stays 6% attribute-only (0.26).
+        let r_ff_leg = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_ff,
+                source_attrs: &source_attrs,
+                target_attrs: &target_attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(jun_legacy),
+                game_data: &GameDataIdentity::LegacyUnversioned,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: None,
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: Some(true),
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        let exp_ff_leg = 10000.0 * (1.0 - 1.0 / 1.06) * 0.26;
+        assert!((r_ff_leg.gain - exp_ff_leg).abs() < 1e-9);
+
+        // 3. 烁鼓 200280 (15%) external vs 烁鼓·自身强化 200281 (21% providerOnly).
+        let eff_sg280 = vec![mk_eff(200280, dps, Some(sup), 1, "sg280")];
+        let r_sg280 = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_sg280,
+                source_attrs: &source_attrs,
+                target_attrs: &target_attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd_new,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: None,
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: Some(true),
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert!((r_sg280.gain - 10000.0 * (1.0 - 1.0 / 1.15)).abs() < 1e-9);
+
+        let eff_sg281 = vec![mk_eff(200281, dps, Some(sup), 1, "sg281")];
+        let r_sg281 = simple_hit_credit(
+            &domain,
+            &HitCreditInput {
+                amount: 10000.0,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                effects: &eff_sg281,
+                source_attrs: &source_attrs,
+                target_attrs: &target_attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: Some(xiao),
+                game_data: &gd_new,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: None,
+                raw_skill_id: None,
+                damage_flags: None,
+                personal_damage_bonus: Some(0.0),
+                conditional_damage_eligible: Some(true),
+                target_state_known: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_sg281.gain, 0.0);
+        assert!(
+            r_sg281
+                .issues
+                .iter()
+                .any(|i| i == "source_only_attack_variant")
+        );
+        assert!(r_sg281.issues.iter().any(|i| i == "provider_only:200281"));
+    }
+
+    #[test]
+    fn personal_baseline_integer_mutex_family_deduplicates_both_versions() {
+        use crate::personal_baseline::{PersonalEvalContext, observed_personal_baseline};
+        use rustc_hash::FxHashSet;
+
+        let domain = load_domain();
+        let dps = ActorId(0x6001);
+        let boss = ActorId(0x9060);
+        let attrs = ActorAttributesSnapshot::default();
+        let excluded = FxHashSet::default();
+        let gd_new = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+
+        // Integer mutexFamily 200093 shared by 200093 (0.10) and 200095 (0.20) -> strongest 0.20 only!
+        let eff_water = vec![
+            mk_eff(200093, dps, Some(dps), 1, "w1"),
+            mk_eff(200095, dps, Some(dps), 1, "w2"),
+        ];
+        for gd in [&GameDataIdentity::LegacyUnversioned, &gd_new] {
+            let totals = observed_personal_baseline(
+                &domain,
+                &PersonalEvalContext {
+                    effects: &eff_water,
+                    excluded_baseline_buff_nos: &excluded,
+                    source_actor_hash: dps,
+                    target_actor_hash: Some(boss),
+                    target_attrs: &attrs,
+                    source_attrs: &attrs,
+                    target_weak: Some(false),
+                    current_kungfu: None,
+                    encounter_school: None,
+                    game_data: gd,
+                    schema_preset: Some(10487),
+                    raw_calcpoint_id: Some(2037301),
+                    raw_skill_id: None,
+                    damage_flags: None,
+                },
+            );
+            assert!(
+                (totals.damage - 0.20).abs() < 1e-12,
+                "expected mutex-deduped 0.20, got {}",
+                totals.damage
+            );
+        }
+
+        // 2026-12-25 integer mutexFamily 10280311 shared by 10280311 (2*3=6) & 10280341 (3*4=12) -> 12 per channel.
+        let eff_xiao_pen = vec![
+            mk_eff(10280311, dps, Some(dps), 2, "p1"),
+            mk_eff(10280341, dps, Some(dps), 3, "p2"),
+        ];
+        let totals_pen = observed_personal_baseline(
+            &domain,
+            &PersonalEvalContext {
+                effects: &eff_xiao_pen,
+                excluded_baseline_buff_nos: &excluded,
+                source_actor_hash: dps,
+                target_actor_hash: Some(boss),
+                target_attrs: &attrs,
+                source_attrs: &attrs,
+                target_weak: Some(false),
+                current_kungfu: None,
+                encounter_school: None,
+                game_data: &gd_new,
+                schema_preset: Some(10487),
+                raw_calcpoint_id: Some(2037301),
+                raw_skill_id: None,
+                damage_flags: None,
+            },
+        );
+        assert!((totals_pen.penetration[0] - 12.0).abs() < 1e-12);
+        assert!((totals_pen.penetration[2] - 12.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn resolves_20261225_four_new_bosses_admitted_preset_and_split_peer() {
+        let domain = load_domain();
+        let boss = ActorId(0x7001);
+        let peer_actor = ActorId(0x7002);
+        let space = ActorId(0x8001);
+
+        assert_eq!(domain.display_name_by_npc_no(155).as_deref(), Some("骰子兄弟"));
+        assert_eq!(domain.display_name_by_npc_no(156).as_deref(), Some("婴母"));
+        assert_eq!(domain.display_name_by_npc_no(157).as_deref(), Some("妙算"));
+        assert_eq!(domain.display_name_by_npc_no(158).as_deref(), Some("虚妄身"));
+
+        let mk_ctx = |sid, gid, tpl, cv, serial, preset| EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(sid),
+            dungeon_game_id: Some(gid),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(tpl),
+                custom_value_id: cv,
+                serial_id: Some(serial),
+                dungeon_serial_id: serial,
+            }],
+            preset,
+            decoder_proof: None,
+        };
+
+        // Built-in preset 10487 resolves all 4 new bosses + dungeonName + race/challenge variants.
+        let dice_norm = domain
+            .resolve_display_identity(
+                &mk_ctx(278, 620, 24800015, None, 6, 10487),
+                155,
+                Some(HD_20261225_SHA),
+            )
+            .expect("骰子兄弟 normal");
+        assert_eq!(dice_norm.boss_name, "骰子兄弟（普通模式）");
+        assert_eq!(dice_norm.dungeon_name.as_deref(), Some("人间恶相"));
+        assert!(dice_norm.display_only);
+
+        let dice_chal = domain
+            .resolve_display_identity(
+                &mk_ctx(279, 621, 24800015, Some(248000152), 6, 10487),
+                155,
+                Some(HD_20261225_SHA),
+            )
+            .expect("骰子兄弟 race-challenge");
+        assert_eq!(dice_chal.boss_name, "骰子兄弟（挑战模式）");
+        assert_eq!(
+            dice_chal.difficulty.as_ref().and_then(|d| d.variant.as_deref()),
+            Some("race-challenge")
+        );
+
+        let yingmu = domain
+            .resolve_display_identity(
+                &mk_ctx(280, 620, 24900036, None, 1, 10487),
+                156,
+                Some(HD_20261225_SHA),
+            )
+            .expect("婴母 normal");
+        assert_eq!(yingmu.boss_name, "婴母（普通模式）");
+        assert_eq!(yingmu.dungeon_name.as_deref(), Some("人间恶相"));
+
+        let miaosuan = domain
+            .resolve_display_identity(
+                &mk_ctx(284, 623, 22800014, None, 1, 10487),
+                157,
+                Some(HD_20261225_SHA),
+            )
+            .expect("妙算 normal");
+        assert_eq!(miaosuan.boss_name, "妙算（普通模式）");
+        assert_eq!(miaosuan.dungeon_name.as_deref(), Some("尔欲几时休"));
+
+        let xuwang_race = domain
+            .resolve_display_identity(
+                &mk_ctx(289, 625, 18500041, Some(185000411), 1, 10487),
+                158,
+                Some(HD_20261225_SHA),
+            )
+            .expect("虚妄身 race-basic");
+        assert_eq!(xuwang_race.boss_name, "虚妄身（普通模式）");
+        assert_eq!(xuwang_race.dungeon_name.as_deref(), Some("尔欲几时休·普通竞速"));
+        assert_eq!(
+            xuwang_race
+                .difficulty
+                .as_ref()
+                .and_then(|d| d.variant.as_deref()),
+            Some("race-basic")
+        );
+
+        // Live 2026-12-25 preset=11180: rejected before admission, accepted after local/remote admission,
+        // while staying display-only (resolve_attribution_boss stays None).
+        let ctx_11180 = mk_ctx(278, 620, 24800015, None, 6, 11180);
+        assert!(
+            domain
+                .resolve_display_identity(&ctx_11180, 155, Some(HD_20261225_SHA))
+                .is_none()
+        );
+        domain.set_local_runtime_preset(Some(11180));
+        let local_res = domain
+            .resolve_display_identity(&ctx_11180, 155, Some(HD_20261225_SHA))
+            .expect("admitted local runtime preset 11180 resolves 骰子兄弟");
+        assert!(local_res.display_only);
+        assert_eq!(local_res.dungeon_name.as_deref(), Some("人间恶相"));
+        assert!(domain.resolve_attribution_boss(&ctx_11180, 155).is_none());
+
+        domain.set_local_runtime_preset(None);
+        assert!(
+            domain
+                .resolve_display_identity(&ctx_11180, 155, Some(HD_20261225_SHA))
+                .is_none()
+        );
+        domain.admit_verified_remote_preset(11180, Some(HD_20261225_SHA));
+        assert!(
+            domain
+                .resolve_display_identity(&ctx_11180, 155, Some(HD_20261225_SHA))
+                .is_some()
+        );
+
+        // Split HP rules: legacy top-level splitHp (愁铃客 sid=250/gid=572) + 2026-12-25 splitPeer (sid=318/gid=648).
+        let ctx_legacy_split = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![
+                NpcIdentityRow {
+                    actor_hash: boss,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(22800004),
+                    custom_value_id: Some(228000042),
+                    serial_id: Some(2),
+                    dungeon_serial_id: 2,
+                },
+                NpcIdentityRow {
+                    actor_hash: peer_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(22800007),
+                    custom_value_id: Some(228000072),
+                    serial_id: Some(4),
+                    dungeon_serial_id: 4,
+                },
+            ],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        let (leg_boss, leg_fake) = domain
+            .resolve_split_hp_rule(&ctx_legacy_split, Some(149), None)
+            .expect("legacy splitHp 愁铃客");
+        assert!(!leg_boss.display_only);
+        assert_eq!(leg_fake.npc_template_no, 22800007);
+        assert_eq!(leg_fake.custom_value_id, Some(228000072));
+
+        let ctx_20261225_split = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(318),
+            dungeon_game_id: Some(648),
+            npcs: vec![
+                NpcIdentityRow {
+                    actor_hash: boss,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(22800004),
+                    custom_value_id: Some(228000049),
+                    serial_id: Some(2),
+                    dungeon_serial_id: 2,
+                },
+                NpcIdentityRow {
+                    actor_hash: peer_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(22800007),
+                    custom_value_id: Some(228000079),
+                    serial_id: Some(4),
+                    dungeon_serial_id: 4,
+                },
+            ],
+            preset: 11180,
+            decoder_proof: None,
+        };
+        let (new_boss, new_peer) = domain
+            .resolve_split_hp_rule(&ctx_20261225_split, Some(149), Some(HD_20261225_SHA))
+            .expect("2026-12-25 splitPeer 愁铃客");
+        assert!(new_boss.display_only);
+        assert_eq!(new_boss.boss_name, "愁铃客（普通模式）");
+        assert_eq!(new_boss.dungeon_name.as_deref(), Some("苍影妖铃"));
+        assert_eq!(new_boss.boss_actor_hash, boss);
+        assert_eq!(new_peer.npc_template_no, 22800007);
+        assert_eq!(new_peer.custom_value_id, Some(228000079));
+        assert_eq!(new_peer.serial_id, 4);
+        assert_eq!(new_peer.dungeon_serial_id, 4);
     }
 }

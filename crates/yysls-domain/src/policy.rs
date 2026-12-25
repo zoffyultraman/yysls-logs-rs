@@ -31,6 +31,8 @@ pub struct BaselineProfile {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DamageCompositionFile {
     pub id: String,
+    #[serde(rename = "manifestSha256", default)]
+    pub manifest_sha256: Option<String>,
     #[serde(rename = "byLiupai")]
     pub by_liupai: BTreeMap<String, DamageCompositionRow>,
 }
@@ -46,6 +48,8 @@ pub struct DamageCompositionRow {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AttackWeightsFile {
     pub id: String,
+    #[serde(rename = "manifestSha256", default)]
+    pub manifest_sha256: Option<String>,
     #[serde(rename = "byLiupai")]
     pub by_liupai: BTreeMap<String, AttackWeightRow>,
 }
@@ -56,6 +60,8 @@ pub struct AttackWeightRow {
     pub liupai_name: String,
     pub physical: f64,
     pub attribute: f64,
+    #[serde(rename = "reportedAttribute", default)]
+    pub reported_attribute: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,6 +156,10 @@ impl GameDataIdentity {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct KungfuChannelsFile {
+    #[serde(rename = "manifestSha256", default)]
+    pub manifest_sha256: Option<String>,
+    #[serde(rename = "newSchoolId", default)]
+    pub new_school_id: Option<u16>,
     #[serde(rename = "byLiupai")]
     pub by_liupai: BTreeMap<String, LiupaiInfo>,
     #[serde(rename = "byKungfu")]
@@ -239,6 +249,8 @@ pub struct SharedRule {
     pub resistance_per_stack: Option<f64>,
     #[serde(rename = "fullStackResistance")]
     pub full_stack_resistance: Option<f64>,
+    #[serde(rename = "fullStackAttributeResistance")]
+    pub full_stack_attribute_resistance: Option<f64>,
     #[serde(rename = "defensePerStack")]
     pub defense_per_stack: Option<f64>,
     #[serde(rename = "attributeResistanceReduction")]
@@ -247,6 +259,49 @@ pub struct SharedRule {
     pub attribute_penetration: Option<AttributePenetrationSpec>,
     #[serde(rename = "attackChannels", default)]
     pub attack_channels: Vec<String>,
+    #[serde(rename = "absentRate")]
+    pub absent_rate: Option<f64>,
+    #[serde(rename = "absentTargetBuff")]
+    pub absent_target_buff: Option<u32>,
+    #[serde(rename = "attackerBuff")]
+    pub attacker_buff: Option<u32>,
+    #[serde(rename = "personalName")]
+    pub personal_name: Option<String>,
+    #[serde(rename = "personalRate")]
+    pub personal_rate: Option<f64>,
+    #[serde(rename = "stackChain")]
+    pub stack_chain: Option<String>,
+    #[serde(rename = "tagRate")]
+    pub tag_rate: Option<f64>,
+    #[serde(default)]
+    pub tags: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecordedDamageConfig {
+    pub id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "buffNo", default)]
+    pub buff_no: u32,
+    #[serde(rename = "prerequisiteBuffNo", default)]
+    pub prerequisite_buff_no: Option<u32>,
+    #[serde(default)]
+    pub rate: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RdpsRouteFile {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    #[serde(rename = "policyId")]
+    pub policy_id: String,
+    #[serde(rename = "manifestSha256")]
+    pub manifest_sha256: String,
+    #[serde(rename = "policySha256")]
+    pub policy_sha256: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -275,6 +330,8 @@ pub struct RdpsPolicyFile {
     pub id: String,
     pub enabled: bool,
     pub label: String,
+    #[serde(rename = "manifestSha256", default)]
+    pub manifest_sha256: Option<String>,
     #[serde(rename = "defenseDamageGainPerPoint")]
     pub defense_damage_gain_per_point: f64,
     #[serde(rename = "allocationPolicy")]
@@ -290,6 +347,18 @@ pub struct RdpsPolicyFile {
     pub attack_source_weights: PinnedSubConfig,
     #[serde(rename = "gameDataProfiles")]
     pub game_data_profiles: PinnedSubConfig,
+    #[serde(rename = "personalBuffBaseline", default)]
+    pub personal_buff_baseline: Option<PinnedSubConfig>,
+    #[serde(rename = "kungfuAttributeChannels", default)]
+    pub kungfu_attribute_channels: Option<PinnedSubConfig>,
+    #[serde(default)]
+    pub registry: Option<PinnedSubConfig>,
+    #[serde(default)]
+    pub display: Option<PinnedSubConfig>,
+    #[serde(rename = "recordedDamage", default)]
+    pub recorded_damage: Option<RecordedDamageConfig>,
+    #[serde(rename = "attributionDecisions", default)]
+    pub attribution_decisions: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -341,10 +410,14 @@ pub struct EncounterDifficultyInfo {
 pub struct EncounterDisplayEntry {
     #[serde(rename = "bossName")]
     pub boss_name: String,
+    #[serde(rename = "dungeonName", default)]
+    pub dungeon_name: Option<String>,
     #[serde(rename = "match")]
     pub matcher: ScopedMatchTuple,
     #[serde(default)]
     pub difficulty: Option<EncounterDifficultyInfo>,
+    #[serde(rename = "splitPeer", default)]
+    pub split_peer: Option<SplitHpFakeTuple>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -447,11 +520,15 @@ fn strip_difficulty_suffix(name: &str) -> &str {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PersonalBuffBaselinesRaw {
+    #[serde(rename = "manifestSha256", default)]
+    pub manifest_sha256: Option<String>,
     #[serde(rename = "combatMode", default)]
     pub combat_mode: Option<String>,
     #[serde(rename = "hitConditions", default)]
     pub hit_conditions: Option<HitConditionsRaw>,
     pub rules: BTreeMap<String, serde_json::Value>,
+    #[serde(rename = "contextIds", default)]
+    pub context_ids: Vec<u32>,
     pub calcpoints: BTreeMap<String, serde_json::Value>,
     #[serde(rename = "skillClasses", default)]
     pub skill_classes: BTreeMap<String, i64>,
@@ -465,6 +542,176 @@ pub struct PersonalBuffBaselinesRaw {
 pub struct HitConditionsRaw {
     #[serde(rename = "archerWeakpointFlags", default)]
     pub archer_weakpoint_flags: Vec<u64>,
+}
+
+/// Per-version verified rDPS rule set (either legacy `v48` or 2026-12-25 HD `v49`).
+#[derive(Debug, Clone)]
+pub struct RdpsRuleSet {
+    pub policy: RdpsPolicyFile,
+    pub policy_sha256: String,
+    pub rules_by_id: FxHashMap<u32, SharedRule>,
+    pub challenge_buff_ids: FxHashSet<u32>,
+    pub damage_composition: FxHashMap<u16, DamageCompositionRow>,
+    pub damage_composition_id: String,
+    pub attack_weights: FxHashMap<u16, AttackWeightRow>,
+    pub attack_weights_id: String,
+    pub game_data: GameDataProfilesFile,
+    pub kungfu_channels: KungfuChannelsFile,
+    pub liupai_by_id: FxHashMap<u16, LiupaiInfo>,
+    pub personal_buffs: PersonalBuffBaselinesRaw,
+    pub personal_buff_ids: FxHashSet<u32>,
+    pub context_buff_ids: FxHashSet<u32>,
+    pub absence_buff_ids: FxHashSet<u32>,
+    pub own_absence_buff_ids: FxHashSet<u32>,
+    pub source_bound_stack_ids: FxHashSet<u32>,
+    pub versioned_calcpoints: FxHashSet<String>,
+    pub registry_selected_ids: FxHashSet<u32>,
+    pub huanming_regular_id: Option<u32>,
+    pub huanming_upgraded_id: Option<u32>,
+    pub is_20261225: bool,
+}
+
+impl RdpsRuleSet {
+    pub fn is_buff_relevant(&self, buff_no: u32) -> bool {
+        self.rules_by_id.contains_key(&buff_no)
+            || self.personal_buff_ids.contains(&buff_no)
+            || self.context_buff_ids.contains(&buff_no)
+            || self.registry_selected_ids.contains(&buff_no)
+    }
+
+    pub fn recorded_damage_rate(&self) -> f64 {
+        self.policy
+            .recorded_damage
+            .as_ref()
+            .map(|r| r.rate)
+            .unwrap_or(0.2)
+    }
+
+    pub fn resolve_shared_rule(
+        &self,
+        buff_no: u32,
+        game_data: &GameDataIdentity,
+    ) -> Option<SharedRule> {
+        let base = self.rules_by_id.get(&buff_no)?;
+        let id_str = buff_no.to_string();
+        if !self.game_data.versioned_rule_ids.contains(&id_str) {
+            return Some(base.clone());
+        }
+        match game_data {
+            GameDataIdentity::LegacyUnversioned => Some(base.clone()),
+            GameDataIdentity::ExplicitUnknown => None,
+            GameDataIdentity::Manifest(hash) => {
+                let prof = self.game_data.profiles.get(hash)?;
+                let ov = prof.rule_overrides.get(&id_str)?;
+                let mut cloned = base.clone();
+                cloned.defense_per_stack = Some(ov.defense_per_stack);
+                Some(cloned)
+            }
+        }
+    }
+
+    pub fn resolve_calcpoint_class(
+        &self,
+        raw_calcpoint_id: Option<i64>,
+        schema_preset: Option<usize>,
+        game_data: &GameDataIdentity,
+        original: Option<i64>,
+    ) -> Option<i64> {
+        let Some(cp_id) = raw_calcpoint_id else {
+            return original;
+        };
+        let key = cp_id.to_string();
+        let Some(row) = self.game_data.calcpoint_classes.get(&key) else {
+            return original;
+        };
+        match game_data {
+            GameDataIdentity::LegacyUnversioned => original,
+            GameDataIdentity::ExplicitUnknown => None,
+            GameDataIdentity::Manifest(hash) => {
+                if schema_preset != Some(row.preset) {
+                    return None;
+                }
+                row.by_manifest.get(hash).copied()
+            }
+        }
+    }
+
+    pub fn resolve_encounter_school(
+        &self,
+        raw_skill_id: Option<i64>,
+        raw_calcpoint_id: Option<i64>,
+        current_kungfu: Option<i64>,
+    ) -> Option<LiupaiInfo> {
+        let mut candidates: Vec<&[i64]> = Vec::new();
+        if let Some(sk) = raw_skill_id.filter(|&id| id > 0) {
+            if let Some(list) = self.kungfu_channels.by_skill.get(&sk.to_string()) {
+                candidates.push(list.kungfu_ids.as_slice());
+            }
+        }
+        if let Some(cp) = raw_calcpoint_id.filter(|&id| id > 0) {
+            if let Some(list) = self.kungfu_channels.by_calcpoint.get(&cp.to_string()) {
+                candidates.push(list.kungfu_ids.as_slice());
+            }
+        }
+
+        let resolved_ids: Vec<i64> = if !candidates.is_empty() {
+            let mut ids: Vec<i64> = candidates
+                .iter()
+                .flat_map(|c| c.iter().copied())
+                .filter(|id| !self.kungfu_channels.placeholder_kungfu_ids.contains(id))
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if let Some(ns) = self.kungfu_channels.new_school_id {
+                if ids.len() > 1
+                    && ids.iter().any(|id| {
+                        self.kungfu_channels
+                            .by_kungfu
+                            .get(&id.to_string())
+                            .is_some_and(|r| r.liupai_id == ns)
+                    })
+                {
+                    let common: Vec<i64> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| candidates.iter().all(|c| c.contains(id)))
+                        .collect();
+                    if common.len() == 1 {
+                        ids = vec![common[0]];
+                    } else if let Some(ck) = current_kungfu.filter(|ck| common.contains(ck)) {
+                        ids = vec![ck];
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            ids
+        } else if let Some(cur) = current_kungfu.filter(|&id| id > 0) {
+            vec![cur]
+        } else {
+            return None;
+        };
+
+        if resolved_ids.is_empty() {
+            return None;
+        }
+
+        let mut channels = FxHashSet::default();
+        let mut liupais = FxHashSet::default();
+        for id in &resolved_ids {
+            let row = self.kungfu_channels.by_kungfu.get(&id.to_string())?;
+            if row.channel.len() != 1 || !matches!(row.channel.as_bytes()[0], b'A'..=b'E') {
+                return None;
+            }
+            channels.insert(row.channel.as_str());
+            liupais.insert(row.liupai_id);
+        }
+        if channels.len() != 1 || liupais.len() != 1 {
+            return None;
+        }
+        let liupai_id = *liupais.iter().next()?;
+        self.liupai_by_id.get(&liupai_id).cloned()
+    }
 }
 
 /// Complete verified domain policy context shared across live rDPS & offline preparsing.
@@ -493,6 +740,9 @@ pub struct DomainContext {
     pub validated_presets: FxHashSet<usize>,
     pub schema_profile_counts: BTreeMap<String, usize>,
     pub schema_presets_by_game_data: BTreeMap<String, FxHashSet<usize>>,
+    legacy_ruleset: RdpsRuleSet,
+    rdps_20261225: RdpsRuleSet,
+    rdps_20261225_manifest_sha256: String,
     verified_remote_presets: RwLock<FxHashSet<usize>>,
     verified_remote_presets_by_game_data: RwLock<BTreeMap<String, FxHashSet<usize>>>,
     local_runtime_preset: AtomicUsize,
@@ -500,40 +750,38 @@ pub struct DomainContext {
 
 impl DomainContext {
     pub fn load(resources_dir: &Path) -> Result<Self> {
-        let read_checked = |rel: &str, expected_sha: Option<&str>| -> Result<(Vec<u8>, String)> {
-            let p = resources_dir.join(rel);
-            let bytes = std::fs::read(&p).with_context(|| format!("missing {}", p.display()))?;
-            let actual = hex::encode(Sha256::digest(&bytes));
-            if let Some(exp) = expected_sha {
-                if actual != exp {
-                    bail!("SHA-256 mismatch for {rel}: expected {exp}, got {actual}");
-                }
-            }
-            Ok((bytes, actual))
-        };
-
-        let (policy_bytes, policy_sha256) = read_checked("config/rdps-simple-v1.json", None)?;
-        let policy: RdpsPolicyFile = serde_json::from_slice(&policy_bytes)?;
-
-        let (comp_bytes, _) = read_checked(
-            &policy.damage_composition.file,
-            Some(&policy.damage_composition.sha256),
+        let legacy_ruleset = load_ruleset(
+            resources_dir,
+            "config/rdps-simple-v1.json",
+            None,
+            None,
+            false,
         )?;
-        let comp_file: DamageCompositionFile = serde_json::from_slice(&comp_bytes)?;
 
-        let (atk_bytes, _) = read_checked(
-            &policy.attack_source_weights.file,
-            Some(&policy.attack_source_weights.sha256),
+        let (route_bytes, _) = read_checked(resources_dir, "config/rdps-20261225/route.json", None)?;
+        let route: RdpsRouteFile = serde_json::from_slice(&route_bytes)?;
+        if route.schema_version != 1
+            || !is_hex_64(&route.manifest_sha256)
+            || !is_hex_64(&route.policy_sha256)
+        {
+            bail!("invalid config/rdps-20261225/route.json");
+        }
+        let rdps_20261225 = load_ruleset(
+            resources_dir,
+            "config/rdps-20261225/rdps-simple-v1.json",
+            Some(&route.policy_sha256),
+            Some(&route.manifest_sha256),
+            true,
         )?;
-        let atk_file: AttackWeightsFile = serde_json::from_slice(&atk_bytes)?;
+        if rdps_20261225.policy.id != route.policy_id {
+            bail!(
+                "rdps-20261225 policyId mismatch: route={} policy={}",
+                route.policy_id,
+                rdps_20261225.policy.id
+            );
+        }
 
-        let (gd_bytes, _) = read_checked(
-            &policy.game_data_profiles.file,
-            Some(&policy.game_data_profiles.sha256),
-        )?;
-        let game_data: GameDataProfilesFile = serde_json::from_slice(&gd_bytes)?;
-
-        let (base_bytes, _) = read_checked("config/attribution-baselines.json", None)?;
+        let (base_bytes, _) = read_checked(resources_dir, "config/attribution-baselines.json", None)?;
         let baselines: AttributionBaselinesFile = serde_json::from_slice(&base_bytes)?;
         let active_baseline = baselines
             .profiles
@@ -541,19 +789,15 @@ impl DomainContext {
             .cloned()
             .context("missing active baseline profile")?;
 
-        let (kf_bytes, _) = read_checked("config/kungfu-attribute-channels.json", None)?;
-        let kungfu_channels: KungfuChannelsFile = serde_json::from_slice(&kf_bytes)?;
-
-        let (pb_bytes, _) = read_checked("config/personal-buff-baselines.json", None)?;
-        let personal_buffs: PersonalBuffBaselinesRaw = serde_json::from_slice(&pb_bytes)?;
-
-        let (sc_bytes, _) = read_checked("evidence/p1/encounter-retest/scoped-catalog.json", None)?;
+        let (sc_bytes, _) =
+            read_checked(resources_dir, "evidence/p1/encounter-retest/scoped-catalog.json", None)?;
         let scoped_catalog: ScopedCatalogFile = serde_json::from_slice(&sc_bytes)?;
 
-        let (dn_bytes, _) = read_checked("config/encounter-display-names.json", None)?;
+        let (dn_bytes, _) =
+            read_checked(resources_dir, "config/encounter-display-names.json", None)?;
         let display_names: EncounterDisplayNamesFile = serde_json::from_slice(&dn_bytes)?;
 
-        let (sp_bytes, _) = read_checked("config/schema-profiles.json", None)?;
+        let (sp_bytes, _) = read_checked(resources_dir, "config/schema-profiles.json", None)?;
         let sp_val: serde_json::Value = serde_json::from_slice(&sp_bytes)?;
         let mut validated_presets = FxHashSet::default();
         let mut schema_profile_counts = BTreeMap::new();
@@ -582,109 +826,62 @@ impl DomainContext {
             }
         }
 
-        let mut rules_by_id = FxHashMap::default();
-        let mut challenge_buff_ids = FxHashSet::default();
-        for (k, r) in &policy.rules {
-            if let Ok(id) = k.parse::<u32>() {
-                if r.family == "xueji" {
-                    challenge_buff_ids.insert(id);
-                }
-                rules_by_id.insert(id, r.clone());
-            }
-        }
-
-        let mut damage_composition = FxHashMap::default();
-        for (k, v) in comp_file.by_liupai {
-            if let Ok(id) = k.parse::<u16>() {
-                damage_composition.insert(id, v);
-            }
-        }
-
-        let mut attack_weights = FxHashMap::default();
-        for (k, v) in atk_file.by_liupai {
-            if let Ok(id) = k.parse::<u16>() {
-                attack_weights.insert(id, v);
-            }
-        }
-
-        let mut liupai_by_id = FxHashMap::default();
-        for (k, v) in &kungfu_channels.by_liupai {
-            if let Ok(id) = k.parse::<u16>() {
-                liupai_by_id.insert(id, v.clone());
-            }
-        }
-
-        let mut personal_buff_ids = FxHashSet::default();
-        let mut context_buff_ids = FxHashSet::default();
-        let mut absence_buff_ids = FxHashSet::default();
-        let mut own_absence_buff_ids = FxHashSet::default();
-        let mut source_bound_stack_ids = FxHashSet::default();
-
-        for (k, rule_val) in &personal_buffs.rules {
-            if let Ok(id) = k.parse::<u32>() {
-                personal_buff_ids.insert(id);
-                let sb = rule_val.get("sourceBound").and_then(|v| v.as_bool()) == Some(true);
-                let ms = rule_val.get("maxStacks").and_then(|v| v.as_i64()).unwrap_or(1);
-                if sb && ms > 1 {
-                    source_bound_stack_ids.insert(id);
-                }
-            }
-            collect_rule_context_ids(
-                rule_val,
-                &mut context_buff_ids,
-                &mut absence_buff_ids,
-                &mut own_absence_buff_ids,
-            );
-        }
-
-        let mut versioned_calcpoints = FxHashSet::default();
-        for prof in personal_buffs.schema_profiles.values() {
-            if let Some(overrides) = prof.get("ruleOverrides").and_then(|v| v.as_object()) {
-                for rule_val in overrides.values() {
-                    collect_rule_context_ids(
-                        rule_val,
-                        &mut context_buff_ids,
-                        &mut absence_buff_ids,
-                        &mut own_absence_buff_ids,
-                    );
-                }
-            }
-            if let Some(cp_ov) = prof.get("calcpointOverrides").and_then(|v| v.as_object()) {
-                for cp_id in cp_ov.keys() {
-                    versioned_calcpoints.insert(cp_id.clone());
-                }
-            }
-        }
-
         Ok(Self {
-            policy,
-            policy_sha256,
-            rules_by_id,
-            challenge_buff_ids,
+            policy: legacy_ruleset.policy.clone(),
+            policy_sha256: legacy_ruleset.policy_sha256.clone(),
+            rules_by_id: legacy_ruleset.rules_by_id.clone(),
+            challenge_buff_ids: legacy_ruleset.challenge_buff_ids.clone(),
             active_baseline,
-            damage_composition,
-            damage_composition_id: comp_file.id,
-            attack_weights,
-            attack_weights_id: atk_file.id,
-            game_data,
-            kungfu_channels,
-            liupai_by_id,
-            personal_buffs,
-            personal_buff_ids,
-            context_buff_ids,
-            absence_buff_ids,
-            own_absence_buff_ids,
-            source_bound_stack_ids,
-            versioned_calcpoints,
+            damage_composition: legacy_ruleset.damage_composition.clone(),
+            damage_composition_id: legacy_ruleset.damage_composition_id.clone(),
+            attack_weights: legacy_ruleset.attack_weights.clone(),
+            attack_weights_id: legacy_ruleset.attack_weights_id.clone(),
+            game_data: legacy_ruleset.game_data.clone(),
+            kungfu_channels: legacy_ruleset.kungfu_channels.clone(),
+            liupai_by_id: legacy_ruleset.liupai_by_id.clone(),
+            personal_buffs: legacy_ruleset.personal_buffs.clone(),
+            personal_buff_ids: legacy_ruleset.personal_buff_ids.clone(),
+            context_buff_ids: legacy_ruleset.context_buff_ids.clone(),
+            absence_buff_ids: legacy_ruleset.absence_buff_ids.clone(),
+            own_absence_buff_ids: legacy_ruleset.own_absence_buff_ids.clone(),
+            source_bound_stack_ids: legacy_ruleset.source_bound_stack_ids.clone(),
+            versioned_calcpoints: legacy_ruleset.versioned_calcpoints.clone(),
             scoped_catalog,
             display_names,
             validated_presets,
             schema_profile_counts,
             schema_presets_by_game_data,
+            legacy_ruleset,
+            rdps_20261225,
+            rdps_20261225_manifest_sha256: route.manifest_sha256,
             verified_remote_presets: RwLock::new(FxHashSet::default()),
             verified_remote_presets_by_game_data: RwLock::new(BTreeMap::new()),
             local_runtime_preset: AtomicUsize::new(0),
         })
+    }
+
+    /// Returns `true` iff `game_data` carries the exact 2026-12-25 HD MANIFEST SHA-256.
+    pub fn is_20261225(&self, game_data: &GameDataIdentity) -> bool {
+        game_data.as_manifest_sha256() == Some(self.rdps_20261225_manifest_sha256.as_str())
+    }
+
+    /// Selects the active per-version rDPS ruleset for `game_data` (`v49` for 2026-12-25, else legacy `v48`).
+    pub fn ruleset_for(&self, game_data: &GameDataIdentity) -> &RdpsRuleSet {
+        if self.is_20261225(game_data) {
+            &self.rdps_20261225
+        } else {
+            &self.legacy_ruleset
+        }
+    }
+
+    /// Direct reference to the verified 2026-12-25 HD (`v49`) rDPS ruleset.
+    pub fn rdps_20261225(&self) -> &RdpsRuleSet {
+        &self.rdps_20261225
+    }
+
+    /// Direct reference to the verified legacy (`v48`) rDPS ruleset.
+    pub fn legacy_ruleset(&self) -> &RdpsRuleSet {
+        &self.legacy_ruleset
     }
 
     /// True if `preset` is recognized either from built-in `schema-profiles.json`,
@@ -765,22 +962,8 @@ impl DomainContext {
         buff_no: u32,
         game_data: &GameDataIdentity,
     ) -> Option<SharedRule> {
-        let base = self.rules_by_id.get(&buff_no)?;
-        let id_str = buff_no.to_string();
-        if !self.game_data.versioned_rule_ids.contains(&id_str) {
-            return Some(base.clone());
-        }
-        match game_data {
-            GameDataIdentity::LegacyUnversioned => Some(base.clone()),
-            GameDataIdentity::ExplicitUnknown => None,
-            GameDataIdentity::Manifest(hash) => {
-                let prof = self.game_data.profiles.get(hash)?;
-                let ov = prof.rule_overrides.get(&id_str)?;
-                let mut cloned = base.clone();
-                cloned.defense_per_stack = Some(ov.defense_per_stack);
-                Some(cloned)
-            }
-        }
+        self.ruleset_for(game_data)
+            .resolve_shared_rule(buff_no, game_data)
     }
 
     pub fn resolve_calcpoint_class(
@@ -790,23 +973,12 @@ impl DomainContext {
         game_data: &GameDataIdentity,
         original: Option<i64>,
     ) -> Option<i64> {
-        let Some(cp_id) = raw_calcpoint_id else {
-            return original;
-        };
-        let key = cp_id.to_string();
-        let Some(row) = self.game_data.calcpoint_classes.get(&key) else {
-            return original;
-        };
-        match game_data {
-            GameDataIdentity::LegacyUnversioned => original,
-            GameDataIdentity::ExplicitUnknown => None,
-            GameDataIdentity::Manifest(hash) => {
-                if schema_preset != Some(row.preset) {
-                    return None;
-                }
-                row.by_manifest.get(hash).copied()
-            }
-        }
+        self.ruleset_for(game_data).resolve_calcpoint_class(
+            raw_calcpoint_id,
+            schema_preset,
+            game_data,
+            original,
+        )
     }
 
     pub fn resolve_encounter_school(
@@ -815,48 +987,8 @@ impl DomainContext {
         raw_calcpoint_id: Option<i64>,
         current_kungfu: Option<i64>,
     ) -> Option<LiupaiInfo> {
-        let mut kf_ids = Vec::new();
-        if let Some(sk) = raw_skill_id.filter(|&id| id > 0) {
-            if let Some(list) = self.kungfu_channels.by_skill.get(&sk.to_string()) {
-                kf_ids.extend_from_slice(&list.kungfu_ids);
-            }
-        }
-        if let Some(cp) = raw_calcpoint_id.filter(|&id| id > 0) {
-            if let Some(list) = self.kungfu_channels.by_calcpoint.get(&cp.to_string()) {
-                kf_ids.extend_from_slice(&list.kungfu_ids);
-            }
-        }
-
-        let resolved_ids: Vec<i64> = if !kf_ids.is_empty() {
-            kf_ids.retain(|id| !self.kungfu_channels.placeholder_kungfu_ids.contains(id));
-            kf_ids.sort_unstable();
-            kf_ids.dedup();
-            kf_ids
-        } else if let Some(cur) = current_kungfu.filter(|&id| id > 0) {
-            vec![cur]
-        } else {
-            return None;
-        };
-
-        if resolved_ids.is_empty() {
-            return None;
-        }
-
-        let mut channels = FxHashSet::default();
-        let mut liupais = FxHashSet::default();
-        for id in &resolved_ids {
-            let row = self.kungfu_channels.by_kungfu.get(&id.to_string())?;
-            if row.channel.len() != 1 || !matches!(row.channel.as_bytes()[0], b'A'..=b'E') {
-                return None;
-            }
-            channels.insert(row.channel.as_str());
-            liupais.insert(row.liupai_id);
-        }
-        if channels.len() != 1 || liupais.len() != 1 {
-            return None;
-        }
-        let liupai_id = *liupais.iter().next()?;
-        self.liupai_by_id.get(&liupai_id).cloned()
+        self.legacy_ruleset
+            .resolve_encounter_school(raw_skill_id, raw_calcpoint_id, current_kungfu)
     }
 
     /// Strict 7-field scoped boss identity for `targetBoss` attribution (`scoped-catalog.json` ONLY).
@@ -915,7 +1047,9 @@ impl DomainContext {
             if let Some(profile) = self.display_names.profiles.get(sha) {
                 let preset_allowed = profile.schema_profile_ids.iter().any(|id| {
                     self.schema_profile_counts.get(id).copied() == Some(ctx.preset)
-                });
+                }) || (ctx.preset > 0
+                    && (self.is_verified_preset_for_game_data(sha, ctx.preset)
+                        || self.local_runtime_preset.load(Ordering::Acquire) == ctx.preset));
                 if preset_allowed {
                     let mut matches = Vec::new();
                     for entry in &profile.entries {
@@ -939,7 +1073,7 @@ impl DomainContext {
                                     .unwrap_or("normal");
                                 matches.push(ResolvedBossIdentity {
                                     boss_name: format_difficulty_name(&entry.boss_name, mode),
-                                    dungeon_name: None,
+                                    dungeon_name: entry.dungeon_name.clone(),
                                     boss_actor_hash: npc.actor_hash,
                                     display_only: true,
                                     difficulty: entry.difficulty.clone(),
@@ -1067,7 +1201,7 @@ impl DomainContext {
                                     .unwrap_or("normal");
                                 mid_matches.push(ResolvedBossIdentity {
                                     boss_name: format_difficulty_name(&entry.boss_name, mode),
-                                    dungeon_name: None,
+                                    dungeon_name: entry.dungeon_name.clone(),
                                     boss_actor_hash: npc.actor_hash,
                                     display_only: true,
                                     difficulty: entry.difficulty.clone(),
@@ -1107,16 +1241,60 @@ impl DomainContext {
         None
     }
 
+    /// Resolves a dual-HP boss encounter (`愁铃客`), checking legacy top-level `display_names.split_hp`
+    /// first and then falling back to per-profile `entry.splitPeer` per upstream `boss-hp-split.cjs`.
+    pub fn resolve_split_hp_rule(
+        &self,
+        ctx: &EncounterIdentityContext,
+        stat_npc: Option<i64>,
+        gd_sha: Option<&str>,
+    ) -> Option<(ResolvedBossIdentity, SplitHpFakeTuple)> {
+        if let Some(rule) = self.display_names.split_hp.iter().find(|r| {
+            ctx.dungeon_sid == Some(r.dungeon_sid)
+                && ctx.dungeon_game_id == Some(r.dungeon_game_id)
+                && stat_npc.is_none_or(|n| n == r.statistic_npc_no)
+        }) {
+            let identity = self.resolve_attribution_boss(ctx, rule.statistic_npc_no)?;
+            return Some((identity, rule.fake.clone()));
+        }
+
+        let sha = gd_sha?;
+        let profile = self.display_names.profiles.get(sha)?;
+        let rows: Vec<&EncounterDisplayEntry> = profile
+            .entries
+            .iter()
+            .filter(|e| {
+                e.split_peer.is_some()
+                    && ctx.dungeon_sid == Some(e.matcher.dungeon_sid)
+                    && ctx.dungeon_game_id == Some(e.matcher.dungeon_game_id)
+                    && stat_npc.is_none_or(|n| n == e.matcher.statistic_npc_no)
+            })
+            .collect();
+        if rows.len() != 1 {
+            return None;
+        }
+        let entry = rows[0];
+        let peer = entry.split_peer.as_ref()?;
+        if entry.matcher.npc_template_no == peer.npc_template_no
+            || peer.npc_template_no <= 0
+            || !peer.custom_value_id.is_some_and(|v| v > 0)
+            || peer.serial_id <= 0
+            || peer.dungeon_serial_id <= 0
+        {
+            return None;
+        }
+        let display =
+            self.resolve_display_identity(ctx, entry.matcher.statistic_npc_no, Some(sha))?;
+        if !display.display_only {
+            return None;
+        }
+        Some((display, peer.clone()))
+    }
+
     /// Presentation-only fallback boss name by `statisticNpcNo` (for mid-fight attach before
     /// `SpaceData` arrives, or new difficulty variants of known bosses). Never used for rDPS.
     pub fn display_name_by_npc_no(&self, statistic_npc_no: i64) -> Option<String> {
-        let strip_mode = |name: &str| -> String {
-            name.strip_suffix("（普通模式）")
-                .or_else(|| name.strip_suffix("（挑战模式）"))
-                .or_else(|| name.strip_suffix("（普通竞速）"))
-                .unwrap_or(name)
-                .to_string()
-        };
+        let strip_mode = |name: &str| -> String { strip_difficulty_suffix(name).to_string() };
         if statistic_npc_no == 136 {
             return Some("观潮客".to_string());
         }
@@ -1137,15 +1315,400 @@ impl DomainContext {
 
     pub fn resource_change_rules(&self) -> FxHashMap<u32, i64> {
         let mut out = FxHashMap::default();
-        for (&id, rule) in &self.rules_by_id {
-            if rule.requires_resource_success {
-                if let Some(rc) = rule.resource_change_resource {
-                    out.insert(id, rc);
+        for rs in [&self.legacy_ruleset, &self.rdps_20261225] {
+            for (&id, rule) in &rs.rules_by_id {
+                if rule.requires_resource_success {
+                    if let Some(rc) = rule.resource_change_resource {
+                        out.insert(id, rc);
+                    }
                 }
             }
         }
         out
     }
+}
+
+fn is_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn read_checked(
+    resources_dir: &Path,
+    rel: &str,
+    expected_sha: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    let p = resources_dir.join(rel);
+    let bytes = std::fs::read(&p).with_context(|| format!("missing {}", p.display()))?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if let Some(exp) = expected_sha {
+        if actual != exp {
+            bail!("SHA-256 mismatch for {rel}: expected {exp}, got {actual}");
+        }
+    }
+    Ok((bytes, actual))
+}
+
+fn is_physical_atk_attr(s: &str) -> bool {
+    matches!(s, "MIN_W_ATK_RATE" | "MAX_W_ATK_RATE")
+}
+
+fn is_attribute_atk_attr(s: &str) -> bool {
+    matches!(
+        s,
+        "MIN_PRO_ATK_A_RATE"
+            | "MAX_PRO_ATK_A_RATE"
+            | "MIN_PRO_ATK_B_RATE"
+            | "MAX_PRO_ATK_B_RATE"
+            | "MIN_PRO_ATK_C_RATE"
+            | "MAX_PRO_ATK_C_RATE"
+            | "MIN_PRO_ATK_D_RATE"
+            | "MAX_PRO_ATK_D_RATE"
+            | "MIN_PRO_ATK_E_RATE"
+            | "MAX_PRO_ATK_E_RATE"
+    )
+}
+
+fn load_ruleset(
+    resources_dir: &Path,
+    policy_rel: &str,
+    expected_policy_sha: Option<&str>,
+    expected_manifest: Option<&str>,
+    is_20261225: bool,
+) -> Result<RdpsRuleSet> {
+    let (policy_bytes, policy_sha256) = read_checked(resources_dir, policy_rel, expected_policy_sha)?;
+    let policy: RdpsPolicyFile = serde_json::from_slice(&policy_bytes)?;
+    if !policy.defense_damage_gain_per_point.is_finite()
+        || policy.defense_damage_gain_per_point <= 0.0
+        || policy.defense_damage_gain_per_point >= 1.0
+    {
+        bail!("invalid defenseDamageGainPerPoint in {policy_rel}");
+    }
+    if let Some(exp_manifest) = expected_manifest {
+        if policy.manifest_sha256.as_deref() != Some(exp_manifest) {
+            bail!("manifestSha256 mismatch in {policy_rel}");
+        }
+    }
+
+    let (comp_bytes, _) = read_checked(
+        resources_dir,
+        &policy.damage_composition.file,
+        Some(&policy.damage_composition.sha256),
+    )?;
+    let comp_file: DamageCompositionFile = serde_json::from_slice(&comp_bytes)?;
+    if let Some(exp_manifest) = expected_manifest {
+        if comp_file.manifest_sha256.as_deref() != Some(exp_manifest) {
+            bail!("manifestSha256 mismatch in {}", policy.damage_composition.file);
+        }
+    }
+
+    let (atk_bytes, _) = read_checked(
+        resources_dir,
+        &policy.attack_source_weights.file,
+        Some(&policy.attack_source_weights.sha256),
+    )?;
+    let atk_file: AttackWeightsFile = serde_json::from_slice(&atk_bytes)?;
+    if let Some(exp_manifest) = expected_manifest {
+        if atk_file.manifest_sha256.as_deref() != Some(exp_manifest) {
+            bail!(
+                "manifestSha256 mismatch in {}",
+                policy.attack_source_weights.file
+            );
+        }
+    }
+
+    let (gd_bytes, _) = read_checked(
+        resources_dir,
+        &policy.game_data_profiles.file,
+        Some(&policy.game_data_profiles.sha256),
+    )?;
+    let game_data: GameDataProfilesFile = serde_json::from_slice(&gd_bytes)?;
+    if let Some(exp_manifest) = expected_manifest {
+        if !game_data.profiles.contains_key(exp_manifest) {
+            bail!(
+                "missing manifest {exp_manifest} in {}",
+                policy.game_data_profiles.file
+            );
+        }
+    }
+
+    let (kf_rel, kf_sha) = match policy.kungfu_attribute_channels.as_ref() {
+        Some(pin) => (pin.file.as_str(), Some(pin.sha256.as_str())),
+        None => ("config/kungfu-attribute-channels.json", None),
+    };
+    let (kf_bytes, _) = read_checked(resources_dir, kf_rel, kf_sha)?;
+    let kungfu_channels: KungfuChannelsFile = serde_json::from_slice(&kf_bytes)?;
+    if let Some(exp_manifest) = expected_manifest {
+        if kungfu_channels.manifest_sha256.as_deref() != Some(exp_manifest) {
+            bail!("manifestSha256 mismatch in {kf_rel}");
+        }
+    }
+
+    let (pb_rel, pb_sha) = match policy.personal_buff_baseline.as_ref() {
+        Some(pin) => (pin.file.as_str(), Some(pin.sha256.as_str())),
+        None => ("config/personal-buff-baselines.json", None),
+    };
+    let (pb_bytes, _) = read_checked(resources_dir, pb_rel, pb_sha)?;
+    let personal_buffs: PersonalBuffBaselinesRaw = serde_json::from_slice(&pb_bytes)?;
+    if let Some(exp_manifest) = expected_manifest {
+        if personal_buffs.manifest_sha256.as_deref() != Some(exp_manifest) {
+            bail!("manifestSha256 mismatch in {pb_rel}");
+        }
+    }
+
+    let mut registry_selected_ids = FxHashSet::default();
+    if is_20261225 {
+        let reg_pin = policy
+            .registry
+            .as_ref()
+            .context("missing registry pin in 20261225 policy")?;
+        let (reg_bytes, _) =
+            read_checked(resources_dir, &reg_pin.file, Some(&reg_pin.sha256))?;
+        let reg_val: serde_json::Value = serde_json::from_slice(&reg_bytes)?;
+        if let Some(exp_manifest) = expected_manifest {
+            if reg_val.get("manifestSha256").and_then(|v| v.as_str()) != Some(exp_manifest) {
+                bail!("manifestSha256 mismatch in {}", reg_pin.file);
+            }
+        }
+        let disp_pin = policy
+            .display
+            .as_ref()
+            .context("missing display pin in 20261225 policy")?;
+        let (disp_bytes, _) =
+            read_checked(resources_dir, &disp_pin.file, Some(&disp_pin.sha256))?;
+        let disp_val: serde_json::Value = serde_json::from_slice(&disp_bytes)?;
+        if let Some(exp_manifest) = expected_manifest {
+            if disp_val.get("manifestSha256").and_then(|v| v.as_str()) != Some(exp_manifest) {
+                bail!("manifestSha256 mismatch in {}", disp_pin.file);
+            }
+        }
+
+        if let Some(rules_obj) = reg_val.get("rules").and_then(|v| v.as_object()) {
+            for (k, row) in rules_obj {
+                if row.get("selectedForAttribution").and_then(|v| v.as_bool()) == Some(true) {
+                    if let Ok(id) = k.parse::<u32>() {
+                        registry_selected_ids.insert(id);
+                    }
+                }
+            }
+            for (id_str, rule) in &policy.rules {
+                if rule.family == "attack" {
+                    let attrs = rules_obj
+                        .get(id_str)
+                        .and_then(|r| r.get("coefficientFacts"))
+                        .and_then(|cf| cf.get("attributes"))
+                        .and_then(|a| a.as_array())
+                        .with_context(|| format!("missing_attack_channel_evidence:{id_str}"))?;
+                    let mut expected: Vec<&str> = Vec::new();
+                    if attrs
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .any(is_physical_atk_attr)
+                    {
+                        expected.push("physical");
+                    }
+                    if attrs
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .any(is_attribute_atk_attr)
+                    {
+                        expected.push("attribute");
+                    }
+                    if expected.is_empty()
+                        || rule.attack_channels.len() != expected.len()
+                        || rule
+                            .attack_channels
+                            .iter()
+                            .zip(expected.iter())
+                            .any(|(a, b)| a != b)
+                    {
+                        bail!("attack_channel_evidence_mismatch:{id_str}");
+                    }
+                }
+            }
+        }
+
+        let school_count = kungfu_channels.by_liupai.len();
+        if comp_file.by_liupai.len() != school_count {
+            bail!("invalid_damage_composition: school count mismatch");
+        }
+        for id in kungfu_channels.by_liupai.keys() {
+            let row = comp_file
+                .by_liupai
+                .get(id)
+                .with_context(|| format!("invalid_damage_composition: missing school {id}"))?;
+            if !row.physical.is_finite()
+                || !row.attribute.is_finite()
+                || row.physical < 0.0
+                || row.attribute < 0.0
+                || (row.physical + row.attribute - 1.0).abs() > 1e-12
+            {
+                bail!("invalid_damage_composition: invalid weights for school {id}");
+            }
+        }
+        if atk_file.by_liupai.len() != school_count {
+            bail!("invalid_attack_source_weights: school count mismatch");
+        }
+        for id in kungfu_channels.by_liupai.keys() {
+            let row = atk_file
+                .by_liupai
+                .get(id)
+                .with_context(|| format!("invalid_attack_source_weights: missing school {id}"))?;
+            if !row.physical.is_finite()
+                || !row.attribute.is_finite()
+                || !row.reported_attribute.is_some_and(|v| v.is_finite())
+                || !(0.0..=1.0).contains(&row.physical)
+                || !(0.0..=1.0).contains(&row.attribute)
+            {
+                bail!("invalid_attack_source_weights: invalid weights for school {id}");
+            }
+        }
+    } else {
+        let legacy_reg_path = resources_dir.join("evidence/p1/rdps-rules/runtime-registry.json");
+        if legacy_reg_path.exists() {
+            let (reg_bytes, _) =
+                read_checked(resources_dir, "evidence/p1/rdps-rules/runtime-registry.json", None)?;
+            if let Ok(reg_val) = serde_json::from_slice::<serde_json::Value>(&reg_bytes) {
+                if let Some(rules_obj) = reg_val.get("rules").and_then(|v| v.as_object()) {
+                    for (k, row) in rules_obj {
+                        if row.get("selectedForAttribution").and_then(|v| v.as_bool()) == Some(true)
+                        {
+                            if let Ok(id) = k.parse::<u32>() {
+                                registry_selected_ids.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rules_by_id = FxHashMap::default();
+    let mut challenge_buff_ids = FxHashSet::default();
+    for (k, r) in &policy.rules {
+        if let Ok(id) = k.parse::<u32>() {
+            if r.family == "xueji" {
+                challenge_buff_ids.insert(id);
+            }
+            rules_by_id.insert(id, r.clone());
+        }
+    }
+
+    let mut damage_composition = FxHashMap::default();
+    for (k, v) in comp_file.by_liupai {
+        if let Ok(id) = k.parse::<u16>() {
+            damage_composition.insert(id, v);
+        }
+    }
+
+    let mut attack_weights = FxHashMap::default();
+    for (k, v) in atk_file.by_liupai {
+        if let Ok(id) = k.parse::<u16>() {
+            attack_weights.insert(id, v);
+        }
+    }
+
+    let mut liupai_by_id = FxHashMap::default();
+    for (k, v) in &kungfu_channels.by_liupai {
+        if let Ok(id) = k.parse::<u16>() {
+            liupai_by_id.insert(id, v.clone());
+        }
+    }
+
+    let mut personal_buff_ids = FxHashSet::default();
+    let mut context_buff_ids = FxHashSet::default();
+    let mut absence_buff_ids = FxHashSet::default();
+    let mut own_absence_buff_ids = FxHashSet::default();
+    let mut source_bound_stack_ids = FxHashSet::default();
+
+    for &ctx_id in &personal_buffs.context_ids {
+        context_buff_ids.insert(ctx_id);
+    }
+
+    for (k, rule_val) in &personal_buffs.rules {
+        if let Ok(id) = k.parse::<u32>() {
+            personal_buff_ids.insert(id);
+            let sb = rule_val.get("sourceBound").and_then(|v| v.as_bool()) == Some(true);
+            let ms = rule_val.get("maxStacks").and_then(|v| v.as_i64()).unwrap_or(1);
+            if sb && ms > 1 {
+                source_bound_stack_ids.insert(id);
+            }
+        }
+        collect_rule_context_ids(
+            rule_val,
+            &mut context_buff_ids,
+            &mut absence_buff_ids,
+            &mut own_absence_buff_ids,
+        );
+    }
+
+    let mut versioned_calcpoints = FxHashSet::default();
+    for prof in personal_buffs.schema_profiles.values() {
+        if let Some(overrides) = prof.get("ruleOverrides").and_then(|v| v.as_object()) {
+            for rule_val in overrides.values() {
+                collect_rule_context_ids(
+                    rule_val,
+                    &mut context_buff_ids,
+                    &mut absence_buff_ids,
+                    &mut own_absence_buff_ids,
+                );
+            }
+        }
+        if let Some(cp_ov) = prof.get("calcpointOverrides").and_then(|v| v.as_object()) {
+            for cp_id in cp_ov.keys() {
+                versioned_calcpoints.insert(cp_id.clone());
+            }
+        }
+    }
+
+    let huanming_cfg = policy
+        .attribution_decisions
+        .as_ref()
+        .and_then(|v| v.get("external"))
+        .and_then(|v| v.get("huanming"));
+    let huanming_regular_id = huanming_cfg
+        .and_then(|v| v.get("regular"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    let huanming_upgraded_id = huanming_cfg
+        .and_then(|v| v.get("upgraded"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    if is_20261225 {
+        let Some(reg_id) = huanming_regular_id else {
+            bail!("missing attributionDecisions.external.huanming.regular");
+        };
+        let Some(upg_id) = huanming_upgraded_id else {
+            bail!("missing attributionDecisions.external.huanming.upgraded");
+        };
+        if !rules_by_id.contains_key(&reg_id) || !rules_by_id.contains_key(&upg_id) {
+            bail!("huanming chain rules missing from 20261225 policy");
+        }
+    }
+
+    Ok(RdpsRuleSet {
+        policy,
+        policy_sha256,
+        rules_by_id,
+        challenge_buff_ids,
+        damage_composition,
+        damage_composition_id: comp_file.id,
+        attack_weights,
+        attack_weights_id: atk_file.id,
+        game_data,
+        kungfu_channels,
+        liupai_by_id,
+        personal_buffs,
+        personal_buff_ids,
+        context_buff_ids,
+        absence_buff_ids,
+        own_absence_buff_ids,
+        source_bound_stack_ids,
+        versioned_calcpoints,
+        registry_selected_ids,
+        huanming_regular_id,
+        huanming_upgraded_id,
+        is_20261225,
+    })
 }
 
 fn collect_rule_context_ids(

@@ -698,7 +698,20 @@ fn json_to_attribute_event(r: &Value) -> AttributeEvent {
     }
 }
 
-fn json_to_buff_event(r: &Value) -> BuffEvent {
+fn json_to_buff_event(r: &Value, is_20261225: bool) -> BuffEvent {
+    let raw_start_timestamp = if is_20261225 {
+        r.get("rawStartTimestamp").and_then(|v| v.as_f64())
+    } else {
+        r.get("rawStartTimestamp")
+            .or_else(|| r.get("startTimestampSeconds"))
+            .and_then(|v| v.as_f64())
+    };
+    let start_ts_changed = r
+        .get("changes")
+        .and_then(|c| c.as_object())
+        .map(|m| m.contains_key("start_ts"))
+        .or_else(|| r.get("startTsChanged").and_then(|v| v.as_bool()));
+
     BuffEvent {
         kind: r
             .get("kind")
@@ -734,10 +747,7 @@ fn json_to_buff_event(r: &Value) -> BuffEvent {
             .and_then(|v| v.as_i64()),
         duration: r.get("duration").and_then(|v| v.as_f64()),
         duration_seconds: r.get("durationSeconds").and_then(|v| v.as_f64()),
-        raw_start_timestamp: r
-            .get("rawStartTimestamp")
-            .or_else(|| r.get("startTimestampSeconds"))
-            .and_then(|v| v.as_f64()),
+        raw_start_timestamp,
         start_timestamp_seconds: r.get("startTimestampSeconds").and_then(|v| v.as_f64()),
         source_actor_hash: r
             .get("sourceActorHash")
@@ -749,6 +759,7 @@ fn json_to_buff_event(r: &Value) -> BuffEvent {
             .unwrap_or(false),
         resource_change_remaining: r.get("resourceChangeRemaining").and_then(|v| v.as_f64()),
         resource_change_success: r.get("resourceChangeSuccess").and_then(|v| v.as_bool()),
+        start_ts_changed,
     }
 }
 
@@ -879,6 +890,8 @@ fn json_to_stat_actors(r: &Value) -> Vec<ActorStatisticRow> {
 struct JsonlMergeCursor {
     rank: u8,
     session_id: String,
+    domain: Arc<DomainContext>,
+    expected_is_20261225: bool,
     dedup_qi: bool,
     last_weak: HashMap<String, bool>,
     previous_ord: Option<u64>,
@@ -894,6 +907,8 @@ impl JsonlMergeCursor {
         rel: &str,
         rank: u8,
         session_id: &str,
+        domain: Arc<DomainContext>,
+        expected_is_20261225: bool,
         dedup_qi: bool,
     ) -> Result<Option<Self>> {
         let Some((stream, _)) = reader.open_stream(rel)? else {
@@ -902,6 +917,8 @@ impl JsonlMergeCursor {
         let mut cursor = Self {
             rank,
             session_id: session_id.to_string(),
+            domain,
+            expected_is_20261225,
             dedup_qi,
             last_weak: HashMap::new(),
             previous_ord: None,
@@ -919,6 +936,8 @@ impl JsonlMergeCursor {
         rels: &[String],
         rank: u8,
         session_id: &str,
+        domain: Arc<DomainContext>,
+        expected_is_20261225: bool,
     ) -> Result<Option<Self>> {
         let mut readers = Vec::new();
         for rel in rels {
@@ -932,6 +951,8 @@ impl JsonlMergeCursor {
         let mut cursor = Self {
             rank,
             session_id: session_id.to_string(),
+            domain,
+            expected_is_20261225,
             dedup_qi: false,
             last_weak: HashMap::new(),
             previous_ord: None,
@@ -1036,6 +1057,12 @@ impl JsonlMergeCursor {
             {
                 bail!("invalid-projection-order: mismatched sessionId");
             }
+            if let Some(gd_val) = row.pointer("/source/gameData") {
+                let row_gd = GameDataIdentity::from_manifest_json(Some(gd_val));
+                if self.domain.is_20261225(&row_gd) != self.expected_is_20261225 {
+                    bail!("invalid-projection-order: mismatched gameData version");
+                }
+            }
             self.previous_ord = Some(ord);
 
             if self.dedup_qi {
@@ -1078,6 +1105,40 @@ pub(crate) fn resolve_game_data_identity(
     GameDataIdentity::LegacyUnversioned
 }
 
+/// Check whether an attribution snapshot is compatible with the battle's game-data version.
+///
+/// Mirrors `resources/modules/domain/rdps-versions.cjs::compatible`:
+/// - For `20261225`: `model == v49.id && policySha256 == v49.sha && is_20261225(source.gameData)`.
+/// - For legacy: `model != v49.id && policySha256 != v49.sha && !is_20261225(source.gameData)`.
+pub fn is_compatible_attribution(
+    domain: &DomainContext,
+    gd: &GameDataIdentity,
+    attr_val: &Value,
+) -> bool {
+    if attr_val.is_null() {
+        return true;
+    }
+    let Some(obj) = attr_val.as_object() else {
+        return false;
+    };
+    let v49 = domain.rdps_20261225();
+    let model = obj.get("model").and_then(|v| v.as_str());
+    let sha = obj.get("policySha256").and_then(|v| v.as_str());
+    let snap_gd = GameDataIdentity::from_manifest_json(
+        obj.get("source").and_then(|s| s.get("gameData")),
+    );
+    let snap_is_20261225 = domain.is_20261225(&snap_gd);
+    if domain.is_20261225(gd) {
+        model == Some(v49.policy.id.as_str())
+            && sha == Some(v49.policy_sha256.as_str())
+            && snap_is_20261225
+    } else {
+        model != Some(v49.policy.id.as_str())
+            && sha != Some(v49.policy_sha256.as_str())
+            && !snap_is_20261225
+    }
+}
+
 struct HistoricalAttributionOutcome {
     meta: Value,
     revisions: HashMap<String, Value>,
@@ -1090,13 +1151,36 @@ fn compute_historical_attribution(
     chosen: &[&LoadedBattle],
     warnings: &mut Vec<RecoveryWarning>,
 ) -> Result<HistoricalAttributionOutcome> {
+    if chosen.is_empty() {
+        return Ok(HistoricalAttributionOutcome {
+            meta: json!({ "status": "not-needed" }),
+            revisions: HashMap::new(),
+        });
+    }
+
+    let manifest_doc = reader.read_json("manifest.json").ok().flatten();
+    let gd_identity = resolve_game_data_identity(&chosen[0].battle, manifest_doc.as_ref());
+    if chosen
+        .iter()
+        .any(|x| resolve_game_data_identity(&x.battle, manifest_doc.as_ref()) != gd_identity)
+    {
+        return Ok(HistoricalAttributionOutcome {
+            meta: json!({ "status": "unavailable", "message": "记录存在游戏数据版本不一致，保留原伤害。" }),
+            revisions: HashMap::new(),
+        });
+    }
+
+    let rs = domain.ruleset_for(&gd_identity);
+    let expected_is_20261225 = domain.is_20261225(&gd_identity);
+
     let mut candidates: Vec<&LoadedBattle> = Vec::new();
     for x in chosen {
-        let sha = x
-            .battle
-            .pointer("/attribution/policySha256")
+        let attr = x.battle.get("attribution");
+        let compatible = attr.is_none_or(|a| is_compatible_attribution(domain, &gd_identity, a));
+        let sha = attr
+            .and_then(|a| a.get("policySha256"))
             .and_then(|v| v.as_str());
-        if sha != Some(domain.policy_sha256.as_str()) {
+        if !compatible || sha != Some(rs.policy_sha256.as_str()) {
             candidates.push(*x);
         }
     }
@@ -1122,9 +1206,11 @@ fn compute_historical_attribution(
             let Some(buff_no) = r.get("buffNo").and_then(|v| v.as_u64()).map(|n| n as u32) else {
                 return Ok(true);
             };
-            let is_personal = domain.personal_buff_ids.contains(&buff_no);
-            let is_shared = domain.rules_by_id.contains_key(&buff_no);
-            if !is_personal && !is_shared {
+            let is_personal = rs.personal_buff_ids.contains(&buff_no);
+            let is_shared = rs.rules_by_id.contains_key(&buff_no);
+            let is_context = rs.context_buff_ids.contains(&buff_no);
+            let is_registry = rs.registry_selected_ids.contains(&buff_no);
+            if !is_personal && !is_shared && !is_context && !is_registry {
                 return Ok(true);
             }
             let Some(start) = r
@@ -1136,7 +1222,7 @@ fn compute_historical_attribution(
             };
             let dur = r.get("durationSeconds").and_then(|v| v.as_f64());
             let valid_dur = dur.is_some_and(|d| d.is_finite() && d > 0.0)
-                || (dur == Some(-1.0) && is_personal);
+                || (dur == Some(-1.0) && (is_personal || is_context));
             if valid_dur {
                 any_observed = true;
                 let end = if dur == Some(-1.0) {
@@ -1218,18 +1304,6 @@ fn compute_historical_attribution(
         });
     }
 
-    let manifest_doc = reader.read_json("manifest.json").ok().flatten();
-    let gd_identity = resolve_game_data_identity(&chosen[0].battle, manifest_doc.as_ref());
-    if chosen
-        .iter()
-        .any(|x| resolve_game_data_identity(&x.battle, manifest_doc.as_ref()) != gd_identity)
-    {
-        return Ok(HistoricalAttributionOutcome {
-            meta: json!({ "status": "unavailable", "message": "记录存在游戏数据版本不一致，保留原伤害。" }),
-            revisions: HashMap::new(),
-        });
-    }
-
     let mut final_stats: HashMap<String, (Value, Option<Value>)> = HashMap::new();
     for x in chosen {
         let mut cand = None;
@@ -1287,13 +1361,26 @@ fn compute_historical_attribution(
             ("damage-events.jsonl", 2u8, false),
             ("encounter-events.jsonl", 3u8, true),
         ] {
-            if let Some(c) =
-                JsonlMergeCursor::open_single(reader, rel, rank, &session_id, dedup)?
-            {
+            if let Some(c) = JsonlMergeCursor::open_single(
+                reader,
+                rel,
+                rank,
+                &session_id,
+                Arc::clone(domain),
+                expected_is_20261225,
+                dedup,
+            )? {
                 cursors.push(c);
             }
         }
-        if let Some(c) = JsonlMergeCursor::open_multi(reader, &stat_rels, 5, &session_id)? {
+        if let Some(c) = JsonlMergeCursor::open_multi(
+            reader,
+            &stat_rels,
+            5,
+            &session_id,
+            Arc::clone(domain),
+            expected_is_20261225,
+        )? {
             cursors.push(c);
         }
 
@@ -1327,8 +1414,8 @@ fn compute_historical_attribution(
                     stream.observe_attribute(&ev);
                 }
                 1 => {
-                    let ev = json_to_buff_event(&row);
-                    stream.observe_buff(&ev, obs_ms);
+                    let ev = json_to_buff_event(&row, expected_is_20261225);
+                    stream.observe_buff_with_ordinal(&ev, obs_ms, Some(ord));
                 }
                 2 => {
                     if let Some(ev) = json_to_damage_event(&row) {
@@ -1369,14 +1456,31 @@ fn compute_historical_attribution(
                                     if snap.status == "estimated" {
                                         let mut snap_val = serde_json::to_value(&snap)?;
                                         if let Some(obj) = snap_val.as_object_mut() {
-                                            if let Some(src) = target_b.battle.get("source") {
-                                                obj.insert("source".to_string(), src.clone());
-                                            } else {
-                                                obj.insert(
-                                                    "source".to_string(),
-                                                    json!({ "sessionId": session_id }),
-                                                );
+                                            let mut src_val = target_b
+                                                .battle
+                                                .get("source")
+                                                .cloned()
+                                                .unwrap_or_else(|| json!({ "sessionId": session_id }));
+                                            if let Some(src_obj) = src_val.as_object_mut() {
+                                                if !src_obj.contains_key("gameData") {
+                                                    match &gd_identity {
+                                                        GameDataIdentity::Manifest(sha) => {
+                                                            src_obj.insert(
+                                                                "gameData".to_string(),
+                                                                json!({ "manifestSha256": sha }),
+                                                            );
+                                                        }
+                                                        GameDataIdentity::ExplicitUnknown => {
+                                                            src_obj.insert(
+                                                                "gameData".to_string(),
+                                                                json!({ "manifestSha256": Value::Null }),
+                                                            );
+                                                        }
+                                                        GameDataIdentity::LegacyUnversioned => {}
+                                                    }
+                                                }
                                             }
+                                            obj.insert("source".to_string(), src_val);
                                             let diff_obj = if snap.difficulty == "challenge" {
                                                 let b_start = target_b
                                                     .battle
@@ -1454,7 +1558,10 @@ fn compute_historical_attribution(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if let Some(res) = results.get(&bid) {
+                if let Some(res) = results
+                    .get(&bid)
+                    .filter(|r| is_compatible_attribution(domain, &gd_identity, r))
+                {
                     let battle_rel = format!("battles/{}/battle.json", item.path_key);
                     let digest = if let Ok(Some(raw)) = reader.read_raw_json_bytes(&battle_rel) {
                         hex::encode(Sha256::digest(strip_utf8_bom(&raw)))
@@ -1591,6 +1698,10 @@ where
         .unwrap_or(t0);
     let rel_ms = |iso: &str| -> Option<i64> { parse_iso_ms(iso).map(|ms| ms.saturating_sub(t0)) };
 
+    let timeline_gd_identity =
+        resolve_game_data_identity(&chosen[0].battle, manifest_check.as_ref());
+    let current_hd = domain.is_20261225(&timeline_gd_identity);
+
     on_progress(2, 10, "正在本地核算团辅与破核归因…");
     let hist = compute_historical_attribution(reader, domain, &chosen, &mut warnings)?;
     let saved_revs = reader.read_json("attribution-revisions.json")?;
@@ -1606,13 +1717,17 @@ where
                     let Some(loaded) = chosen_by_id.get(k.as_str()) else {
                         continue;
                     };
-                    let Some(res_obj) = v
-                        .get("result")
-                        .and_then(|r| r.as_object())
-                        .filter(|m| !m.is_empty())
-                    else {
+                    let Some(res_val) = v.get("result") else {
                         continue;
                     };
+                    let Some(res_obj) = res_val.as_object().filter(|m| !m.is_empty()) else {
+                        continue;
+                    };
+                    let battle_gd =
+                        resolve_game_data_identity(&loaded.battle, manifest_check.as_ref());
+                    if !is_compatible_attribution(domain, &battle_gd, res_val) {
+                        continue;
+                    }
                     if res_obj.get("status").and_then(|s| s.as_str()) != Some("estimated") {
                         continue;
                     }
@@ -1662,9 +1777,6 @@ where
                     if let Some(rev_src) = res_obj.get("source").filter(|s| s.is_object()) {
                         let rev_gd =
                             GameDataIdentity::from_manifest_json(rev_src.get("gameData"));
-                        let battle_gd = GameDataIdentity::from_manifest_json(
-                            loaded.battle.pointer("/source/gameData"),
-                        );
                         if rev_gd != battle_gd {
                             continue;
                         }
@@ -1803,6 +1915,7 @@ where
         };
         let (final_stats, stats_recovery) = select_settled_statistics(b, sealed_cand, obs_sel);
 
+        let battle_gd = resolve_game_data_identity(b, manifest_check.as_ref());
         let rev = merged_revs.get(&bid);
         if let Some(rev_series) = rev
             .and_then(|rv| rv.get("series"))
@@ -1825,9 +1938,12 @@ where
             let snap_rel = format!("battles/{}/snapshots.jsonl", x.path_key);
             if reader.has(&snap_rel) {
                 reader.each_jsonl(&snap_rel, None, &mut warnings, |r, _| {
-                    let Some(a) = r.get("attribution") else {
+                    let Some(a) = r.get("attribution").filter(|a| !a.is_null()) else {
                         return Ok(true);
                     };
+                    if !is_compatible_attribution(domain, &battle_gd, a) {
+                        return Ok(true);
+                    }
                     let t = r
                         .pointer("/statistics/observedAt")
                         .or_else(|| a.get("publishedAt"))
@@ -1897,7 +2013,11 @@ where
         let final_attr = rev
             .and_then(|rv| rv.get("result"))
             .cloned()
-            .or_else(|| b.get("attribution").cloned())
+            .or_else(|| {
+                b.get("attribution")
+                    .filter(|a| !a.is_null() && is_compatible_attribution(domain, &battle_gd, a))
+                    .cloned()
+            })
             .unwrap_or(Value::Null);
 
         let outcome = inspected
@@ -2039,7 +2159,7 @@ where
                 }
             }
             let flags = r.get("damageFlags").and_then(|v| v.as_i64());
-            let hit = json!({
+            let mut hit = json!({
                 "t": t,
                 "s": r.get("sourceActorHash").cloned().unwrap_or(Value::Null),
                 "d": r.get("targetActorHash").cloned().unwrap_or(Value::Null),
@@ -2052,6 +2172,13 @@ where
                 "seq": r.get("sequence").cloned().unwrap_or(Value::Null),
                 "ord": r.get("transportRecordOrdinal").cloned().unwrap_or(Value::Null),
             });
+            if current_hd {
+                if let Some(ck) = r.get("currentKungfu").and_then(|v| v.as_i64()) {
+                    if let Some(obj) = hit.as_object_mut() {
+                        obj.insert("currentKungfu".to_string(), json!(ck));
+                    }
+                }
+            }
             spill.push(f.id, "hits", &hit)?;
             Ok(true)
         })?;
@@ -2097,8 +2224,7 @@ where
 
     on_progress(7, 10, "正在本地计算增益覆盖与活跃区间…");
     let mut last_target: HashMap<String, String> = HashMap::new();
-    let manifest_doc = reader.read_json("manifest.json").ok().flatten();
-    let timeline_gd_identity = resolve_game_data_identity(&chosen[0].battle, manifest_doc.as_ref());
+    let timeline_rs = domain.ruleset_for(&timeline_gd_identity);
     let mut rdps_timeline =
         SimpleRdpsStream::with_game_data_identity(Arc::clone(domain), timeline_gd_identity);
     let mut activity_tracker = ActivityTracker::new(activity_cfg);
@@ -2108,7 +2234,7 @@ where
             activity_tracker.observe(&r);
             let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             let buff_no = r.get("buffNo").and_then(|v| v.as_u64()).map(|n| n as u32);
-            if buff_no.is_some_and(|b| domain.rules_by_id.contains_key(&b))
+            if buff_no.is_some_and(|b| timeline_rs.rules_by_id.contains_key(&b))
                 || kind == "remove_candidate"
                 || kind.contains("clear")
                 || kind.contains("aoi")
@@ -2119,8 +2245,9 @@ where
                     .and_then(|v| v.as_str())
                     .and_then(parse_iso_ms)
                 {
-                    let bev = json_to_buff_event(&r);
-                    rdps_timeline.observe_buff(&bev, obs_ms);
+                    let bev = json_to_buff_event(&r, current_hd);
+                    let ord = extract_ordinal(&r);
+                    rdps_timeline.observe_buff_with_ordinal(&bev, obs_ms, ord);
                 }
             }
             let inst = r
@@ -2148,7 +2275,7 @@ where
             let Some(fi) = find_fight_idx(&fights, &mut hint, t, 60_000) else {
                 return Ok(true);
             };
-            let row = json!({
+            let mut row = json!({
                 "t": t,
                 "k": kind,
                 "i": inst,
@@ -2162,6 +2289,17 @@ where
                 "ord": r.get("transportRecordOrdinal").cloned().unwrap_or(Value::Null),
                 "sk": r.get("skill_id").cloned().unwrap_or(Value::Null),
             });
+            if current_hd {
+                if let Some(n) = r
+                    .get("charge_level")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&n| n > 0)
+                {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("stacks".to_string(), json!(n));
+                    }
+                }
+            }
             spill.push(fights[fi].id, "buffRows", &row)?;
             Ok(true)
         })?;

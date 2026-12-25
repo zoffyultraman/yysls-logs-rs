@@ -10,7 +10,8 @@ mod tests {
         export_filtered_reader_to_package, inspect_reader_battles, parse_identity_context,
     };
     use crate::preparser::{
-        ActivityLeadInsConfig, build_parsed_package_from_reader, resolve_game_data_identity,
+        ActivityLeadInsConfig, build_parsed_package_from_reader, is_compatible_attribution,
+        resolve_game_data_identity,
     };
     use crate::session_store::{
         IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, normalize_windows_path,
@@ -1071,6 +1072,770 @@ mod tests {
             .find(|a| a["id"].as_str() == Some(healer))
             .unwrap();
         assert!(healer_row["externalGiven"].as_f64().unwrap() > 0.0);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn is_compatible_attribution_enforces_v49_and_legacy_separation() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = DomainContext::load(&res_dir).unwrap();
+        let hd_20261225 = "fd03a960ec1d04795e420cb9f11eb40c6d3bd5d673409edac2821660de43c78d";
+        let hd_legacy = "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2";
+        let gd_v49 = GameDataIdentity::Manifest(hd_20261225.to_string());
+        let gd_legacy = GameDataIdentity::Manifest(hd_legacy.to_string());
+        let gd_unversioned = GameDataIdentity::LegacyUnversioned;
+
+        let v49_rs = domain.rdps_20261225();
+        let v49_attr = json!({
+            "status": "estimated",
+            "model": v49_rs.policy.id.as_str(),
+            "policySha256": v49_rs.policy_sha256.as_str(),
+            "source": {
+                "sessionId": "s1",
+                "gameData": { "manifestSha256": hd_20261225 }
+            }
+        });
+        let v48_attr = json!({
+            "status": "estimated",
+            "model": domain.policy.id.as_str(),
+            "policySha256": domain.policy_sha256.as_str(),
+            "source": {
+                "sessionId": "s1",
+                "gameData": { "manifestSha256": hd_legacy }
+            }
+        });
+        let v49_wrong_source = json!({
+            "status": "estimated",
+            "model": v49_rs.policy.id.as_str(),
+            "policySha256": v49_rs.policy_sha256.as_str(),
+            "source": {
+                "sessionId": "s1",
+                "gameData": { "manifestSha256": hd_legacy }
+            }
+        });
+        let v48_on_20261225_source = json!({
+            "status": "estimated",
+            "model": domain.policy.id.as_str(),
+            "policySha256": domain.policy_sha256.as_str(),
+            "source": {
+                "sessionId": "s1",
+                "gameData": { "manifestSha256": hd_20261225 }
+            }
+        });
+
+        assert!(is_compatible_attribution(&domain, &gd_v49, &Value::Null));
+        assert!(is_compatible_attribution(&domain, &gd_legacy, &Value::Null));
+
+        assert!(is_compatible_attribution(&domain, &gd_v49, &v49_attr));
+        assert!(!is_compatible_attribution(&domain, &gd_v49, &v48_attr));
+        assert!(!is_compatible_attribution(&domain, &gd_v49, &v49_wrong_source));
+        assert!(!is_compatible_attribution(&domain, &gd_v49, &v48_on_20261225_source));
+
+        assert!(is_compatible_attribution(&domain, &gd_legacy, &v48_attr));
+        assert!(is_compatible_attribution(&domain, &gd_unversioned, &v48_attr));
+        assert!(!is_compatible_attribution(&domain, &gd_legacy, &v49_attr));
+        assert!(!is_compatible_attribution(&domain, &gd_unversioned, &v49_attr));
+        assert!(!is_compatible_attribution(&domain, &gd_legacy, &v49_wrong_source));
+        assert!(!is_compatible_attribution(&domain, &gd_legacy, &v48_on_20261225_source));
+    }
+
+    #[test]
+    fn preparser_routes_20261225_to_v49_rejects_v48_and_emits_hd_fields() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let act_cfg = ActivityLeadInsConfig::load(&res_dir).unwrap();
+
+        let hd_20261225 = "fd03a960ec1d04795e420cb9f11eb40c6d3bd5d673409edac2821660de43c78d";
+        let hd_legacy = "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2";
+        let sid = "sess-20261225-v49";
+        let space = "dddd000000000011";
+        let dps = "aaaa000000000011";
+        let healer = "bbbb000000000012";
+        let boss = "cccc000000000019";
+        let f1_start = "2026-12-25T10:00:00.000Z";
+        let f1_end = "2026-12-25T10:00:12.000Z";
+
+        let source_v49 = json!({
+            "sessionId": sid,
+            "mode": "live",
+            "gameData": { "manifestSha256": hd_20261225 }
+        });
+        let identity_ctx = json!({
+            "spaceHash": space,
+            "dungeonSid": 278,
+            "dungeonGameId": 620,
+            "preset": 10487,
+            "npcs": [{
+                "actorHash": boss,
+                "entityClass": "Npc",
+                "npcTemplateNo": 24800015,
+                "customValueId": Value::Null,
+                "serialId": 6,
+                "dungeonSerialId": 6
+            }]
+        });
+        let stale_v48_attr = json!({
+            "status": "estimated",
+            "model": domain.policy.id.as_str(),
+            "policySha256": domain.policy_sha256.as_str(),
+            "source": {
+                "sessionId": sid,
+                "mode": "live",
+                "gameData": { "manifestSha256": hd_legacy }
+            },
+            "npcNo": 155,
+            "encounterAnchor": f1_start,
+            "throughObservedAt": f1_end,
+            "actors": [
+                { "id": dps, "damage": 10000.0, "externalGain": 0.0, "externalGiven": 0.0 },
+                { "id": healer, "damage": 0.0, "externalGain": 0.0, "externalGiven": 0.0 }
+            ],
+            "mechanics": [],
+            "transfers": []
+        });
+
+        // Case A: Full 20261225 capture with stale v48 attribution + v48 saved revision + v48 snapshot
+        // -> preparser rejects v48, replays with v49 (crediting v49-only 迷津 21000281),
+        //    and emits `currentKungfu` on `hits` & `stacks` on `buffRows`.
+        let work = temp_test_dir("preparse_20261225");
+        let capture = work.join("capture_v49");
+        fs::create_dir_all(capture.join("battles/001")).unwrap();
+
+        let battle_json = json!({
+            "schemaVersion": 1,
+            "id": "b-v49",
+            "status": "completed",
+            "source": source_v49,
+            "clock": {
+                "startObservedAt": f1_start,
+                "endObservedAt": f1_end,
+                "spaceHash": space,
+                "npcNo": 155,
+                "timingBasis": "server-boss-battle-state",
+                "identityContext": identity_ctx
+            },
+            "statistics": {
+                "observedAt": f1_end,
+                "npcNo": 155,
+                "timeCostSeconds": 12.0,
+                "actors": [
+                    { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                    { "idHash": healer, "damage": 0.0, "heal": 5000.0, "absorbDmg": 0.0, "dead": 0 }
+                ]
+            },
+            "attribution": stale_v48_attr
+        });
+        let battle_bytes = serde_json::to_vec(&battle_json).unwrap();
+        let battle_sha = hex::encode(Sha256::digest(&battle_bytes));
+        fs::write(capture.join("battles/001/battle.json"), &battle_bytes).unwrap();
+
+        atomic_write_json(
+            &capture.join("attribution-revisions.json"),
+            &json!({
+                "schemaVersion": 1,
+                "revisions": {
+                    "b-v49": {
+                        "kind": "saved-decoded-record-replay",
+                        "battleObjectSha256": battle_sha,
+                        "result": stale_v48_attr,
+                        "series": [{
+                            "observedAt": f1_end,
+                            "status": "estimated",
+                            "model": domain.policy.id.as_str(),
+                            "policySha256": domain.policy_sha256.as_str(),
+                            "actors": stale_v48_attr["actors"]
+                        }]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let mut lw = LedgerWriter::new();
+        lw.append_json(
+            &capture.join("battles/index.jsonl"),
+            &json!({ "id": "b-v49", "path": "001", "startObservedAt": f1_start }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("battles/001/snapshots.jsonl"),
+            &json!({
+                "statistics": { "observedAt": f1_end },
+                "attribution": stale_v48_attr
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("battles/001/statistics.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": f1_end,
+                "transportRecordOrdinal": 50,
+                "npcNo": 155,
+                "timeCostSeconds": 12.0,
+                "actors": [
+                    { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                    { "idHash": healer, "damage": 0.0, "heal": 5000.0, "absorbDmg": 0.0, "dead": 0 }
+                ]
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": f1_start,
+                "transportRecordOrdinal": 1,
+                "kind": "boss-battle-state",
+                "active": true, "initial": false, "previousActive": false, "stateChanged": true,
+                "spaceHash": space,
+                "identityContext": identity_ctx
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": f1_end,
+                "transportRecordOrdinal": 51,
+                "kind": "boss-battle-state",
+                "active": false, "initial": false, "previousActive": true, "stateChanged": true,
+                "spaceHash": space
+            }),
+        )
+        .unwrap();
+        // v49-only debuff 迷津 (21000281) on boss with charge_level=2 + sameClock duration patch
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": "2026-12-25T10:00:01.000Z",
+                "transportRecordOrdinal": 10,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": boss,
+                "sourceActorHash": healer,
+                "buffInstanceHash": "inst-mijin",
+                "buffNo": 21000281,
+                "level": 1,
+                "charge_level": 2,
+                "duration": 150.0,
+                "durationSeconds": 15.0,
+                "rawStartTimestamp": 1000.0,
+                "startTimestampSeconds": 1576080100.0,
+                "changes": { "start_ts": 1000.0, "duration": 150.0 }
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": "2026-12-25T10:00:02.000Z",
+                "transportRecordOrdinal": 12,
+                "kind": "field_patch",
+                "bag": "ac_buffs",
+                "targetActorHash": boss,
+                "sourceActorHash": healer,
+                "buffInstanceHash": "inst-mijin",
+                "buffNo": 21000281,
+                "level": 1,
+                "charge_level": 2,
+                "duration": 180.0,
+                "durationSeconds": 18.0,
+                "rawStartTimestamp": 1000.0,
+                "startTimestampSeconds": 1576080100.0,
+                "changes": { "duration": 180.0 }
+            }),
+        )
+        .unwrap();
+        // Non-positive charge_level=0 must NOT emit `stacks` on buffRows
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": "2026-12-25T10:00:03.000Z",
+                "transportRecordOrdinal": 14,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": dps,
+                "buffInstanceHash": "inst-ctx-zero",
+                "buffNo": 10280211,
+                "level": 1,
+                "charge_level": 0,
+                "duration": 100.0,
+                "durationSeconds": 10.0,
+                "rawStartTimestamp": 1020.0,
+                "startTimestampSeconds": 1576080102.0,
+                "changes": { "start_ts": 1020.0 }
+            }),
+        )
+        .unwrap();
+        // Normal-damage hit (`rawCalcpointId: 2037101`) carrying `currentKungfu: 20802` (苍江忽渺)
+        lw.append_json(
+            &capture.join("damage-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": "2026-12-25T10:00:04.000Z",
+                "transportRecordOrdinal": 20,
+                "sourceActorHash": dps,
+                "targetActorHash": boss,
+                "amount": 10000.0,
+                "hurt": 10000.0,
+                "damageFlags": 0,
+                "rawSkillId": 20101001,
+                "rawCalcpointId": 2037101,
+                "currentKungfu": 20802,
+                "sequence": 1
+            }),
+        )
+        .unwrap();
+        lw.close().unwrap();
+
+        let reader = SourceReader::open(&capture, true, limits.clone()).unwrap();
+        let parsed_pkg = work.join("v49.parsed.yylogs");
+        let built = build_parsed_package_from_reader(
+            &reader,
+            &parsed_pkg,
+            &domain,
+            &act_cfg,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(built.selected_fights, 1);
+
+        let pidx = open_package_index(&parsed_pkg, &limits).unwrap();
+        let meta: Value = serde_json::from_slice(
+            &pidx
+                .read_member_bytes(PARSED_META_FILE, true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["historicalAttribution"]["status"], "recovered");
+        assert_eq!(meta["fights"][0]["name"], "骰子兄弟（普通模式）");
+
+        let fight_text = String::from_utf8(
+            pidx.read_member_bytes("parsed/fights/1.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let lines: Vec<Value> = fight_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let head = &lines[0]["fight"];
+        assert_eq!(head["finalAttribution"]["status"], "estimated");
+        assert_eq!(
+            head["finalAttribution"]["model"],
+            "yysls-cn-simple-rdps-20261225-v49"
+        );
+        assert_eq!(
+            head["finalAttribution"]["policySha256"].as_str(),
+            Some(domain.rdps_20261225().policy_sha256.as_str())
+        );
+        let healer_row = head["finalAttribution"]["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"].as_str() == Some(healer))
+            .unwrap();
+        assert!(
+            healer_row["externalGiven"].as_f64().unwrap() > 0.0,
+            "expected v49 迷津 21000281 credit to healer, got {healer_row:?}"
+        );
+
+        let rdps_intervals = head["rdpsBuffIntervals"].as_array().unwrap();
+        assert!(
+            rdps_intervals.iter().any(|iv| iv["buffNo"] == 21000281),
+            "expected v49 shared rule 迷津 (21000281) in rdpsBuffIntervals, got {rdps_intervals:?}"
+        );
+        assert!(
+            !rdps_intervals.iter().any(|iv| iv["buffNo"] == 10280211),
+            "context-only buff 覆泽 (10280211) must not pollute rdpsBuffIntervals, got {rdps_intervals:?}"
+        );
+
+        let hits_sec = lines.iter().find(|l| l["section"] == "hits").unwrap();
+        assert_eq!(hits_sec["items"][0]["currentKungfu"], 20802);
+
+        let buff_sec = lines.iter().find(|l| l["section"] == "buffRows").unwrap();
+        let buff_items = buff_sec["items"].as_array().unwrap();
+        let mijin_row = buff_items
+            .iter()
+            .find(|r| r["n"] == 21000281 && r["k"] == "apply_candidate")
+            .unwrap();
+        assert_eq!(mijin_row["stacks"], 2);
+        let zero_stack_row = buff_items.iter().find(|r| r["n"] == 10280211).unwrap();
+        assert!(
+            zero_stack_row.get("stacks").is_none(),
+            "charge_level=0 must not emit stacks, got {zero_stack_row:?}"
+        );
+
+        // Case B: Without buff-events (no historical replay), incompatible v48 saved attribution,
+        // saved revision, and snapshots MUST ALL be rejected (finalAttribution == null, no attributionSeries).
+        let cap_reject = work.join("capture_v49_reject_v48");
+        fs::create_dir_all(cap_reject.join("battles/001")).unwrap();
+        fs::write(cap_reject.join("battles/001/battle.json"), &battle_bytes).unwrap();
+        fs::copy(
+            capture.join("attribution-revisions.json"),
+            cap_reject.join("attribution-revisions.json"),
+        )
+        .unwrap();
+        fs::copy(
+            capture.join("battles/index.jsonl"),
+            cap_reject.join("battles/index.jsonl"),
+        )
+        .unwrap();
+        fs::copy(
+            capture.join("battles/001/snapshots.jsonl"),
+            cap_reject.join("battles/001/snapshots.jsonl"),
+        )
+        .unwrap();
+        fs::copy(
+            capture.join("battles/001/statistics.jsonl"),
+            cap_reject.join("battles/001/statistics.jsonl"),
+        )
+        .unwrap();
+
+        let reject_reader = SourceReader::open(&cap_reject, true, limits.clone()).unwrap();
+        let reject_pkg = work.join("v49_reject.parsed.yylogs");
+        build_parsed_package_from_reader(
+            &reject_reader,
+            &reject_pkg,
+            &domain,
+            &act_cfg,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let ridx = open_package_index(&reject_pkg, &limits).unwrap();
+        let rtext = String::from_utf8(
+            ridx.read_member_bytes("parsed/fights/1.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let rlines: Vec<Value> = rtext
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            rlines[0]["fight"]["finalAttribution"].is_null(),
+            "incompatible v48 fallback must be rejected, got {:?}",
+            rlines[0]["fight"]["finalAttribution"]
+        );
+        assert!(
+            !rlines.iter().any(|l| l["section"] == "attributionSeries"),
+            "incompatible v48 snapshot series must be skipped"
+        );
+
+        // Case C: Sidecar row with mismatched source.gameData version aborts ordinal replay
+        let cap_mixed = work.join("capture_v49_mixed_gd");
+        fs::create_dir_all(cap_mixed.join("battles/001")).unwrap();
+        fs::write(cap_mixed.join("battles/001/battle.json"), &battle_bytes).unwrap();
+        fs::copy(
+            capture.join("battles/index.jsonl"),
+            cap_mixed.join("battles/index.jsonl"),
+        )
+        .unwrap();
+        fs::copy(
+            capture.join("battles/001/statistics.jsonl"),
+            cap_mixed.join("battles/001/statistics.jsonl"),
+        )
+        .unwrap();
+        fs::copy(
+            capture.join("encounter-events.jsonl"),
+            cap_mixed.join("encounter-events.jsonl"),
+        )
+        .unwrap();
+        fs::copy(
+            capture.join("damage-events.jsonl"),
+            cap_mixed.join("damage-events.jsonl"),
+        )
+        .unwrap();
+        let mut lw_mix = LedgerWriter::new();
+        lw_mix
+            .append_json(
+                &cap_mixed.join("buff-events.jsonl"),
+                &json!({
+                    "source": {
+                        "sessionId": sid,
+                        "mode": "live",
+                        "gameData": { "manifestSha256": hd_legacy }
+                    },
+                    "observedAt": "2026-12-25T10:00:01.000Z",
+                    "transportRecordOrdinal": 10,
+                    "kind": "apply_candidate",
+                    "bag": "ac_buffs",
+                    "targetActorHash": boss,
+                    "sourceActorHash": healer,
+                    "buffInstanceHash": "inst-mijin-bad",
+                    "buffNo": 21000281,
+                    "level": 1,
+                    "durationSeconds": 15.0,
+                    "rawStartTimestamp": 1000.0
+                }),
+            )
+            .unwrap();
+        lw_mix.close().unwrap();
+
+        let mix_reader = SourceReader::open(&cap_mixed, true, limits.clone()).unwrap();
+        let mix_pkg = work.join("v49_mixed.parsed.yylogs");
+        build_parsed_package_from_reader(
+            &mix_reader,
+            &mix_pkg,
+            &domain,
+            &act_cfg,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let midx = open_package_index(&mix_pkg, &limits).unwrap();
+        let mmeta: Value = serde_json::from_slice(
+            &midx
+                .read_member_bytes(PARSED_META_FILE, true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mmeta["historicalAttribution"]["status"], "unavailable");
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn preparser_keeps_legacy_34ee586c_battles_on_v48_without_hd_fields() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let act_cfg = ActivityLeadInsConfig::load(&res_dir).unwrap();
+
+        let hd_legacy = "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2";
+        let hd_20261225 = "fd03a960ec1d04795e420cb9f11eb40c6d3bd5d673409edac2821660de43c78d";
+        let sid = "sess-legacy-34ee586c";
+        let space = "dddd000000000021";
+        let dps = "aaaa000000000021";
+        let healer = "bbbb000000000022";
+        let boss = "cccc000000000029";
+        let f1_start = "2026-12-20T08:00:00.000Z";
+        let f1_end = "2026-12-20T08:00:12.000Z";
+
+        let source_legacy = json!({
+            "sessionId": sid,
+            "mode": "live",
+            "gameData": { "manifestSha256": hd_legacy }
+        });
+        let identity_ctx = json!({
+            "spaceHash": space,
+            "dungeonSid": 250,
+            "dungeonGameId": 572,
+            "preset": 10487,
+            "npcs": [{
+                "actorHash": boss,
+                "entityClass": "Npc",
+                "npcTemplateNo": 22800004,
+                "customValueId": 228000042,
+                "serialId": 2,
+                "dungeonSerialId": 2
+            }]
+        });
+        let v49_rs = domain.rdps_20261225();
+        let incompatible_v49_attr = json!({
+            "status": "estimated",
+            "model": v49_rs.policy.id.as_str(),
+            "policySha256": v49_rs.policy_sha256.as_str(),
+            "source": {
+                "sessionId": sid,
+                "mode": "live",
+                "gameData": { "manifestSha256": hd_20261225 }
+            },
+            "npcNo": 149,
+            "encounterAnchor": f1_start,
+            "throughObservedAt": f1_end,
+            "actors": [
+                { "id": dps, "damage": 10000.0, "externalGain": 0.0, "externalGiven": 0.0 },
+                { "id": healer, "damage": 0.0, "externalGain": 0.0, "externalGiven": 0.0 }
+            ],
+            "mechanics": [],
+            "transfers": []
+        });
+
+        let work = temp_test_dir("preparse_legacy_34ee586c");
+        let capture = work.join("capture_legacy");
+        fs::create_dir_all(capture.join("battles/001")).unwrap();
+
+        atomic_write_json(
+            &capture.join("battles/001/battle.json"),
+            &json!({
+                "schemaVersion": 1,
+                "id": "b-legacy",
+                "status": "completed",
+                "source": source_legacy,
+                "clock": {
+                    "startObservedAt": f1_start,
+                    "endObservedAt": f1_end,
+                    "spaceHash": space,
+                    "npcNo": 149,
+                    "timingBasis": "server-boss-battle-state",
+                    "identityContext": identity_ctx
+                },
+                "statistics": {
+                    "observedAt": f1_end,
+                    "npcNo": 149,
+                    "timeCostSeconds": 12.0,
+                    "actors": [
+                        { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                        { "idHash": healer, "damage": 0.0, "heal": 5000.0, "absorbDmg": 0.0, "dead": 0 }
+                    ]
+                },
+                "attribution": incompatible_v49_attr
+            }),
+        )
+        .unwrap();
+
+        let mut lw = LedgerWriter::new();
+        lw.append_json(
+            &capture.join("battles/index.jsonl"),
+            &json!({ "id": "b-legacy", "path": "001", "startObservedAt": f1_start }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("battles/001/statistics.jsonl"),
+            &json!({
+                "source": source_legacy,
+                "observedAt": f1_end,
+                "transportRecordOrdinal": 50,
+                "npcNo": 149,
+                "timeCostSeconds": 12.0,
+                "actors": [
+                    { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                    { "idHash": healer, "damage": 0.0, "heal": 5000.0, "absorbDmg": 0.0, "dead": 0 }
+                ]
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_legacy,
+                "observedAt": f1_start,
+                "transportRecordOrdinal": 1,
+                "kind": "boss-battle-state",
+                "active": true, "initial": false, "previousActive": false, "stateChanged": true,
+                "spaceHash": space,
+                "identityContext": identity_ctx
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_legacy,
+                "observedAt": f1_end,
+                "transportRecordOrdinal": 51,
+                "kind": "boss-battle-state",
+                "active": false, "initial": false, "previousActive": true, "stateChanged": true,
+                "spaceHash": space
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": source_legacy,
+                "observedAt": "2026-12-20T08:00:01.000Z",
+                "transportRecordOrdinal": 10,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": healer,
+                "buffInstanceHash": "inst-lin",
+                "buffNo": 1058032,
+                "level": 1,
+                "charge_level": 3,
+                "durationSeconds": 15.0,
+                "startTimestampSeconds": 100.0
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("damage-events.jsonl"),
+            &json!({
+                "source": source_legacy,
+                "observedAt": "2026-12-20T08:00:04.000Z",
+                "transportRecordOrdinal": 20,
+                "sourceActorHash": dps,
+                "targetActorHash": boss,
+                "amount": 10000.0,
+                "hurt": 10000.0,
+                "damageFlags": 0,
+                "rawSkillId": 20101001,
+                "rawCalcpointId": null,
+                "currentKungfu": 20802,
+                "sequence": 1
+            }),
+        )
+        .unwrap();
+        lw.close().unwrap();
+
+        let reader = SourceReader::open(&capture, true, limits.clone()).unwrap();
+        let parsed_pkg = work.join("legacy.parsed.yylogs");
+        build_parsed_package_from_reader(
+            &reader,
+            &parsed_pkg,
+            &domain,
+            &act_cfg,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        let pidx = open_package_index(&parsed_pkg, &limits).unwrap();
+        let fight_text = String::from_utf8(
+            pidx.read_member_bytes("parsed/fights/1.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let lines: Vec<Value> = fight_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let head = &lines[0]["fight"];
+        assert_eq!(head["finalAttribution"]["status"], "estimated");
+        assert_eq!(
+            head["finalAttribution"]["model"],
+            "yysls-cn-simple-rdps-20261108-v48"
+        );
+        assert_eq!(
+            head["finalAttribution"]["policySha256"].as_str(),
+            Some(domain.policy_sha256.as_str())
+        );
+        let healer_row = head["finalAttribution"]["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"].as_str() == Some(healer))
+            .unwrap();
+        assert!(healer_row["externalGiven"].as_f64().unwrap() > 0.0);
+
+        let hits_sec = lines.iter().find(|l| l["section"] == "hits").unwrap();
+        assert!(
+            hits_sec["items"][0].get("currentKungfu").is_none(),
+            "legacy fight must not emit currentKungfu on hits"
+        );
+
+        let buff_sec = lines.iter().find(|l| l["section"] == "buffRows").unwrap();
+        assert!(
+            buff_sec["items"][0].get("stacks").is_none(),
+            "legacy fight must not emit stacks on buffRows"
+        );
 
         let _ = fs::remove_dir_all(&work);
     }

@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"cn-hd-20261225","legacyWithoutMarker":"preserve-existing-policy","versionedRuleIds":["10245461"],"profiles":{"fd03a960ec1d04795e420cb9f11eb40c6d3bd5d673409edac2821660de43c78d":{"id":"cn-hd-20261225","ruleOverrides":{"10245461":{"defensePerStack":0.1}}}}}
