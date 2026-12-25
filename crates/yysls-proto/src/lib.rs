@@ -2877,7 +2877,7 @@ mod tests {
 
         let mut rules = FxHashMap::default();
         rules.insert(1870156u32, -2i64);
-        let mut worker = ProtoDecoderWorker::new(schema, dict, rules);
+        let mut worker = ProtoDecoderWorker::new(schema, dict.clone(), rules);
 
         let mut create_p = DynamicMessage::new(create_desc);
         set_f(&mut create_p, "name", Value::Bytes(b"Avatar".to_vec().into()));

@@ -1126,11 +1126,11 @@ impl OverlayCanvasView {
                         // before switching into WS_EX_LAYERED | WS_EX_TRANSPARENT Combat Mode!
                         hud_pill_scaled("进入战斗态 (Alt+L)", true, hud, s)
                             .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                window.blur();
+                                window.blur(cx);
                                 cx.stop_propagation();
                             })
                             .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                                window.blur();
+                                window.blur(cx);
                                 cx.stop_propagation();
                                 let _ = tx_lock.send_blocking(AppCommand::ToggleLock);
                             }),
@@ -3378,7 +3378,7 @@ impl Render for OverlayCanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_blur {
             self.pending_blur = false;
-            window.blur();
+            window.blur(cx);
         }
         let locked = self.locked;
         let font = self.theme.font_family.clone();

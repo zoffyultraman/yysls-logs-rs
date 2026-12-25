@@ -830,8 +830,8 @@ fn main() {
                                     if locked {
                                         if let Some(wh) = *canvas_window_cell.borrow() {
                                             cx.update(|cx| {
-                                                let _ = cx.update_window(wh, |_, window, _| {
-                                                    window.blur();
+                                                let _ = cx.update_window(wh, |_, window, cx| {
+                                                    window.blur(cx);
                                                 });
                                             });
                                         }
