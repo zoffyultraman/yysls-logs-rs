@@ -6,16 +6,20 @@ pub mod yylogs_pack;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle_selection::{export_filtered_reader_to_package, inspect_reader_battles};
+    use crate::battle_selection::{
+        export_filtered_reader_to_package, inspect_reader_battles, parse_identity_context,
+    };
     use crate::preparser::{
         ActivityLeadInsConfig, build_parsed_package_from_reader, resolve_game_data_identity,
     };
     use crate::session_store::{
         IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, normalize_windows_path,
+        scan_sessions,
     };
     use crate::yylogs_pack::{
         PARSED_META_FILE, PARSED_MODE, SourceReader, UploadFormatLimits, YylogsPackageBuilder,
-        create_upload_package, open_package_index, scan_jsonl_reader,
+        assert_upload_eligible_manifest, create_upload_package, open_package_index,
+        scan_jsonl_reader,
     };
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -655,5 +659,419 @@ mod tests {
             resolve_game_data_identity(&legacy_battle, Some(&other_session_manifest)),
             GameDataIdentity::LegacyUnversioned
         );
+    }
+
+    #[test]
+    fn assert_upload_eligible_manifest_blocks_local_runtime_across_all_packers_and_scan_sessions() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let act_cfg = ActivityLeadInsConfig::load(&res_dir).unwrap();
+
+        // Direct unit assertions on assert_upload_eligible_manifest
+        assert!(assert_upload_eligible_manifest(None).is_ok());
+        assert!(
+            assert_upload_eligible_manifest(Some(&json!({
+                "schemaSource": "builtin",
+                "uploadEligible": true
+            })))
+            .is_ok()
+        );
+        assert!(
+            assert_upload_eligible_manifest(Some(&json!({
+                "schemaSource": "remote-signed",
+                "uploadEligible": true,
+                "propertySchemaProfile": { "source": "remote-signed" }
+            })))
+            .is_ok()
+        );
+        assert!(
+            assert_upload_eligible_manifest(Some(&json!({
+                "schemaSource": "local-runtime-schema"
+            })))
+            .is_err()
+        );
+        assert!(
+            assert_upload_eligible_manifest(Some(&json!({
+                "propertySchemaProfile": { "source": "local-runtime-schema" }
+            })))
+            .is_err()
+        );
+        assert!(
+            assert_upload_eligible_manifest(Some(&json!({
+                "uploadEligible": false
+            })))
+            .is_err()
+        );
+
+        let work = temp_test_dir("local_only_block");
+        let roots_dir = work.join("roots");
+        let local_capture = roots_dir.join("sess-local").join("capture");
+        let builtin_capture = roots_dir.join("sess-builtin").join("capture");
+        build_synthetic_capture(&local_capture);
+        build_synthetic_capture(&builtin_capture);
+
+        atomic_write_json(
+            &local_capture.join("manifest.json"),
+            &json!({
+                "schemaVersion": 1,
+                "sessionId": "sess-test-001",
+                "mode": "live",
+                "schemaPreset": 10612,
+                "schemaSource": "local-runtime-schema",
+                "uploadEligible": false,
+                "propertySchemaProfile": {
+                    "id": "runtime-10612",
+                    "count": 10612,
+                    "source": "local-runtime-schema"
+                }
+            }),
+        )
+        .unwrap();
+        atomic_write_json(
+            &builtin_capture.join("manifest.json"),
+            &json!({
+                "schemaVersion": 1,
+                "sessionId": "sess-test-001",
+                "mode": "live",
+                "schemaPreset": 10487,
+                "schemaSource": "builtin",
+                "uploadEligible": true,
+                "propertySchemaProfile": {
+                    "id": "schema-10487",
+                    "count": 10487,
+                    "source": "builtin"
+                }
+            }),
+        )
+        .unwrap();
+
+        // scan_sessions reads local_only_schema accurately from capture/manifest.json
+        let discovered = scan_sessions(&[roots_dir]);
+        let local_sess = discovered.iter().find(|s| s.name == "sess-local").unwrap();
+        let builtin_sess = discovered.iter().find(|s| s.name == "sess-builtin").unwrap();
+        assert!(local_sess.local_only_schema);
+        assert!(!builtin_sess.local_only_schema);
+
+        // 1. create_upload_package blocks local-runtime-schema
+        let raw_out = work.join("blocked_raw.yylogs");
+        assert!(
+            create_upload_package(&local_capture, &raw_out, true, limits.clone(), |_, _, _| {})
+                .is_err()
+        );
+        assert!(!raw_out.exists());
+
+        // 2. export_filtered_reader_to_package blocks local-runtime-schema
+        let reader = SourceReader::open(&local_capture, true, limits.clone()).unwrap();
+        let filt_out = work.join("blocked_filt.yylogs");
+        assert!(
+            export_filtered_reader_to_package(&reader, &filt_out, &domain, None, |_, _, _| {})
+                .is_err()
+        );
+        assert!(!filt_out.exists());
+
+        // 3. build_parsed_package_from_reader blocks local-runtime-schema
+        let parsed_out = work.join("blocked_parsed.parsed.yylogs");
+        assert!(
+            build_parsed_package_from_reader(
+                &reader,
+                &parsed_out,
+                &domain,
+                &act_cfg,
+                None,
+                |_, _, _| {},
+            )
+            .is_err()
+        );
+        assert!(!parsed_out.exists());
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn remote_signed_admitted_preset_resolves_boss_rdps_and_settlement_recovery() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let act_cfg = ActivityLeadInsConfig::load(&res_dir).unwrap();
+
+        let future_preset = 10612usize;
+        let new_gd_sha = "f".repeat(64);
+        assert!(!domain.is_preset_validated(future_preset));
+        assert!(!domain.is_verified_preset_for_game_data(&new_gd_sha, future_preset));
+
+        let proof_json = json!({
+            "payload": "{\"format\":1,\"schema\":{\"count\":10612}}",
+            "signature": "c2lnbmF0dXJl"
+        });
+        let space = "dddd000000000001";
+        let dps = "aaaa000000000001";
+        let healer = "bbbb000000000002";
+        let boss = "cccc000000000009";
+        let sid = "sess-remote-10612";
+        let f1_start = "2026-12-23T08:00:00.000Z";
+        let f1_end = "2026-12-23T08:00:12.000Z";
+
+        // Verify parse_identity_context deserializes decoderProof cleanly
+        let identity_ctx_json = json!({
+            "spaceHash": space,
+            "dungeonSid": 250,
+            "dungeonGameId": 572,
+            "preset": future_preset,
+            "decoderProof": proof_json,
+            "npcs": [{
+                "actorHash": boss,
+                "entityClass": "Npc",
+                "npcTemplateNo": 22800004,
+                "customValueId": 228000042,
+                "serialId": 2,
+                "dungeonSerialId": 2
+            }]
+        });
+        let parsed_ctx = parse_identity_context(&identity_ctx_json).unwrap();
+        assert_eq!(parsed_ctx.preset, future_preset);
+        assert_eq!(
+            parsed_ctx.decoder_proof,
+            Some(yysls_proto::DecoderProof {
+                payload: "{\"format\":1,\"schema\":{\"count\":10612}}".to_string(),
+                signature: "c2lnbmF0dXJl".to_string(),
+            })
+        );
+
+        let work = temp_test_dir("remote_signed_preparse");
+        let capture = work.join("capture");
+        fs::create_dir_all(capture.join("battles/001")).unwrap();
+
+        let source_obj = json!({
+            "sessionId": sid,
+            "mode": "live",
+            "gameData": { "manifestSha256": new_gd_sha }
+        });
+
+        atomic_write_json(
+            &capture.join("manifest.json"),
+            &json!({
+                "schemaVersion": 1,
+                "sessionId": sid,
+                "mode": "live",
+                "clientBuildSha256": "c".repeat(64),
+                "gameData": { "manifestSha256": new_gd_sha },
+                "schemaPreset": future_preset,
+                "schemaSource": "remote-signed",
+                "uploadEligible": true,
+                "propertySchemaProfile": {
+                    "id": "schema-10612",
+                    "count": future_preset,
+                    "sha256": "d".repeat(64),
+                    "source": "remote-signed",
+                    "decoderProof": proof_json
+                }
+            }),
+        )
+        .unwrap();
+
+        let mut lw = LedgerWriter::new();
+        lw.append_json(
+            &capture.join("battles/index.jsonl"),
+            &json!({ "id": "b1", "path": "001", "startObservedAt": f1_start }),
+        )
+        .unwrap();
+
+        // battle.json has timeCostSeconds == 0.0 so observed_settlement_candidate must recover 12.5s
+        atomic_write_json(
+            &capture.join("battles/001/battle.json"),
+            &json!({
+                "schemaVersion": 1,
+                "id": "b1",
+                "status": "completed",
+                "source": source_obj,
+                "clock": {
+                    "startObservedAt": f1_start,
+                    "endObservedAt": f1_end,
+                    "spaceHash": space,
+                    "npcNo": 149,
+                    "timingBasis": "server-boss-battle-state",
+                    "identityContext": identity_ctx_json
+                },
+                "statistics": {
+                    "observedAt": f1_end,
+                    "npcNo": 149,
+                    "timeCostSeconds": 0.0,
+                    "actors": [
+                        { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                        { "idHash": healer, "damage": 0.0, "heal": 5000.0, "absorbDmg": 0.0, "dead": 0 }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+
+        lw.append_json(
+            &capture.join("battles/001/statistics.jsonl"),
+            &json!({
+                "source": source_obj,
+                "observedAt": "2026-12-23T08:00:01.000Z",
+                "transportRecordOrdinal": 15,
+                "npcNo": 149,
+                "timeCostSeconds": 0.0,
+                "actors": [
+                    { "idHash": dps, "damage": 0.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                    { "idHash": healer, "damage": 0.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 }
+                ]
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("battles/001/statistics.jsonl"),
+            &json!({
+                "source": source_obj,
+                "observedAt": f1_end,
+                "transportRecordOrdinal": 60,
+                "npcNo": 149,
+                "timeCostSeconds": 12.5,
+                "encounterClock": {
+                    "spaceHash": space,
+                    "startObservedAt": f1_start,
+                    "source": { "sessionId": sid }
+                },
+                "actors": [
+                    { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                    { "idHash": healer, "damage": 0.0, "heal": 5000.0, "absorbDmg": 0.0, "dead": 0 }
+                ]
+            }),
+        )
+        .unwrap();
+
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_obj,
+                "observedAt": f1_start,
+                "transportRecordOrdinal": 1,
+                "kind": "boss-battle-state",
+                "active": true, "initial": false, "previousActive": false, "stateChanged": true,
+                "spaceHash": space,
+                "identityContext": identity_ctx_json
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_obj,
+                "observedAt": f1_end,
+                "transportRecordOrdinal": 61,
+                "kind": "boss-battle-state",
+                "active": false, "initial": false, "previousActive": true, "stateChanged": true,
+                "spaceHash": space
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_obj,
+                "observedAt": f1_end,
+                "transportRecordOrdinal": 62,
+                "kind": "dungeon-completed",
+                "initial": false,
+                "spaceHash": space,
+                "identityContext": identity_ctx_json
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": source_obj,
+                "observedAt": "2026-12-23T08:00:01.000Z",
+                "transportRecordOrdinal": 10,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": healer,
+                "buffInstanceHash": "inst-lin",
+                "buffNo": 1058032,
+                "level": 1,
+                "durationSeconds": 15.0,
+                "startTimestampSeconds": 100.0
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("damage-events.jsonl"),
+            &json!({
+                "source": source_obj,
+                "observedAt": "2026-12-23T08:00:04.000Z",
+                "transportRecordOrdinal": 20,
+                "sourceActorHash": dps,
+                "targetActorHash": boss,
+                "amount": 10000.0,
+                "hurt": 10000.0,
+                "damageFlags": 0,
+                "rawSkillId": 20101001,
+                "rawCalcpointId": null,
+                "sequence": 1
+            }),
+        )
+        .unwrap();
+        lw.close().unwrap();
+
+        let reader = SourceReader::open(&capture, true, limits.clone()).unwrap();
+
+        // Before admitting remote preset: Boss name stays unresolved
+        let mut w_before = Vec::new();
+        let before = inspect_reader_battles(&reader, &domain, &mut w_before).unwrap();
+        assert_eq!(before.battles[0].name, "未命名首领 · npcNo 149（普通模式）");
+
+        // Admit verified remote preset (as uploader/CLI do after Ed25519 proof verification)
+        domain.admit_verified_remote_preset(future_preset, Some(&new_gd_sha));
+        assert!(domain.is_preset_validated(future_preset));
+        assert!(domain.is_verified_preset_for_game_data(&new_gd_sha, future_preset));
+
+        let parsed_pkg = work.join("remote_signed.parsed.yylogs");
+        let built = build_parsed_package_from_reader(
+            &reader,
+            &parsed_pkg,
+            &domain,
+            &act_cfg,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(built.selected_fights, 1);
+
+        let pidx = open_package_index(&parsed_pkg, &limits).unwrap();
+        let meta: Value = serde_json::from_slice(
+            &pidx.read_member_bytes(PARSED_META_FILE, true).unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["fights"][0]["name"], "愁铃客（挑战模式）");
+        assert_eq!(meta["fights"][0]["outcome"]["result"], "kill");
+        assert_eq!(meta["fights"][0]["serverDurationSec"], 12.5);
+
+        let fight_text = String::from_utf8(
+            pidx.read_member_bytes("parsed/fights/1.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let head: Value = serde_json::from_str(fight_text.lines().next().unwrap()).unwrap();
+        assert_eq!(head["section"], "head");
+        assert_eq!(
+            head["fight"]["statisticsRecovery"]["kind"],
+            "observed-server-settlement"
+        );
+        assert_eq!(head["fight"]["finalAttribution"]["status"], "estimated");
+        let actors = head["fight"]["finalAttribution"]["actors"]
+            .as_array()
+            .unwrap();
+        let healer_row = actors
+            .iter()
+            .find(|a| a["id"].as_str() == Some(healer))
+            .unwrap();
+        assert!(healer_row["externalGiven"].as_f64().unwrap() > 0.0);
+
+        let _ = fs::remove_dir_all(&work);
     }
 }

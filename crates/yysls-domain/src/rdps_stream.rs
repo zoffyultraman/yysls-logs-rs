@@ -208,6 +208,22 @@ impl SimpleRdpsStream {
         &self.game_data_identity
     }
 
+    /// Seed the session's resolved property schema preset so early hits before the first
+    /// `EncounterEvent` (e.g. mid-instance attach) already see the active preset.
+    pub fn set_initial_schema_preset(&mut self, preset: Option<usize>) {
+        let normalized = preset.filter(|&p| p > 0);
+        self.schema_preset = normalized;
+        if let Some(c) = self.current.as_mut() {
+            if c.schema_preset.is_none() {
+                c.schema_preset = normalized;
+            }
+        }
+    }
+
+    pub fn schema_preset(&self) -> Option<usize> {
+        self.schema_preset
+    }
+
     pub fn mark_gap(&mut self) {
         let t = self.last_time_ms;
         for (_, idx) in self.open_history.drain() {

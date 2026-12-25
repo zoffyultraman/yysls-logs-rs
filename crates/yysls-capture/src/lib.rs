@@ -13,11 +13,16 @@ mod tests {
         parse_link_layer_packet,
     };
     use crate::session::{
-        CaptureServiceEvent, align_kcp_init_buffer, align_tcp_init_buffer, gap_clock_now_ms,
-        replay_init_blocks,
+        CachedResolvedSchema, CaptureServiceEvent, RUNTIME_SCHEMA_RETRY_BACKOFF,
+        RuntimeSchemaBackoff, SchemaCacheKey, UNAVAILABLE_DIAG_COOLDOWN, align_kcp_init_buffer,
+        align_tcp_init_buffer, build_live_session_metadata, emit_diagnostic,
+        format_live_ready_status, format_waiting_schema_detail, gap_clock_now_ms,
+        replay_init_blocks, sanitize_decoder_proof,
     };
     use std::net::Ipv4Addr;
     use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use yysls_memory::fingerprint::GameDataProfile;
     use yysls_memory::state_reader::{Rc4SnapshotResult, TransportProtocol};
     use yysls_proto::descriptor::GateClientSchema;
     use yysls_proto::framing::FragmentMeta;
@@ -26,7 +31,7 @@ mod tests {
         parse_segments,
     };
     use yysls_proto::rc4::Rc4State;
-    use yysls_proto::schema_dict::SchemaDictionary;
+    use yysls_proto::schema_dict::{DecoderProof, SchemaDictionary, SchemaSource};
     use yysls_proto::streams::ProtoDecoderWorker;
     use yysls_proto::tcp::TcpPacket;
 
@@ -1613,6 +1618,249 @@ mod tests {
         let handoff = align_tcp_init_buffer(&pkts, &snapshot, &schema).unwrap();
         assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
         assert_eq!(handoff.init_blocks.len(), record_count);
+    }
+
+    #[test]
+    fn fail_fast_waiting_schema_detail_formats_not_published_and_error_cases() {
+        let sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let gd = "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2";
+
+        let d1 = format_waiting_schema_detail(sha, None, None);
+        assert_eq!(
+            d1,
+            "等待新版协议字典适配：官网尚未发布 abcdef012345 协议字典，每 5 分钟自动检查"
+        );
+
+        let d2 = format_waiting_schema_detail(sha, Some(gd), None);
+        assert_eq!(
+            d2,
+            "等待新版协议字典适配：官网尚未发布 abcdef012345 协议字典（MANIFEST 34ee586c），每 5 分钟自动检查"
+        );
+
+        let d3 = format_waiting_schema_detail(sha, Some(gd), Some("配置服务 HTTP 503"));
+        assert_eq!(
+            d3,
+            "等待新版协议字典适配：获取 abcdef012345（MANIFEST 34ee586c） 官网协议字典失败（配置服务 HTTP 503），每 5 分钟自动检查"
+        );
+
+        let d4 = format_waiting_schema_detail(sha, None, Some("   "));
+        assert_eq!(d4, d1);
+    }
+
+    #[test]
+    fn live_ready_status_distinguishes_local_runtime_from_signed_and_builtin() {
+        let (m_builtin, d_builtin) = format_live_ready_status(
+            TransportProtocol::Kcp,
+            "\\Device\\NPF_{AAA}",
+            "cn-20261212-34ee58-preset10487",
+            10487,
+            SchemaSource::Builtin,
+        );
+        assert_eq!(m_builtin, "采集已就绪");
+        assert!(d_builtin.contains("cn-20261212-34ee58-preset10487 (10487)"));
+        assert!(!d_builtin.contains("local-runtime-schema"));
+
+        let (m_remote, d_remote) = format_live_ready_status(
+            TransportProtocol::Tcp,
+            "\\Device\\NPF_{BBB}",
+            "cn-20261225-remote-preset10612",
+            10612,
+            SchemaSource::RemoteSigned,
+        );
+        assert_eq!(m_remote, "采集已就绪");
+        assert!(d_remote.contains("10612"));
+        assert!(!d_remote.contains("仅本地浮窗"));
+
+        let (m_local, d_local) = format_live_ready_status(
+            TransportProtocol::Kcp,
+            "\\Device\\NPF_{CCC}",
+            "local-runtime-10612",
+            10612,
+            SchemaSource::LocalRuntime,
+        );
+        assert_eq!(m_local, "采集已就绪（仅本地）");
+        assert!(d_local.contains("local-runtime-schema"));
+        assert!(d_local.contains("仅本地浮窗"));
+    }
+
+    #[test]
+    fn live_session_metadata_and_cache_strip_decoder_proof_for_non_remote_sources() {
+        let proof = DecoderProof {
+            payload: "{\"format\":1}".to_string(),
+            signature: "deadbeef".to_string(),
+        };
+        let gd = GameDataProfile {
+            manifest_sha256: Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2".to_string()),
+        };
+
+        assert_eq!(
+            sanitize_decoder_proof(SchemaSource::RemoteSigned, Some(proof.clone())),
+            Some(proof.clone())
+        );
+        assert_eq!(
+            sanitize_decoder_proof(SchemaSource::Builtin, Some(proof.clone())),
+            None
+        );
+        assert_eq!(
+            sanitize_decoder_proof(SchemaSource::LocalRuntime, Some(proof.clone())),
+            None
+        );
+
+        let meta_remote = build_live_session_metadata(
+            "sess-remote".to_string(),
+            1234,
+            "a".repeat(64),
+            gd.clone(),
+            TransportProtocol::Kcp,
+            "\\Device\\NPF_{AAA}".to_string(),
+            10612,
+            "cn-remote-10612".to_string(),
+            "b".repeat(64),
+            SchemaSource::RemoteSigned,
+            Some(proof.clone()),
+        );
+        assert_eq!(meta_remote.schema_source, SchemaSource::RemoteSigned);
+        assert_eq!(meta_remote.schema_profile_id, "cn-remote-10612");
+        assert_eq!(meta_remote.schema_sha256, "b".repeat(64));
+        assert_eq!(meta_remote.decoder_proof, Some(proof.clone()));
+
+        let meta_local = build_live_session_metadata(
+            "sess-local".to_string(),
+            1234,
+            "a".repeat(64),
+            gd.clone(),
+            TransportProtocol::Kcp,
+            "\\Device\\NPF_{AAA}".to_string(),
+            10612,
+            "local-runtime-10612".to_string(),
+            "c".repeat(64),
+            SchemaSource::LocalRuntime,
+            Some(proof.clone()),
+        );
+        assert_eq!(meta_local.schema_source, SchemaSource::LocalRuntime);
+        assert_eq!(meta_local.decoder_proof, None);
+
+        let meta_builtin = build_live_session_metadata(
+            "sess-builtin".to_string(),
+            1234,
+            "a".repeat(64),
+            gd,
+            TransportProtocol::Tcp,
+            "\\Device\\NPF_{AAA}".to_string(),
+            10487,
+            "cn-20261212-34ee58-preset10487".to_string(),
+            "d".repeat(64),
+            SchemaSource::Builtin,
+            Some(proof.clone()),
+        );
+        assert_eq!(meta_builtin.schema_source, SchemaSource::Builtin);
+        assert_eq!(meta_builtin.decoder_proof, None);
+
+        // Verify CachedResolvedSchema keying and non-remote proof stripping.
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let builtin_dict = SchemaDictionary::load_for_build(&res_dir, None, None).unwrap();
+        assert_eq!(builtin_dict.source, SchemaSource::Builtin);
+        let key = SchemaCacheKey {
+            pid: 42,
+            process_start_filetime: 999,
+            image_sha256: "a".repeat(64),
+            manifest_sha256: Some("e".repeat(64)),
+        };
+        let cached = CachedResolvedSchema {
+            key: key.clone(),
+            dict: builtin_dict,
+            decoder_proof: Some(proof),
+            remote_profile: None,
+        };
+        let (reused_dict, reused_proof) = cached
+            .reusable_for_source(&key, SchemaSource::Builtin)
+            .expect("matching key & source should hit");
+        assert_eq!(reused_dict.source, SchemaSource::Builtin);
+        assert_eq!(reused_proof, None);
+        assert!(cached.reusable_for_source(&key, SchemaSource::RemoteSigned).is_none());
+
+        let changed_manifest_key = SchemaCacheKey {
+            manifest_sha256: Some("f".repeat(64)),
+            ..key.clone()
+        };
+        assert!(
+            cached
+                .reusable_for_source(&changed_manifest_key, SchemaSource::Builtin)
+                .is_none()
+        );
+        let changed_pid_key = SchemaCacheKey { pid: 43, ..key };
+        assert!(
+            cached
+                .reusable_for_source(&changed_pid_key, SchemaSource::Builtin)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn runtime_schema_backoff_rate_limits_diagnostics_and_throttles_tier5_scans() {
+        let key_a = SchemaCacheKey {
+            pid: 1001,
+            process_start_filetime: 555_555,
+            image_sha256: "a".repeat(64),
+            manifest_sha256: Some("b".repeat(64)),
+        };
+        let key_b = SchemaCacheKey {
+            manifest_sha256: Some("c".repeat(64)),
+            ..key_a.clone()
+        };
+
+        let t0 = Instant::now();
+        let mut backoff = RuntimeSchemaBackoff::default();
+        assert!(!backoff.is_scan_backed_off(&key_a, t0));
+
+        // 1st Unavailable: emits Diagnostic once and permits 1 quick retry after 20s.
+        assert!(backoff.record_unavailable(&key_a, t0));
+        let t_20s = t0 + Duration::from_secs(20);
+        assert!(!backoff.is_scan_backed_off(&key_a, t_20s));
+
+        // 2nd Unavailable (20s later): suppresses Diagnostic (rate-limited strictly by
+        // (SchemaCacheKey, Instant), ignoring volatile elapsed_ms reason text) and engages
+        // 5-minute Tier 5 scan backoff.
+        assert!(!backoff.record_unavailable(&key_a, t_20s));
+        assert!(backoff.is_scan_backed_off(&key_a, t0 + Duration::from_secs(40)));
+        assert!(backoff.is_scan_backed_off(
+            &key_a,
+            t_20s + RUNTIME_SCHEMA_RETRY_BACKOFF - Duration::from_secs(1)
+        ));
+
+        // Once 5-minute scan backoff expires, Tier 5 scan is allowed again and Diagnostic
+        // cooldown (from t0) has also elapsed.
+        let t_after_backoff = t_20s + RUNTIME_SCHEMA_RETRY_BACKOFF;
+        assert!(t_after_backoff.saturating_duration_since(t0) >= UNAVAILABLE_DIAG_COOLDOWN);
+        assert!(!backoff.is_scan_backed_off(&key_a, t_after_backoff));
+        assert!(backoff.record_unavailable(&key_a, t_after_backoff));
+        assert!(backoff.is_scan_backed_off(&key_a, t_after_backoff + Duration::from_secs(20)));
+
+        // Switching key (e.g. MANIFEST changed) resets both scan throttle and Diagnostic rate-limit.
+        assert!(!backoff.is_scan_backed_off(&key_b, t_after_backoff + Duration::from_secs(20)));
+        backoff.sync_key(&key_b);
+        assert!(backoff.record_unavailable(&key_b, t_after_backoff + Duration::from_secs(20)));
+        assert!(!backoff.is_scan_backed_off(&key_b, t_after_backoff + Duration::from_secs(40)));
+
+        // Explicit reset (WaitingGame / NotReady / Extracted) clears all state.
+        assert!(!backoff.record_unavailable(&key_b, t_after_backoff + Duration::from_secs(40)));
+        assert!(backoff.is_scan_backed_off(&key_b, t_after_backoff + Duration::from_secs(60)));
+        backoff.reset();
+        assert!(!backoff.is_scan_backed_off(&key_b, t_after_backoff + Duration::from_secs(60)));
+        assert!(backoff.record_unavailable(&key_b, t_after_backoff + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn emit_diagnostic_delivers_event_with_level_and_message() {
+        let (tx, rx) = async_channel::bounded::<CaptureServiceEvent>(8);
+        emit_diagnostic(&tx, "warn", "profile resolver failed");
+        match rx.try_recv().unwrap() {
+            CaptureServiceEvent::Diagnostic { level, message } => {
+                assert_eq!(level, "warn");
+                assert_eq!(message, "profile resolver failed");
+            }
+            other => panic!("expected Diagnostic event, got {other:?}"),
+        }
     }
 
     #[test]

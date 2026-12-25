@@ -192,6 +192,7 @@ mod tests {
                 dungeon_serial_id: 2,
             }],
             preset: 10487,
+            decoder_proof: None,
         };
 
         // Encounter starts
@@ -414,6 +415,7 @@ mod tests {
                 dungeon_serial_id: 2,
             }],
             preset: 10487,
+            decoder_proof: None,
         };
         let resolved = domain
             .resolve_display_identity(
@@ -445,6 +447,7 @@ mod tests {
                 dungeon_serial_id: 1,
             }],
             preset: 10487,
+            decoder_proof: None,
         };
         let resolved = domain
             .resolve_display_identity(
@@ -692,6 +695,7 @@ mod tests {
                 dungeon_serial_id: 2,
             }],
             preset: 10487,
+            decoder_proof: None,
         };
         stream.observe_encounter(
             &EncounterEvent::BossBattleState {
@@ -848,6 +852,7 @@ mod tests {
                 dungeon_serial_id: 1,
             }],
             preset: 10487,
+            decoder_proof: None,
         };
         boss_stream.observe_encounter(
             &EncounterEvent::BossBattleState {
@@ -966,6 +971,7 @@ mod tests {
             dungeon_game_id: None,
             npcs: Vec::new(),
             preset: 10487,
+            decoder_proof: None,
         };
         stream.observe_encounter(
             &EncounterEvent::BossBattleState {
@@ -1301,6 +1307,7 @@ mod tests {
                 dungeon_serial_id: 2,
             }],
             preset: 10487,
+            decoder_proof: None,
         };
         stream.observe_encounter(
             &EncounterEvent::BossBattleState {
@@ -1447,5 +1454,106 @@ mod tests {
             1_001_600,
         );
         assert_eq!(stream.buff_history()[0].end_ms, 1_001_600);
+    }
+
+    #[test]
+    fn domain_context_preset_admission_separates_remote_signed_from_local_runtime() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DomainContext>();
+
+        let domain = load_domain();
+        let boss = ActorId(0x9000_0000_0000_0001);
+        let space = ActorId(0x8000_0000_0000_0001);
+        let dps = ActorId(0x7000_0000_0000_0001);
+        let future_gd = "a1b2c3d4".repeat(8);
+        let other_gd = "b".repeat(64);
+        let builtin_gd = "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2";
+
+        let ctx_10612 = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800004),
+                custom_value_id: Some(228000042),
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10612,
+            decoder_proof: None,
+        };
+
+        // Sentinel 0 is never validated; built-in 10487 is validated; future 10612 is initially rejected.
+        assert!(!domain.is_preset_validated(0));
+        assert!(domain.is_preset_validated(10487));
+        assert!(domain.is_verified_preset_for_game_data(builtin_gd, 10487));
+        assert!(!domain.is_preset_validated(10612));
+        assert!(!domain.is_verified_preset_for_game_data(&future_gd, 10612));
+        assert!(domain.resolve_attribution_boss(&ctx_10612, 149).is_none());
+
+        // Local runtime preset unlocks `resolve_attribution_boss` ONLY — never `is_verified_preset_for_game_data`.
+        domain.set_local_runtime_preset(Some(10612));
+        assert!(domain.is_preset_validated(10612));
+        assert!(!domain.is_preset_validated(0));
+        assert!(domain.resolve_attribution_boss(&ctx_10612, 149).is_some());
+        assert!(!domain.is_verified_preset_for_game_data(&future_gd, 10612));
+
+        // Clearing local runtime preset restores rejection.
+        domain.set_local_runtime_preset(None);
+        assert!(!domain.is_preset_validated(10612));
+        assert!(domain.resolve_attribution_boss(&ctx_10612, 149).is_none());
+
+        // Ed25519-verified remote preset unlocks BOTH `resolve_attribution_boss` and `is_verified_preset_for_game_data`.
+        domain.admit_verified_remote_preset(10612, Some(&future_gd));
+        assert!(domain.is_preset_validated(10612));
+        assert!(domain.resolve_attribution_boss(&ctx_10612, 149).is_some());
+        assert!(domain.is_verified_preset_for_game_data(&future_gd, 10612));
+        assert!(!domain.is_verified_preset_for_game_data(&other_gd, 10612));
+
+        // Out-of-bounds preset and malformed MANIFEST SHA are rejected.
+        domain.admit_verified_remote_preset(0, Some(&future_gd));
+        domain.admit_verified_remote_preset(100_001, Some(&future_gd));
+        assert!(!domain.is_preset_validated(0));
+        assert!(!domain.is_preset_validated(100_001));
+        domain.admit_verified_remote_preset(10613, Some("not-a-64-hex-sha"));
+        assert!(domain.is_preset_validated(10613));
+        assert!(!domain.is_verified_preset_for_game_data("not-a-64-hex-sha", 10613));
+
+        // `SimpleRdpsStream::set_initial_schema_preset` seeds preset and admitted preset resolves `is_boss`.
+        let mut stream = SimpleRdpsStream::new(Arc::clone(&domain), None);
+        assert_eq!(stream.schema_preset(), None);
+        stream.set_initial_schema_preset(Some(10612));
+        assert_eq!(stream.schema_preset(), Some(10612));
+        stream.set_initial_schema_preset(Some(0));
+        assert_eq!(stream.schema_preset(), None);
+        stream.set_initial_schema_preset(Some(10612));
+
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx_10612,
+            },
+            "2026-12-25T08:00:00.000Z",
+            1_000_000,
+        );
+        stream.observe_statistic(
+            149,
+            &[ActorStatisticRow {
+                id_hash: dps,
+                damage: 1000.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+            "2026-12-25T08:00:01.000Z",
+            1_001_000,
+            Some(1),
+        );
+        assert_eq!(stream.actor_is_boss(boss), Some(true));
     }
 }

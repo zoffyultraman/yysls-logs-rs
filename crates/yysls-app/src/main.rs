@@ -232,42 +232,49 @@ fn main() {
                  -> bool {
                     match msg {
                         EngineMsg::Capture(ev) => {
-                            let is_important = match &ev {
-                                CaptureServiceEvent::Status(st) => {
-                                    let line =
-                                        format!("Capture status: {} | {}", st.message, st.detail);
-                                    if line != last_logged_status {
-                                        log_line(&line);
-                                        last_logged_status = line;
+                            if let CaptureServiceEvent::Diagnostic { level, message } = ev {
+                                log_line(&format!("Capture [{level}]: {message}"));
+                            } else {
+                                let is_important = match &ev {
+                                    CaptureServiceEvent::Status(st) => {
+                                        let line =
+                                            format!("Capture status: {} | {}", st.message, st.detail);
+                                        if line != last_logged_status {
+                                            log_line(&line);
+                                            last_logged_status = line;
+                                        }
+                                        true
                                     }
-                                    true
-                                }
-                                CaptureServiceEvent::SessionStarted(meta) => {
-                                    log_line(&format!(
-                                        "Capture session started: id={} pid={} build={} transport={:?} iface={} preset={}",
-                                        meta.session_id,
-                                        meta.pid,
-                                        &meta.client_build_sha256
-                                            [..meta.client_build_sha256.len().min(12)],
-                                        meta.transport,
-                                        meta.capture_interface,
-                                        meta.schema_preset,
-                                    ));
-                                    true
-                                }
-                                CaptureServiceEvent::SessionEnded { reason } => {
-                                    log_line(&format!("Capture session ended: {reason}"));
-                                    true
-                                }
-                                CaptureServiceEvent::TransportGap { .. } => true,
-                                CaptureServiceEvent::Decoded { .. } => false,
-                            };
-                            if let Some(engine) = engine_opt.as_mut() {
-                                engine.handle_capture_event(ev);
-                                *dirty_any = true;
-                                *dirty_dps = true;
-                                if is_important {
-                                    *force_publish = true;
+                                    CaptureServiceEvent::SessionStarted(meta) => {
+                                        log_line(&format!(
+                                            "Capture session started: id={} pid={} build={} transport={:?} iface={} preset={} source={} proof={}",
+                                            meta.session_id,
+                                            meta.pid,
+                                            &meta.client_build_sha256
+                                                [..meta.client_build_sha256.len().min(12)],
+                                            meta.transport,
+                                            meta.capture_interface,
+                                            meta.schema_preset,
+                                            meta.schema_source.as_str(),
+                                            meta.decoder_proof.is_some(),
+                                        ));
+                                        true
+                                    }
+                                    CaptureServiceEvent::SessionEnded { reason } => {
+                                        log_line(&format!("Capture session ended: {reason}"));
+                                        true
+                                    }
+                                    CaptureServiceEvent::TransportGap { .. } => true,
+                                    CaptureServiceEvent::Decoded { .. } => false,
+                                    CaptureServiceEvent::Diagnostic { .. } => false,
+                                };
+                                if let Some(engine) = engine_opt.as_mut() {
+                                    engine.handle_capture_event(ev);
+                                    *dirty_any = true;
+                                    *dirty_dps = true;
+                                    if is_important {
+                                        *force_publish = true;
+                                    }
                                 }
                             }
                             false

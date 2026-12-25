@@ -94,11 +94,25 @@ fn cmd_verify_config() -> Result<()> {
     Ok(())
 }
 
+fn admit_verified_reader_presets(
+    reader: &SourceReader,
+    res_dir: &std::path::Path,
+    domain: &DomainContext,
+) {
+    for verified in yysls_memory::collect_verified_presets_from_reader(reader, res_dir) {
+        domain.admit_verified_remote_preset(
+            verified.schema_preset,
+            verified.game_data_sha256.as_deref(),
+        );
+    }
+}
+
 fn cmd_inspect(input: &PathBuf) -> Result<()> {
     let res_dir = yysls_config::resolve_resources_dir()?;
     let domain = DomainContext::load(&res_dir)?;
     let limits = UploadFormatLimits::load(&res_dir)?;
     let reader = SourceReader::open(input, true, limits)?;
+    admit_verified_reader_presets(&reader, &res_dir, &domain);
     let mut warnings = Vec::new();
     let res = inspect_reader_battles(&reader, &domain, &mut warnings)?;
 
@@ -145,6 +159,7 @@ fn cmd_pack(input: &PathBuf, output: &PathBuf, fights: Option<Vec<String>>) -> R
         );
     } else {
         let reader = SourceReader::open(input, true, limits)?;
+        admit_verified_reader_presets(&reader, &res_dir, &domain);
         let res = export_filtered_reader_to_package(
             &reader,
             output,
@@ -171,6 +186,7 @@ fn cmd_preparse(input: &PathBuf, output: &PathBuf, fights: Option<Vec<String>>) 
     let limits = UploadFormatLimits::load(&res_dir)?;
     let act_cfg = ActivityLeadInsConfig::load(&res_dir)?;
     let reader = SourceReader::open(input, true, limits)?;
+    admit_verified_reader_presets(&reader, &res_dir, &domain);
 
     let res = build_parsed_package_from_reader(
         &reader,

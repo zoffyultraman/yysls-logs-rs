@@ -428,9 +428,36 @@ impl UploaderWindowView {
                 let domain = DomainContext::load(&res_dir)?;
                 let limits = UploadFormatLimits::load(&res_dir)?;
                 if sess.statistics_only {
+                    domain.set_local_runtime_preset(None);
                     Ok(inspect_recovered_statistics_battles(&sess.capture_dir, &domain, &limits)?.battles)
                 } else {
                     let reader = SourceReader::open(&sess.capture_dir, true, limits)?;
+                    for verified in
+                        yysls_memory::collect_verified_presets_from_reader(&reader, &res_dir)
+                    {
+                        domain.admit_verified_remote_preset(
+                            verified.schema_preset,
+                            verified.game_data_sha256.as_deref(),
+                        );
+                    }
+                    if sess.local_only_schema {
+                        let local_preset = reader
+                            .read_json("manifest.json")
+                            .ok()
+                            .flatten()
+                            .and_then(|m| {
+                                m.get("schemaPreset")
+                                    .and_then(|v| v.as_u64())
+                                    .or_else(|| {
+                                        m.pointer("/propertySchemaProfile/count")
+                                            .and_then(|v| v.as_u64())
+                                    })
+                            })
+                            .map(|n| n as usize);
+                        domain.set_local_runtime_preset(local_preset);
+                    } else {
+                        domain.set_local_runtime_preset(None);
+                    }
                     let mut warnings = Vec::new();
                     Ok(inspect_reader_battles(&reader, &domain, &mut warnings)?.battles)
                 }
@@ -472,6 +499,13 @@ impl UploaderWindowView {
             cx.notify();
             return;
         }
+        if sess.local_only_schema {
+            self.notice =
+                "该会话使用本地运行期协议字典（仅本地浮窗），未获官网签名校验，禁止打包上传至官网"
+                    .to_string();
+            cx.notify();
+            return;
+        }
         let Some(res_dir) = self.resources_dir.clone() else {
             return;
         };
@@ -507,6 +541,14 @@ impl UploaderWindowView {
                 let built = if preparse {
                     let act = ActivityLeadInsConfig::load(&res_dir)?;
                     let reader = SourceReader::open(&sess.capture_dir, true, limits)?;
+                    for verified in
+                        yysls_memory::collect_verified_presets_from_reader(&reader, &res_dir)
+                    {
+                        domain.admit_verified_remote_preset(
+                            verified.schema_preset,
+                            verified.game_data_sha256.as_deref(),
+                        );
+                    }
                     build_parsed_package_from_reader(
                         &reader,
                         &out_file,
@@ -532,6 +574,14 @@ impl UploaderWindowView {
                     })?
                 } else {
                     let reader = SourceReader::open(&sess.capture_dir, true, limits)?;
+                    for verified in
+                        yysls_memory::collect_verified_presets_from_reader(&reader, &res_dir)
+                    {
+                        domain.admit_verified_remote_preset(
+                            verified.schema_preset,
+                            verified.game_data_sha256.as_deref(),
+                        );
+                    }
                     export_filtered_reader_to_package(
                         &reader,
                         &out_file,
@@ -1059,6 +1109,11 @@ impl Render for UploaderWindowView {
                                                             .map(|(idx, s)| {
                                                                 let active =
                                                                     selected_sess == Some(idx);
+                                                                let label = if s.local_only_schema {
+                                                                    format!("{} [仅本地]", s.name)
+                                                                } else {
+                                                                    s.name.clone()
+                                                                };
                                                                 div()
                                                                     .flex_shrink_0()
                                                                     .px(px(8.0))
@@ -1083,7 +1138,7 @@ impl Render for UploaderWindowView {
                                                                             this.select_session(idx, cx);
                                                                         }),
                                                                     )
-                                                                    .child(s.name.clone())
+                                                                    .child(label)
                                                             }),
                                                     ),
                                             ),

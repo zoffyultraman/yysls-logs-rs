@@ -197,7 +197,25 @@ pub struct DiscoveredSession {
     pub capture_dir: PathBuf,
     pub has_battle_index: bool,
     pub statistics_only: bool,
+    pub local_only_schema: bool,
     pub modified_ms: i64,
+}
+
+fn read_manifest_local_only_flag(capture_dir: &Path) -> bool {
+    let path = capture_dir.join("manifest.json");
+    let Ok(meta) = fs::metadata(&path) else {
+        return false;
+    };
+    if meta.len() > 2 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(strip_utf8_bom(&bytes)) else {
+        return false;
+    };
+    crate::yylogs_pack::assert_upload_eligible_manifest(Some(&doc)).is_err()
 }
 
 /// Scan all configured session roots for capture directories.
@@ -224,6 +242,7 @@ pub fn scan_sessions(roots: &[PathBuf]) -> Vec<DiscoveredSession> {
             if !has_index && !has_stats {
                 continue;
             }
+            let local_only_schema = read_manifest_local_only_flag(&capture_dir);
             let modified_ms = fs::metadata(&capture_dir)
                 .ok()
                 .and_then(|m| m.modified().ok())
@@ -236,6 +255,7 @@ pub fn scan_sessions(roots: &[PathBuf]) -> Vec<DiscoveredSession> {
                 capture_dir,
                 has_battle_index: has_index,
                 statistics_only: !has_index && has_stats,
+                local_only_schema,
                 modified_ms,
             });
         }

@@ -4,7 +4,8 @@
 
 use crate::yylogs_pack::{
     PARSED_META_FILE, PARSED_MODE, PackageBuildResult, RecoveryWarning, SIDECARS, SourceReader,
-    YylogsPackageBuilder, is_valid_battle_key, scan_jsonl_reader, strip_utf8_bom,
+    YylogsPackageBuilder, assert_upload_eligible_manifest, is_valid_battle_key, scan_jsonl_reader,
+    strip_utf8_bom,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, TimeZone};
@@ -190,12 +191,17 @@ pub fn parse_identity_context(val: &Value) -> Option<EncounterIdentityContext> {
             });
         }
     }
+    let decoder_proof = val
+        .get("decoderProof")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<yysls_proto::DecoderProof>(v.clone()).ok());
     Some(EncounterIdentityContext {
         space_hash,
         dungeon_sid,
         dungeon_game_id,
         npcs,
         preset,
+        decoder_proof,
     })
 }
 
@@ -212,7 +218,7 @@ pub fn resolve_battle_name(battle: &Value, domain: &DomainContext) -> (String, S
         .pointer("/clock/identityContext")
         .and_then(parse_identity_context)
         .and_then(|ctx| {
-            if !domain.validated_presets.contains(&ctx.preset) {
+            if !domain.is_preset_validated(ctx.preset) {
                 return None;
             }
             npc_no.and_then(|n| domain.resolve_display_identity(&ctx, n, game_data_sha))
@@ -795,6 +801,8 @@ where
     if destination.exists() {
         bail!("Destination already exists: {}", destination.display());
     }
+    let manifest = reader.read_json("manifest.json")?;
+    assert_upload_eligible_manifest(manifest.as_ref())?;
 
     let mut warnings = Vec::new();
     let inspected = inspect_reader_battles(reader, domain, &mut warnings)?;

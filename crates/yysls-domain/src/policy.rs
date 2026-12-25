@@ -4,8 +4,11 @@ use anyhow::{Context, Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use yysls_proto::streams::EncounterIdentityContext;
 use yysls_types::ActorId;
 
@@ -490,6 +493,9 @@ pub struct DomainContext {
     pub validated_presets: FxHashSet<usize>,
     pub schema_profile_counts: BTreeMap<String, usize>,
     pub schema_presets_by_game_data: BTreeMap<String, FxHashSet<usize>>,
+    verified_remote_presets: RwLock<FxHashSet<usize>>,
+    verified_remote_presets_by_game_data: RwLock<BTreeMap<String, FxHashSet<usize>>>,
+    local_runtime_preset: AtomicUsize,
 }
 
 impl DomainContext {
@@ -675,7 +681,83 @@ impl DomainContext {
             validated_presets,
             schema_profile_counts,
             schema_presets_by_game_data,
+            verified_remote_presets: RwLock::new(FxHashSet::default()),
+            verified_remote_presets_by_game_data: RwLock::new(BTreeMap::new()),
+            local_runtime_preset: AtomicUsize::new(0),
         })
+    }
+
+    /// True if `preset` is recognized either from built-in `schema-profiles.json`,
+    /// an Ed25519-verified remote decoder profile, or the active local-runtime schema.
+    pub fn is_preset_validated(&self, preset: usize) -> bool {
+        if preset == 0 {
+            return false;
+        }
+        if self.validated_presets.contains(&preset) {
+            return true;
+        }
+        if self.local_runtime_preset.load(Ordering::Acquire) == preset {
+            return true;
+        }
+        self.verified_remote_presets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&preset)
+    }
+
+    /// True if `preset` is cryptographically verified for `gd_sha` (built-in or Ed25519-verified
+    /// remote profile). Strictly excludes `local_runtime_preset`.
+    pub fn is_verified_preset_for_game_data(&self, gd_sha: &str, preset: usize) -> bool {
+        if preset == 0 {
+            return false;
+        }
+        let trimmed = gd_sha.trim();
+        let gd_norm: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        if self
+            .schema_presets_by_game_data
+            .get(gd_norm.as_ref())
+            .is_some_and(|set| set.contains(&preset))
+        {
+            return true;
+        }
+        self.verified_remote_presets_by_game_data
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(gd_norm.as_ref())
+            .is_some_and(|set| set.contains(&preset))
+    }
+
+    /// Admit an Ed25519-verified remote schema preset (and optional 64-hex game-data MANIFEST SHA-256).
+    pub fn admit_verified_remote_preset(&self, preset: usize, gd_sha: Option<&str>) {
+        if !(1..=100_000).contains(&preset) {
+            return;
+        }
+        self.verified_remote_presets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(preset);
+        if let Some(gd) = gd_sha {
+            let trimmed = gd.trim();
+            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let normalized = trimmed.to_ascii_lowercase();
+                self.verified_remote_presets_by_game_data
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(normalized)
+                    .or_default()
+                    .insert(preset);
+            }
+        }
+    }
+
+    /// Set or clear the active local-runtime-only schema preset (`None` or out-of-bounds clears to `0`).
+    pub fn set_local_runtime_preset(&self, preset: Option<usize>) {
+        let val = preset.filter(|p| (1..=100_000).contains(p)).unwrap_or(0);
+        self.local_runtime_preset.store(val, Ordering::Release);
     }
 
     pub fn resolve_shared_rule(
@@ -783,7 +865,7 @@ impl DomainContext {
         ctx: &EncounterIdentityContext,
         statistic_npc_no: i64,
     ) -> Option<ResolvedBossIdentity> {
-        if !self.validated_presets.contains(&ctx.preset) {
+        if !self.is_preset_validated(ctx.preset) {
             return None;
         }
         let mut matches = Vec::new();

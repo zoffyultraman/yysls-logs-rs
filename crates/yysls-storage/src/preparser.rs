@@ -9,7 +9,7 @@ use crate::battle_selection::{
 };
 use crate::yylogs_pack::{
     PARSED_META_FILE, PARSED_MODE, PackageBuildResult, REPORT_SCHEMA_VERSION, RecoveryWarning,
-    SourceReader, YylogsPackageBuilder, strip_utf8_bom,
+    SourceReader, YylogsPackageBuilder, assert_upload_eligible_manifest, strip_utf8_bom,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -400,8 +400,7 @@ fn observed_settlement_candidate(
     let preset = battle
         .pointer("/clock/identityContext/preset")
         .and_then(|v| v.as_u64())? as usize;
-    let allowed = domain.schema_presets_by_game_data.get(gd_sha)?;
-    if !allowed.contains(&preset)
+    if !domain.is_verified_preset_for_game_data(gd_sha, preset)
         || row
             .pointer("/source/gameData/manifestSha256")
             .and_then(|v| v.as_str())
@@ -804,6 +803,7 @@ fn json_to_encounter_event(r: &Value) -> Option<EncounterEvent> {
                     dungeon_game_id: None,
                     npcs: Vec::new(),
                     preset: 0,
+                    decoder_proof: None,
                 });
             Some(EncounterEvent::BossBattleState {
                 active: r.get("active").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -844,6 +844,7 @@ fn json_to_encounter_event(r: &Value) -> Option<EncounterEvent> {
                     dungeon_game_id: None,
                     npcs: Vec::new(),
                     preset: 0,
+                    decoder_proof: None,
                 });
             Some(EncounterEvent::DungeonCompleted {
                 space_hash,
@@ -1523,6 +1524,8 @@ where
     if destination.exists() {
         bail!("Destination already exists: {}", destination.display());
     }
+    let manifest_check = reader.read_json("manifest.json")?;
+    assert_upload_eligible_manifest(manifest_check.as_ref())?;
 
     let mut warnings = Vec::new();
     on_progress(1, 10, "正在读取战斗索引与首领结果…");

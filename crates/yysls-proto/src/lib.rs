@@ -7,6 +7,8 @@ pub mod schema_dict;
 pub mod streams;
 pub mod tcp;
 
+pub use schema_dict::{DecoderProof, REQUIRED_CORE_SCHEMA_KEYS, SchemaDictionary, SchemaSource};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14,7 +16,9 @@ mod tests {
     use crate::framing::{BlockStream, FragmentMeta, normalize_rpc_blocks};
     use crate::kcp::{IKCP_CMD_PUSH, KcpEnvelope, KcpStream, RemoteEndpoint, parse_segments, unwrap_datagram};
     use crate::rc4::{AlignConfig, Rc4State, find_framing_candidates};
-    use crate::schema_dict::SchemaDictionary;
+    use crate::schema_dict::{
+        DecoderProof, REQUIRED_CORE_SCHEMA_KEYS, SchemaDictionary, SchemaSource,
+    };
     use crate::streams::decode_salted_float64;
     use crate::tcp::{OrderedCipher, TcpPacket};
     use std::net::Ipv4Addr;
@@ -1359,5 +1363,302 @@ mod tests {
             MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: None, reason }
                 if *a == recreated && reason == "observed_aoi_leave"
         )));
+    }
+
+    #[test]
+    fn schema_dict_load_for_build_blocks_stale_client_fallback_on_unknown_manifest() {
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let known_exe = "6dd09ae9028d6609da4911cf499d710a5d7fc5cf81e114cb843ce0962618dd9a";
+        let unknown_manifest = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let known_manifest = "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2";
+
+        // Known exe + unknown MANIFEST MUST error (never silently fall back to stale byClientSha256).
+        let err = SchemaDictionary::load_for_build(&dir, Some(known_exe), Some(unknown_manifest));
+        assert!(err.is_err());
+
+        // Known exe + absent MANIFEST (legacy) still resolves via byClientSha256 as Builtin.
+        let legacy_cli = SchemaDictionary::load_for_build(&dir, Some(known_exe), None).unwrap();
+        assert_eq!(legacy_cli.preset_count, 10487);
+        assert_eq!(legacy_cli.source, SchemaSource::Builtin);
+
+        // Hotfix exe + known unique MANIFEST still resolves as Builtin.
+        let hotfix = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some(known_manifest),
+        )
+        .unwrap();
+        assert_eq!(hotfix.preset_count, 10487);
+        assert_eq!(hotfix.source, SchemaSource::Builtin);
+
+        assert_eq!(SchemaSource::Builtin.as_str(), "builtin");
+        assert!(SchemaSource::Builtin.is_upload_eligible());
+        assert_eq!(SchemaSource::RemoteSigned.as_str(), "remote-signed");
+        assert!(SchemaSource::RemoteSigned.is_upload_eligible());
+        assert_eq!(SchemaSource::LocalRuntime.as_str(), "local-runtime-schema");
+        assert!(!SchemaSource::LocalRuntime.is_upload_eligible());
+    }
+
+    #[test]
+    fn schema_dict_from_runtime_names_validates_invariants_and_core_keys() {
+        assert_eq!(REQUIRED_CORE_SCHEMA_KEYS.len(), 59);
+
+        let build_valid = || {
+            let mut non_empty: Vec<String> = REQUIRED_CORE_SCHEMA_KEYS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            let pad_needed = 9_050usize - 1 - non_empty.len();
+            for i in 0..pad_needed {
+                non_empty.push(format!("zz_pad_{i:05}"));
+            }
+            non_empty.sort();
+            let mut names = Vec::with_capacity(9_050);
+            names.push(String::new());
+            names.extend(non_empty);
+            names
+        };
+
+        let valid = build_valid();
+        assert_eq!(valid.len(), 9_050);
+        let d1 = SchemaDictionary::from_runtime_names("local-9050".to_string(), valid.clone())
+            .unwrap();
+        let d2 = SchemaDictionary::from_runtime_names("local-9050".to_string(), valid.clone())
+            .unwrap();
+        assert_eq!(d1.source, SchemaSource::LocalRuntime);
+        assert!(!d1.source.is_upload_eligible());
+        assert_eq!(d1.preset_count, 9_050);
+        assert_eq!(d1.sha256.len(), 64);
+        assert_eq!(d1.sha256, d2.sha256);
+        assert_eq!(d1.name_of(0), Some(""));
+        assert!(d1.index_of("is_in_boss_battle").is_some());
+        assert!(d1.index_of("W_DEF").is_some());
+
+        // Real shipped 10487 dictionary must pass `from_runtime_names` cleanly.
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let raw = std::fs::read(dir.join("config/schema-index-cn-20261212-34ee58-10487.json"))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let real_names: Vec<String> = json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_string())
+            .collect();
+        let real_local =
+            SchemaDictionary::from_runtime_names("local-real-10487".to_string(), real_names)
+                .unwrap();
+        assert_eq!(real_local.preset_count, 10487);
+        assert_eq!(real_local.source, SchemaSource::LocalRuntime);
+
+        // Reject too short (< 9_000).
+        assert!(
+            SchemaDictionary::from_runtime_names("short".to_string(), valid[..8_999].to_vec())
+                .is_err()
+        );
+
+        // Reject non-empty row 0.
+        let mut bad_r0 = valid.clone();
+        bad_r0[0] = "A".to_string();
+        assert!(SchemaDictionary::from_runtime_names("bad-r0".to_string(), bad_r0).is_err());
+
+        // Reject unsorted order.
+        let mut unsorted = valid.clone();
+        unsorted.swap(10, 11);
+        assert!(SchemaDictionary::from_runtime_names("unsorted".to_string(), unsorted).is_err());
+
+        // Reject duplicate names.
+        let mut dup = valid.clone();
+        dup[11] = dup[10].clone();
+        assert!(SchemaDictionary::from_runtime_names("dup".to_string(), dup).is_err());
+
+        // Reject invalid characters.
+        let mut bad_chars = valid.clone();
+        let last = bad_chars.len() - 1;
+        bad_chars[last] = "zz_pad_bad-char!".to_string();
+        assert!(SchemaDictionary::from_runtime_names("bad-chars".to_string(), bad_chars).is_err());
+
+        // Reject overlong (> 128 bytes) name.
+        let mut too_long = valid.clone();
+        let last_idx = too_long.len() - 1;
+        too_long[last_idx] = "z".repeat(129);
+        assert!(SchemaDictionary::from_runtime_names("too-long".to_string(), too_long).is_err());
+
+        // Reject missing required core key.
+        let mut missing_core: Vec<String> = valid
+            .into_iter()
+            .filter(|n| n != "is_in_boss_battle")
+            .collect();
+        missing_core.push("zz_pad_99999".to_string());
+        assert!(
+            SchemaDictionary::from_runtime_names("missing-core".to_string(), missing_core).is_err()
+        );
+    }
+
+    #[test]
+    fn proto_decoder_worker_with_decoder_proof_only_emits_for_remote_signed() {
+        use crate::streams::{EncounterEvent, EncounterIdentityContext, ProtoDecoderWorker};
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, ReflectMessage, Value};
+        use rustc_hash::FxHashMap;
+
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&dir).unwrap();
+        let raw_10487 =
+            std::fs::read(dir.join("config/schema-index-cn-20261212-34ee58-10487.json")).unwrap();
+        let sha_10487 = "45f7976a63cdf001c1c7b5bf6c6042a236b76b936a6f977f69858d80a8b63c2f";
+        let json: serde_json::Value = serde_json::from_slice(&raw_10487).unwrap();
+        let real_names: Vec<String> = json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_string())
+            .collect();
+
+        let dict_builtin = SchemaDictionary::load_for_build(
+            &dir,
+            Some("6dd09ae9028d6609da4911cf499d710a5d7fc5cf81e114cb843ce0962618dd9a"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+        let dict_remote = SchemaDictionary::from_bytes(
+            "remote-10487".to_string(),
+            10487,
+            sha_10487,
+            &raw_10487,
+        )
+        .unwrap();
+        let dict_local =
+            SchemaDictionary::from_runtime_names("local-10487".to_string(), real_names).unwrap();
+
+        assert_eq!(dict_builtin.source, SchemaSource::Builtin);
+        assert_eq!(dict_remote.source, SchemaSource::RemoteSigned);
+        assert_eq!(dict_local.source, SchemaSource::LocalRuntime);
+
+        let set_f = |m: &mut DynamicMessage, name: &str, v: Value| {
+            let f = m
+                .descriptor()
+                .fields()
+                .find(|fd| fd.name() == name)
+                .unwrap();
+            m.set_field(&f, v);
+        };
+        let sub_desc = |parent: &prost_reflect::MessageDescriptor, field: &str| {
+            let f = parent.fields().find(|fd| fd.name() == field).unwrap();
+            match f.kind() {
+                Kind::Message(d) => d,
+                _ => panic!("expected message field {field}"),
+            }
+        };
+
+        let aoi_prop_desc = schema.method_descriptor(10).unwrap().clone();
+        let create_desc = schema.method_descriptor(12).unwrap().clone();
+        let prop_item_desc = sub_desc(&aoi_prop_desc, "props");
+        let prop_value_desc = sub_desc(&prop_item_desc, "name");
+
+        let encode_rpc = |mi: u16, msg: &DynamicMessage| {
+            let mut body = mi.to_le_bytes().to_vec();
+            body.extend_from_slice(&msg.encode_to_vec());
+            body
+        };
+
+        let mut create_npc = DynamicMessage::new(create_desc.clone());
+        set_f(&mut create_npc, "name", Value::Bytes(b"Npc".to_vec().into()));
+        set_f(
+            &mut create_npc,
+            "id",
+            Value::Bytes(b"proof_boss".to_vec().into()),
+        );
+        set_f(&mut create_npc, "guid", Value::U64(401));
+        let rpc_npc = encode_rpc(12, &create_npc);
+
+        let mut create_space = DynamicMessage::new(create_desc);
+        set_f(
+            &mut create_space,
+            "name",
+            Value::Bytes(b"SpaceData".to_vec().into()),
+        );
+        set_f(
+            &mut create_space,
+            "id",
+            Value::Bytes(b"proof_space".to_vec().into()),
+        );
+        set_f(&mut create_space, "guid", Value::U64(402));
+        let rpc_space = encode_rpc(12, &create_space);
+
+        let mut pv_sid_name = DynamicMessage::new(prop_value_desc.clone());
+        set_f(
+            &mut pv_sid_name,
+            "sindex",
+            Value::U32(dict_remote.index_of("dungeon_sid").unwrap()),
+        );
+        let mut pv_sid_val = DynamicMessage::new(prop_value_desc);
+        set_f(&mut pv_sid_val, "ivalue", Value::I64(250));
+        let mut sid_item = DynamicMessage::new(prop_item_desc);
+        set_f(&mut sid_item, "oper", Value::U32(7));
+        set_f(&mut sid_item, "path", Value::List(vec![Value::Message(pv_sid_name)]));
+        set_f(&mut sid_item, "value", Value::Message(pv_sid_val));
+        let mut prop_space = DynamicMessage::new(aoi_prop_desc);
+        set_f(&mut prop_space, "guid", Value::U64(402));
+        set_f(
+            &mut prop_space,
+            "props",
+            Value::List(vec![Value::Message(sid_item)]),
+        );
+        let rpc_space_sid = encode_rpc(10, &prop_space);
+
+        let proof = DecoderProof {
+            payload: "eyJmb3JtYXQiOjF9".to_string(),
+            signature: "c2lnbmF0dXJl".to_string(),
+        };
+
+        let run_worker = |dict: SchemaDictionary| -> (EncounterIdentityContext, EncounterIdentityContext) {
+            let worker_schema = GateClientSchema::load_from_resources(&dir).unwrap();
+            let mut worker = ProtoDecoderWorker::new(worker_schema, dict, FxHashMap::default())
+                .with_decoder_proof(Some(proof.clone()));
+            let out_npc = worker.decode_body(&rpc_npc).unwrap();
+            let npc_ctx = out_npc
+                .encounter_events
+                .into_iter()
+                .find_map(|e| match e {
+                    EncounterEvent::Identity(c) => Some(c),
+                    _ => None,
+                })
+                .expect("mid-instance NPC identity emitted");
+            worker.decode_body(&rpc_space).unwrap();
+            let out_space = worker.decode_body(&rpc_space_sid).unwrap();
+            let space_ctx = out_space
+                .encounter_events
+                .into_iter()
+                .find_map(|e| match e {
+                    EncounterEvent::Identity(c) => Some(c),
+                    _ => None,
+                })
+                .expect("SpaceData identity emitted");
+            (npc_ctx, space_ctx)
+        };
+
+        let (remote_npc, remote_space) = run_worker(dict_remote);
+        assert_eq!(remote_npc.decoder_proof.as_ref(), Some(&proof));
+        assert_eq!(remote_space.decoder_proof.as_ref(), Some(&proof));
+        let remote_val = serde_json::to_value(&remote_space).unwrap();
+        assert_eq!(remote_val["decoderProof"]["payload"], "eyJmb3JtYXQiOjF9");
+        assert_eq!(remote_val["decoderProof"]["signature"], "c2lnbmF0dXJl");
+
+        let (builtin_npc, builtin_space) = run_worker(dict_builtin);
+        assert_eq!(builtin_npc.decoder_proof, None);
+        assert_eq!(builtin_space.decoder_proof, None);
+        let builtin_val = serde_json::to_value(&builtin_space).unwrap();
+        assert!(builtin_val.get("decoderProof").is_none());
+
+        let (local_npc, local_space) = run_worker(dict_local);
+        assert_eq!(local_npc.decoder_proof, None);
+        assert_eq!(local_space.decoder_proof, None);
+        let local_val = serde_json::to_value(&local_space).unwrap();
+        assert!(local_val.get("decoderProof").is_none());
+
+        // Legacy JSON without `decoderProof` deserializes cleanly with `None`.
+        let parsed_legacy: EncounterIdentityContext = serde_json::from_value(builtin_val).unwrap();
+        assert_eq!(parsed_legacy.decoder_proof, None);
     }
 }

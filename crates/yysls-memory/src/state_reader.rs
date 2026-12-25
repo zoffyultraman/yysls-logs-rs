@@ -127,6 +127,10 @@ impl Win32ProcessReader {
         }
         Ok(Self { handle })
     }
+
+    pub(crate) fn raw_handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.handle
+    }
 }
 
 #[cfg(windows)]

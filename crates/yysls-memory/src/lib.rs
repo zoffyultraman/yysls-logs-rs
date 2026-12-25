@@ -3,7 +3,14 @@ pub mod candidates;
 pub mod decoder_profiles;
 pub mod discover;
 pub mod fingerprint;
+pub mod runtime_schema;
 pub mod state_reader;
+
+pub use decoder_profiles::{
+    RemoteResolveOutcome, VerifiedProofPreset, collect_verified_presets_from_reader,
+    verify_decoder_proof,
+};
+pub use runtime_schema::{RuntimeSchemaOutcome, try_extract_runtime_schema_win32};
 
 #[cfg(test)]
 mod tests {

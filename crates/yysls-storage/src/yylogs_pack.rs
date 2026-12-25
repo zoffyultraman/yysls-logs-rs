@@ -138,6 +138,27 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Reject sessions whose `capture/manifest.json` was produced with an unverified local
+/// runtime schema dictionary (`local-runtime-schema`) or explicitly marked `uploadEligible: false`.
+pub fn assert_upload_eligible_manifest(manifest: Option<&Value>) -> Result<()> {
+    let Some(doc) = manifest else {
+        return Ok(());
+    };
+    let is_local_only = doc
+        .get("schemaSource")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("local-runtime-schema"))
+        || doc
+            .pointer("/propertySchemaProfile/source")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("local-runtime-schema"))
+        || doc.get("uploadEligible").and_then(|v| v.as_bool()) == Some(false);
+    if is_local_only {
+        bail!("该会话使用本地运行期协议字典（仅本地浮窗），未获官网签名校验，禁止打包上传至官网");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageFileEntry {
     pub path: String,
@@ -1101,6 +1122,15 @@ where
     }
     if destination.exists() {
         bail!("Destination already exists: {}", destination.display());
+    }
+
+    let manifest_path = capture.join("manifest.json");
+    if manifest_path.is_file() {
+        let raw = fs::read(&manifest_path)
+            .with_context(|| format!("读取会话清单失败：{}", manifest_path.display()))?;
+        let manifest: Value = serde_json::from_slice(strip_utf8_bom(&raw))
+            .with_context(|| format!("会话清单 JSON 无效：{}", manifest_path.display()))?;
+        assert_upload_eligible_manifest(Some(&manifest))?;
     }
 
     let mut files: Vec<(String, PathBuf, u64, Option<SystemTime>)> = Vec::new();

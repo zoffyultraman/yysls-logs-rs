@@ -25,11 +25,14 @@ use yysls_memory::auto_adapt::{
 use yysls_memory::candidates::{
     CandidateSelector, ConnectionCandidate, RoutingHint, build_candidates, still_bound,
 };
-use yysls_memory::decoder_profiles::{ClientBuildCatalog, ClientBuildProfile, ProfileResolver};
+use yysls_memory::decoder_profiles::{
+    ClientBuildCatalog, ClientBuildProfile, ProfileResolver, RemoteResolveOutcome,
+};
 use yysls_memory::discover::{DiscoveredGame, DiscoveryStatus, discover_game};
 use yysls_memory::fingerprint::{
     GameDataProfile, assert_same_game_data, read_game_data_profile, sha256_file,
 };
+use yysls_memory::runtime_schema::{RuntimeSchemaOutcome, try_extract_runtime_schema_win32};
 use yysls_memory::state_reader::{Rc4SnapshotResult, StateReadFailure, TransportProtocol};
 use yysls_proto::descriptor::GateClientSchema;
 use yysls_proto::framing::{BlockStream, EmittedBlock, FragmentMeta};
@@ -38,7 +41,7 @@ use yysls_proto::kcp::{
     unwrap_datagram, unwrap_sn,
 };
 use yysls_proto::rc4::{AlignConfig, AlignmentResult, Rc4State, align_late_state};
-use yysls_proto::schema_dict::SchemaDictionary;
+use yysls_proto::schema_dict::{DecoderProof, SchemaDictionary, SchemaSource};
 use yysls_proto::streams::{DecodedRpcOutput, ProtoDecoderWorker};
 use yysls_proto::tcp::{DecryptedChunk, OrderedCipher, TcpGapEvent, TcpPacket};
 
@@ -47,6 +50,8 @@ const PRE_SNAPSHOT_WAIT: Duration = Duration::from_secs(6);
 const POST_SNAPSHOT_WAIT_TCP: Duration = Duration::from_secs(12);
 const POST_SNAPSHOT_WAIT_KCP: Duration = Duration::from_secs(6);
 const GAP_TIMEOUT_MS: i64 = 3_000;
+pub(crate) const UNAVAILABLE_DIAG_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+pub(crate) const RUNTIME_SCHEMA_RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 /// Single monotonic millisecond clock shared across TCP/KCP gap timers (`push`/`drain`/`tick`
 /// and KCP `future_runs`) so QPC-derived Npcap `observed_at_ms` drift or wall-clock steps
@@ -91,6 +96,10 @@ pub struct LiveSessionMetadata {
     pub transport: TransportProtocol,
     pub capture_interface: String,
     pub schema_preset: usize,
+    pub schema_profile_id: String,
+    pub schema_sha256: String,
+    pub schema_source: SchemaSource,
+    pub decoder_proof: Option<DecoderProof>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +119,101 @@ pub enum CaptureServiceEvent {
     SessionEnded {
         reason: String,
     },
+    Diagnostic {
+        level: &'static str,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SchemaCacheKey {
+    pub pid: u32,
+    pub process_start_filetime: u64,
+    pub image_sha256: String,
+    pub manifest_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedResolvedSchema {
+    pub key: SchemaCacheKey,
+    pub dict: SchemaDictionary,
+    pub decoder_proof: Option<DecoderProof>,
+    pub remote_profile: Option<ClientBuildProfile>,
+}
+
+impl CachedResolvedSchema {
+    pub(crate) fn matches_key(&self, key: &SchemaCacheKey) -> bool {
+        self.key == *key
+    }
+
+    pub(crate) fn reusable_for_source(
+        &self,
+        key: &SchemaCacheKey,
+        source: SchemaSource,
+    ) -> Option<(SchemaDictionary, Option<DecoderProof>)> {
+        if self.matches_key(key) && self.dict.source == source {
+            Some((
+                self.dict.clone(),
+                sanitize_decoder_proof(self.dict.source, self.decoder_proof.clone()),
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuntimeSchemaBackoff {
+    key: Option<SchemaCacheKey>,
+    consecutive_unavailable: u32,
+    next_scan_at: Option<Instant>,
+    last_diag_at: Option<Instant>,
+}
+
+impl RuntimeSchemaBackoff {
+    pub(crate) fn reset(&mut self) {
+        self.key = None;
+        self.consecutive_unavailable = 0;
+        self.next_scan_at = None;
+        self.last_diag_at = None;
+    }
+
+    pub(crate) fn sync_key(&mut self, key: &SchemaCacheKey) {
+        if self.key.as_ref() != Some(key) {
+            self.reset();
+        }
+    }
+
+    pub(crate) fn is_scan_backed_off(&self, key: &SchemaCacheKey, now: Instant) -> bool {
+        self.key.as_ref() == Some(key) && self.next_scan_at.is_some_and(|until| now < until)
+    }
+
+    /// Record a Tier 5 `Unavailable` outcome at `now`:
+    /// - Allows 1 quick retry on the next 20s tick (catches brief post-login race), then backs
+    ///   off further live-memory scans for `RUNTIME_SCHEMA_RETRY_BACKOFF` (5 minutes).
+    /// - Returns `true` iff a `Diagnostic` log should be emitted, strictly rate-limited by
+    ///   `(SchemaCacheKey, Instant)` over `UNAVAILABLE_DIAG_COOLDOWN` (never comparing volatile
+    ///   reason text such as `{elapsed_ms}`).
+    pub(crate) fn record_unavailable(&mut self, key: &SchemaCacheKey, now: Instant) -> bool {
+        if self.key.as_ref() != Some(key) {
+            self.reset();
+            self.key = Some(key.clone());
+        }
+        self.consecutive_unavailable = self.consecutive_unavailable.saturating_add(1);
+        if self.consecutive_unavailable >= 2 {
+            self.next_scan_at = Some(now + RUNTIME_SCHEMA_RETRY_BACKOFF);
+        } else {
+            self.next_scan_at = None;
+        }
+        let should_log = match self.last_diag_at {
+            Some(prev_at) => now.saturating_duration_since(prev_at) >= UNAVAILABLE_DIAG_COOLDOWN,
+            None => true,
+        };
+        if should_log {
+            self.last_diag_at = Some(now);
+        }
+        should_log
+    }
 }
 
 /// Pure-logic TCP initialization stream assembler + RC4 late-state aligner (unit-testable offline!).
@@ -729,6 +833,205 @@ impl Drop for CaptureServiceHandle {
     }
 }
 
+fn short_hex(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+pub(crate) fn emit_diagnostic(
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+    level: &'static str,
+    message: impl Into<String>,
+) {
+    let _ = tx.send_blocking(CaptureServiceEvent::Diagnostic {
+        level,
+        message: message.into(),
+    });
+}
+
+pub(crate) fn sanitize_decoder_proof(
+    source: SchemaSource,
+    proof: Option<DecoderProof>,
+) -> Option<DecoderProof> {
+    if source == SchemaSource::RemoteSigned {
+        proof
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_live_session_metadata(
+    session_id: String,
+    pid: u32,
+    client_build_sha256: String,
+    game_data: GameDataProfile,
+    transport: TransportProtocol,
+    capture_interface: String,
+    schema_preset: usize,
+    schema_profile_id: String,
+    schema_sha256: String,
+    schema_source: SchemaSource,
+    decoder_proof: Option<DecoderProof>,
+) -> LiveSessionMetadata {
+    LiveSessionMetadata {
+        session_id,
+        pid,
+        client_build_sha256,
+        game_data,
+        transport,
+        capture_interface,
+        schema_preset,
+        schema_profile_id,
+        schema_sha256,
+        schema_source,
+        decoder_proof: sanitize_decoder_proof(schema_source, decoder_proof),
+    }
+}
+
+pub(crate) fn format_live_ready_status(
+    transport: TransportProtocol,
+    interface: &str,
+    schema_profile_id: &str,
+    schema_preset: usize,
+    schema_source: SchemaSource,
+) -> (&'static str, String) {
+    if schema_source == SchemaSource::LocalRuntime {
+        (
+            "采集已就绪（仅本地）",
+            format!(
+                "{transport:?} · {interface} · {schema_profile_id} ({schema_preset}) · local-runtime-schema · 仅本地浮窗"
+            ),
+        )
+    } else {
+        (
+            "采集已就绪",
+            format!("{transport:?} · {interface} · {schema_profile_id} ({schema_preset})"),
+        )
+    }
+}
+
+pub(crate) fn format_waiting_schema_detail(
+    image_sha256: &str,
+    manifest_sha256: Option<&str>,
+    remote_last_error: Option<&str>,
+) -> String {
+    let short_sha = short_hex(image_sha256, 12);
+    let manifest_suffix = manifest_sha256
+        .filter(|s| !s.is_empty())
+        .map(|gd| format!("（MANIFEST {}）", short_hex(gd, 8)))
+        .unwrap_or_default();
+    match remote_last_error.filter(|s| !s.trim().is_empty()) {
+        None => format!(
+            "等待新版协议字典适配：官网尚未发布 {short_sha} 协议字典{manifest_suffix}，每 5 分钟自动检查"
+        ),
+        Some(err) => format!(
+            "等待新版协议字典适配：获取 {short_sha}{manifest_suffix} 官网协议字典失败（{err}），每 5 分钟自动检查"
+        ),
+    }
+}
+
+struct RemoteResolveResult {
+    profile: ClientBuildProfile,
+    dict: Option<SchemaDictionary>,
+    decoder_proof: Option<DecoderProof>,
+}
+
+fn resolve_remote_profile_and_dict(
+    resolver: &mut Option<ProfileResolver>,
+    resolver_init_error: Option<&str>,
+    image_sha256: &str,
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+    remote_attempted: &mut bool,
+    remote_last_error: &mut Option<String>,
+) -> Option<RemoteResolveResult> {
+    *remote_attempted = true;
+    let short_sha = short_hex(image_sha256, 12);
+    let Some(res) = resolver.as_mut() else {
+        *remote_last_error = resolver_init_error
+            .map(ToString::to_string)
+            .or_else(|| Some("远端解码配置解析器不可用".to_string()));
+        return None;
+    };
+
+    match res.resolve_detailed(image_sha256) {
+        Ok(RemoteResolveOutcome::Verified {
+            profile: verified,
+            from_cache,
+        }) => {
+            *remote_last_error = None;
+            if !from_cache {
+                emit_diagnostic(
+                    tx,
+                    "info",
+                    format!(
+                        "已获取并验签官网解码配置 {short_sha} (profile={}, schema={} count={})",
+                        verified.profile.id, verified.schema.id, verified.schema.count
+                    ),
+                );
+            }
+            match SchemaDictionary::from_bytes_with_source(
+                verified.schema.id.clone(),
+                verified.schema.count,
+                &verified.schema.sha256,
+                &verified.dictionary_bytes,
+                SchemaSource::RemoteSigned,
+            ) {
+                Ok(dict) => {
+                    let proof = DecoderProof {
+                        payload: verified.envelope.payload,
+                        signature: verified.envelope.signature,
+                    };
+                    Some(RemoteResolveResult {
+                        profile: verified.profile,
+                        dict: Some(dict),
+                        decoder_proof: Some(proof),
+                    })
+                }
+                Err(e) => {
+                    let err_msg = format!("远端协议字典解析失败: {e}");
+                    emit_diagnostic(
+                        tx,
+                        "warn",
+                        format!("官网解码配置 {short_sha} 的协议字典解析失败：{e}"),
+                    );
+                    *remote_last_error = Some(err_msg);
+                    Some(RemoteResolveResult {
+                        profile: verified.profile,
+                        dict: None,
+                        decoder_proof: None,
+                    })
+                }
+            }
+        }
+        Ok(RemoteResolveOutcome::NotPublished) => {
+            *remote_last_error = None;
+            emit_diagnostic(
+                tx,
+                "info",
+                format!("官网尚未发布 {short_sha} 解码配置（404），5 分钟后自动重试"),
+            );
+            None
+        }
+        Ok(RemoteResolveOutcome::BackedOff {
+            remaining: _,
+            last_error,
+        }) => {
+            *remote_last_error = last_error;
+            None
+        }
+        Err(e) => {
+            let err_str = e.to_string();
+            emit_diagnostic(
+                tx,
+                "warn",
+                format!("拉取/验签官网解码配置 {short_sha} 失败：{err_str}（5 分钟后自动重试）"),
+            );
+            *remote_last_error = Some(err_str);
+            None
+        }
+    }
+}
+
 fn emit_status(
     tx: &async_channel::Sender<CaptureServiceEvent>,
     kind: CaptureStatusKind,
@@ -791,13 +1094,34 @@ fn run_capture_service_loop(
         );
         return;
     };
-    let mut resolver = ProfileResolver::new(data_dir, resources_dir).ok();
+    let (mut resolver, resolver_init_error) = match ProfileResolver::new(data_dir, resources_dir) {
+        Ok(r) => (Some(r), None),
+        Err(e) => {
+            let msg = format!("远端解码配置解析器初始化失败（将仅使用内置/本地配置）：{e}");
+            emit_diagnostic(tx, "warn", &msg);
+            (None, Some(msg))
+        }
+    };
+    let resource_rules: Vec<(u32, i64)> =
+        match yysls_domain::policy::DomainContext::load(resources_dir) {
+            Ok(d) => d.resource_change_rules().into_iter().collect(),
+            Err(e) => {
+                emit_diagnostic(
+                    tx,
+                    "warn",
+                    format!("加载 DomainContext 失败（resource_rules 退化为空）：{e}"),
+                );
+                Vec::new()
+            }
+        };
     let mut selector = CandidateSelector::new();
     let hint_file = data_dir.join("validated-connection.json");
     let mut last_hint: Option<RoutingHint> = std::fs::read(&hint_file)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
     let mut cached_exe_hash: Option<(String, String)> = None;
+    let mut cached_schema: Option<CachedResolvedSchema> = None;
+    let mut runtime_backoff = RuntimeSchemaBackoff::default();
 
     emit_status(
         tx,
@@ -812,6 +1136,8 @@ fn run_capture_service_loop(
     while !stop.load(Ordering::Relaxed) {
         let mut game = match discover_game(None, None, None) {
             DiscoveryStatus::WaitingGame => {
+                cached_schema = None;
+                runtime_backoff.reset();
                 emit_status(
                     tx,
                     CaptureStatusKind::WaitingGame,
@@ -892,28 +1218,75 @@ fn run_capture_service_loop(
             },
         };
 
-        // Resolve profile:
-        // 1. Built-in `config/client-build.json`
-        // 2. Ed25519-signed remote `decoder-profiles`
-        // 3. Cached local auto-adapted profile (`local-adapted-profiles/<sha>.json`)
-        // 4. Live read-only auto-adaptation (strictly `.data` Lua proof + RC4 S-box validation)
+        // Read HD MANIFEST fingerprint upfront BEFORE profile/schema resolution, connection
+        // checks, candidate selection, Npcap open, Initializing status, or Phase A/B/C buffering.
+        let game_data = read_game_data_profile(&game.module_path);
+        let schema_key = SchemaCacheKey {
+            pid: game.pid,
+            process_start_filetime: game.process_start_filetime,
+            image_sha256: image_sha256.clone(),
+            manifest_sha256: game_data.manifest_sha256.clone(),
+        };
+        if cached_schema
+            .as_ref()
+            .is_some_and(|c| !c.matches_key(&schema_key))
+        {
+            cached_schema = None;
+        }
+        runtime_backoff.sync_key(&schema_key);
+
+        // Unified fail-fast Profile + Schema resolution:
+        // Fast-path only verified RemoteSigned cache entries; NEVER short-circuit LocalRuntime
+        // before Tier 2 so ProfileResolver always upgrades LocalRuntime -> RemoteSigned once
+        // backoff expires.
         let mut used_local_adapted = false;
-        let mut remote_dict: Option<SchemaDictionary> = None;
-        let profile: ClientBuildProfile = if let Some(p) = catalog.get(&image_sha256) {
-            p.clone()
+        let mut profile: ClientBuildProfile;
+        let dict: SchemaDictionary;
+        let decoder_proof: Option<DecoderProof>;
+
+        let cached_remote = cached_schema
+            .as_ref()
+            .filter(|c| c.matches_key(&schema_key) && c.dict.source == SchemaSource::RemoteSigned)
+            .and_then(|c| {
+                c.remote_profile.as_ref().map(|p| {
+                    (
+                        p.clone(),
+                        c.dict.clone(),
+                        sanitize_decoder_proof(c.dict.source, c.decoder_proof.clone()),
+                    )
+                })
+            });
+
+        if let Some((cached_prof, cached_dict, cached_proof)) = cached_remote {
+            profile = cached_prof;
+            dict = cached_dict;
+            decoder_proof = cached_proof;
         } else {
-            let remote_verified = resolver
-                .as_mut()
-                .and_then(|res| res.resolve(&image_sha256).ok().flatten());
-            if let Some(verified) = remote_verified {
-                remote_dict = SchemaDictionary::from_bytes(
-                    verified.schema.id.clone(),
-                    verified.schema.count,
-                    &verified.schema.sha256,
-                    &verified.dictionary_bytes,
-                )
-                .ok();
-                verified.profile
+            let mut remote_attempted = false;
+            let mut remote_last_error: Option<String> = None;
+            let mut remote_dict: Option<SchemaDictionary> = None;
+            let mut remote_proof: Option<DecoderProof> = None;
+            let mut remote_verified_profile: Option<ClientBuildProfile> = None;
+
+            // Step 1: Resolve ClientBuildProfile:
+            //   Tier 1: Built-in `config/client-build.json`
+            //   Tier 2: Ed25519-signed remote `decoder-profiles`
+            //   Tier 3: Cached local auto-adapted profile (`local-adapted-profiles/<sha>.json`)
+            //   Tier 4: Live read-only auto-adaptation (`.data` Lua proof + RC4 S-box validation)
+            profile = if let Some(p) = catalog.get(&image_sha256) {
+                p.clone()
+            } else if let Some(remote) = resolve_remote_profile_and_dict(
+                &mut resolver,
+                resolver_init_error.as_deref(),
+                &image_sha256,
+                tx,
+                &mut remote_attempted,
+                &mut remote_last_error,
+            ) {
+                remote_dict = remote.dict;
+                remote_proof = remote.decoder_proof;
+                remote_verified_profile = Some(remote.profile.clone());
+                remote.profile
             } else if let Some(cached) = load_cached_adapted_profile(data_dir, &image_sha256) {
                 used_local_adapted = true;
                 cached
@@ -924,7 +1297,7 @@ fn run_capture_service_loop(
                     "正在自动适配新版客户端",
                     format!(
                         "官网尚未发布 {} 签名配置，正在只读探测 Lua 根节点与 RC4 结构…",
-                        &image_sha256[..image_sha256.len().min(12)]
+                        short_hex(&image_sha256, 12)
                     ),
                     Some(game.pid),
                     None,
@@ -950,7 +1323,7 @@ fn run_capture_service_loop(
                             "自动适配完成",
                             format!(
                                 "已适配 {} (lua={}, wrap={}, rc4={}, rpc={})",
-                                &image_sha256[..image_sha256.len().min(8)],
+                                short_hex(&image_sha256, 8),
                                 prof.state_offsets.lua_root_rva,
                                 prof.state_offsets.wrapper_vtable_rva,
                                 prof.state_offsets.rc4_vtable_rva,
@@ -1002,7 +1375,7 @@ fn run_capture_service_loop(
                             "等待版本适配",
                             format!(
                                 "{label} 客户端 {} 自动适配未通过：{e}",
-                                &image_sha256[..image_sha256.len().min(12)]
+                                short_hex(&image_sha256, 12)
                             ),
                             Some(game.pid),
                             None,
@@ -1014,10 +1387,232 @@ fn run_capture_service_loop(
                         continue;
                     }
                 }
-            }
-        };
+            };
 
-        let game_data = read_game_data_profile(&game.module_path);
+            // Step 2: Resolve SchemaDictionary immediately:
+            //   (a) Tier 2 already yielded `remote_dict` -> SchemaSource::RemoteSigned + decoder_proof
+            //   (b) Built-in `SchemaDictionary::load_for_build` -> SchemaSource::Builtin
+            //   (c) Data-only `MANIFEST` bump fallthrough: if `!remote_attempted`, query Tier 2 now
+            //   (d) Tier 5 local runtime schema fallback (ONLY when Tier 1 & Tier 2 failed/404)
+            if let Some(d) = remote_dict {
+                let proof = sanitize_decoder_proof(d.source, remote_proof);
+                cached_schema = Some(CachedResolvedSchema {
+                    key: schema_key.clone(),
+                    dict: d.clone(),
+                    decoder_proof: proof.clone(),
+                    remote_profile: remote_verified_profile.or_else(|| Some(profile.clone())),
+                });
+                runtime_backoff.reset();
+                dict = d;
+                decoder_proof = proof;
+            } else if let Some((cached_builtin, _)) = cached_schema
+                .as_ref()
+                .and_then(|c| c.reusable_for_source(&schema_key, SchemaSource::Builtin))
+            {
+                runtime_backoff.reset();
+                dict = cached_builtin;
+                decoder_proof = None;
+            } else {
+                match SchemaDictionary::load_for_build(
+                    resources_dir,
+                    Some(&image_sha256),
+                    game_data.manifest_sha256.as_deref(),
+                ) {
+                    Ok(builtin_dict) => {
+                        cached_schema = Some(CachedResolvedSchema {
+                            key: schema_key.clone(),
+                            dict: builtin_dict.clone(),
+                            decoder_proof: None,
+                            remote_profile: None,
+                        });
+                        runtime_backoff.reset();
+                        dict = builtin_dict;
+                        decoder_proof = None;
+                    }
+                    Err(builtin_err) => {
+                        // (c) Data-only MANIFEST bump fallthrough: call Tier 2 if not yet tried.
+                        let fallthrough_remote = if !remote_attempted {
+                            resolve_remote_profile_and_dict(
+                                &mut resolver,
+                                resolver_init_error.as_deref(),
+                                &image_sha256,
+                                tx,
+                                &mut remote_attempted,
+                                &mut remote_last_error,
+                            )
+                        } else {
+                            None
+                        };
+
+                        if let Some(RemoteResolveResult {
+                            profile: verified_prof,
+                            dict: Some(d),
+                            decoder_proof: proof_opt,
+                        }) = fallthrough_remote
+                        {
+                            let proof = sanitize_decoder_proof(d.source, proof_opt);
+                            profile = verified_prof.clone();
+                            used_local_adapted = false;
+                            cached_schema = Some(CachedResolvedSchema {
+                                key: schema_key.clone(),
+                                dict: d.clone(),
+                                decoder_proof: proof.clone(),
+                                remote_profile: Some(verified_prof),
+                            });
+                            runtime_backoff.reset();
+                            dict = d;
+                            decoder_proof = proof;
+                        } else if let Some((cached_local, _)) =
+                            cached_schema.as_ref().and_then(|c| {
+                                c.reusable_for_source(&schema_key, SchemaSource::LocalRuntime)
+                            })
+                        {
+                            // Reuse already-extracted LocalRuntime schema across candidate retries
+                            // while Tier 2 is backed off or not yet published.
+                            dict = cached_local;
+                            decoder_proof = None;
+                        } else if runtime_backoff.is_scan_backed_off(&schema_key, Instant::now()) {
+                            // Tier 5 live-memory scan is backed off (5m after 2 consecutive
+                            // Unavailable results); keep 20s loop responsive to Tier 2 backoff
+                            // expiry, MANIFEST changes, game exit, and stop requests.
+                            emit_status(
+                                tx,
+                                CaptureStatusKind::WaitingProfileAdaptation,
+                                "等待新版协议字典适配",
+                                format_waiting_schema_detail(
+                                    &image_sha256,
+                                    game_data.manifest_sha256.as_deref(),
+                                    remote_last_error.as_deref(),
+                                ),
+                                Some(game.pid),
+                                None,
+                                None,
+                            );
+                            if sleep_interruptible(stop, Duration::from_secs(20)) {
+                                break;
+                            }
+                            continue;
+                        } else {
+                            // (d) Tier 5 read-only local runtime schema fallback
+                            match try_extract_runtime_schema_win32(
+                                game.pid,
+                                game.image_base,
+                                &game.module_path,
+                                &image_sha256,
+                                game_data.manifest_sha256.as_deref(),
+                                &profile,
+                                data_dir,
+                            ) {
+                                RuntimeSchemaOutcome::Extracted(local_dict) => {
+                                    if local_dict.source != SchemaSource::LocalRuntime {
+                                        if runtime_backoff
+                                            .record_unavailable(&schema_key, Instant::now())
+                                        {
+                                            emit_diagnostic(
+                                                tx,
+                                                "warn",
+                                                format!(
+                                                    "本地运行期协议字典来源异常（期望 local-runtime-schema，实际 {}），已拒绝",
+                                                    local_dict.source.as_str()
+                                                ),
+                                            );
+                                        }
+                                        emit_status(
+                                            tx,
+                                            CaptureStatusKind::WaitingProfileAdaptation,
+                                            "等待新版协议字典适配",
+                                            format_waiting_schema_detail(
+                                                &image_sha256,
+                                                game_data.manifest_sha256.as_deref(),
+                                                remote_last_error.as_deref(),
+                                            ),
+                                            Some(game.pid),
+                                            None,
+                                            None,
+                                        );
+                                        if sleep_interruptible(stop, Duration::from_secs(20)) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    emit_diagnostic(
+                                        tx,
+                                        "info",
+                                        format!(
+                                            "已启用本地运行期协议字典（仅本地浮窗，不可上传）：profile={} count={} sha256={}",
+                                            local_dict.profile_id,
+                                            local_dict.preset_count,
+                                            short_hex(&local_dict.sha256, 12),
+                                        ),
+                                    );
+                                    cached_schema = Some(CachedResolvedSchema {
+                                        key: schema_key.clone(),
+                                        dict: local_dict.clone(),
+                                        decoder_proof: None,
+                                        remote_profile: None,
+                                    });
+                                    runtime_backoff.reset();
+                                    dict = local_dict;
+                                    decoder_proof = None;
+                                }
+                                RuntimeSchemaOutcome::NotReady(msg) => {
+                                    runtime_backoff.reset();
+                                    emit_status(
+                                        tx,
+                                        CaptureStatusKind::WaitingCharacter,
+                                        "等待进入角色",
+                                        msg,
+                                        Some(game.pid),
+                                        None,
+                                        None,
+                                    );
+                                    if sleep_interruptible(stop, Duration::from_secs(4)) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                RuntimeSchemaOutcome::Unavailable(reason) => {
+                                    if runtime_backoff
+                                        .record_unavailable(&schema_key, Instant::now())
+                                    {
+                                        emit_diagnostic(
+                                            tx,
+                                            "info",
+                                            format!(
+                                                "协议字典尚未适配 (client={}, MANIFEST={}): builtin={builtin_err}; runtime={reason}",
+                                                short_hex(&image_sha256, 12),
+                                                game_data
+                                                    .manifest_sha256
+                                                    .as_deref()
+                                                    .map(|gd| short_hex(gd, 8))
+                                                    .unwrap_or_else(|| "none".to_string()),
+                                            ),
+                                        );
+                                    }
+                                    emit_status(
+                                        tx,
+                                        CaptureStatusKind::WaitingProfileAdaptation,
+                                        "等待新版协议字典适配",
+                                        format_waiting_schema_detail(
+                                            &image_sha256,
+                                            game_data.manifest_sha256.as_deref(),
+                                            remote_last_error.as_deref(),
+                                        ),
+                                        Some(game.pid),
+                                        None,
+                                        None,
+                                    );
+                                    if sleep_interruptible(stop, Duration::from_secs(20)) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Pre-flight read-only connection readiness check
         let readiness = match check_game_connection_win32(&game, &profile) {
@@ -1040,6 +1635,12 @@ fn run_capture_service_loop(
             Err(e) => {
                 if used_local_adapted && matches!(e, StateReadFailure::StructureMismatch(_)) {
                     remove_cached_adapted_profile(data_dir, &image_sha256);
+                    if cached_schema
+                        .as_ref()
+                        .is_some_and(|c| c.dict.source == SchemaSource::LocalRuntime)
+                    {
+                        cached_schema = None;
+                    }
                 }
                 emit_status(
                     tx,
@@ -1146,7 +1747,9 @@ fn run_capture_service_loop(
             &image_sha256,
             &game_data,
             &profile,
-            remote_dict,
+            dict,
+            decoder_proof,
+            &resource_rules,
             &selected.candidate,
             resources_dir,
             &schema,
@@ -1244,7 +1847,9 @@ fn run_single_candidate_session(
     image_sha256: &str,
     game_data: &GameDataProfile,
     profile: &ClientBuildProfile,
-    remote_dict: Option<SchemaDictionary>,
+    dict: SchemaDictionary,
+    decoder_proof: Option<DecoderProof>,
+    resource_rules: &[(u32, i64)],
     candidate: &ConnectionCandidate,
     resources_dir: &Path,
     schema: &GateClientSchema,
@@ -1348,22 +1953,20 @@ fn run_single_candidate_session(
         bail!("初始化期间游戏已退出");
     }
 
-    // Phase D: Load matching property schema dictionary (never silently downgrade to legacy-10012!)
-    let dict = match remote_dict {
-        Some(d) => d,
-        None => SchemaDictionary::load_for_build(
-            resources_dir,
-            Some(image_sha256),
-            game_data.manifest_sha256.as_deref(),
-        )?,
-    };
+    // Phase D: Construct ProtoDecoderWorker from already-resolved SchemaDictionary,
+    // sanitized DecoderProof, and hoisted resource rules.
     let schema_preset = dict.preset_count;
     let schema_profile_id = dict.profile_id.clone();
+    let schema_sha256 = dict.sha256.clone();
+    let schema_source = dict.source;
+    let decoder_proof = sanitize_decoder_proof(schema_source, decoder_proof);
     let live_schema = GateClientSchema::load_from_resources(resources_dir)?;
-    let resource_rules = yysls_domain::policy::DomainContext::load(resources_dir)
-        .map(|d| d.resource_change_rules())
-        .unwrap_or_default();
-    let mut decoder = ProtoDecoderWorker::new(live_schema, dict, resource_rules);
+    let mut decoder = ProtoDecoderWorker::new(
+        live_schema,
+        dict,
+        resource_rules.iter().copied().collect(),
+    )
+    .with_decoder_proof(decoder_proof.clone());
 
     let mut announced_live = false;
     let announce_live = |announced: &mut bool, hint_slot: &mut Option<RoutingHint>| {
@@ -1384,26 +1987,32 @@ fn run_single_candidate_session(
             "{:016x}",
             Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
         );
-        let _ = tx.send_blocking(CaptureServiceEvent::SessionStarted(LiveSessionMetadata {
+        let meta = build_live_session_metadata(
             session_id,
-            pid: game.pid,
-            client_build_sha256: image_sha256.to_string(),
-            game_data: game_data.clone(),
-            transport: candidate.transport(),
-            capture_interface: candidate.interface().to_string(),
+            game.pid,
+            image_sha256.to_string(),
+            game_data.clone(),
+            candidate.transport(),
+            candidate.interface().to_string(),
             schema_preset,
-        }));
+            schema_profile_id.clone(),
+            schema_sha256.clone(),
+            schema_source,
+            decoder_proof.clone(),
+        );
+        let _ = tx.send_blocking(CaptureServiceEvent::SessionStarted(meta));
+        let (live_msg, live_detail) = format_live_ready_status(
+            candidate.transport(),
+            candidate.interface(),
+            &schema_profile_id,
+            schema_preset,
+            schema_source,
+        );
         emit_status(
             tx,
             CaptureStatusKind::LiveReady,
-            "采集已就绪",
-            format!(
-                "{:?} · {} · {} ({})",
-                candidate.transport(),
-                candidate.interface(),
-                schema_profile_id,
-                schema_preset
-            ),
+            live_msg,
+            live_detail,
             Some(game.pid),
             Some(candidate.transport()),
             Some(candidate.interface().to_string()),

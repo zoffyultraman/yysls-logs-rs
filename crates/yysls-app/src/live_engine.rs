@@ -23,6 +23,7 @@ use yysls_domain::policy::{
 };
 use yysls_domain::rdps_stream::{RdpsSnapshot, SimpleRdpsStream};
 use yysls_proto::msgpack_rpc::StatisticRpc;
+use yysls_proto::schema_dict::SchemaSource;
 use yysls_proto::streams::{
     BuffEvent, DecodedRpcOutput, EncounterEvent, EncounterIdentityContext, MonitorControlEvent,
 };
@@ -542,6 +543,7 @@ impl LiveOverlayEngine {
                 let _ = self.ledger.close();
                 self.write_session_completion("stopped", Some(&reason));
             }
+            CaptureServiceEvent::Diagnostic { .. } => {}
         }
     }
 
@@ -555,10 +557,27 @@ impl LiveOverlayEngine {
         self.write_session_completion("stopped", Some("session_rotated"));
 
         let gd_sha = meta.game_data.manifest_sha256.clone();
+        match meta.schema_source {
+            SchemaSource::Builtin => {
+                self.domain.set_local_runtime_preset(None);
+            }
+            SchemaSource::RemoteSigned => {
+                self.domain.set_local_runtime_preset(None);
+                if meta.decoder_proof.is_some() {
+                    self.domain
+                        .admit_verified_remote_preset(meta.schema_preset, gd_sha.as_deref());
+                }
+            }
+            SchemaSource::LocalRuntime => {
+                self.domain
+                    .set_local_runtime_preset(Some(meta.schema_preset));
+            }
+        }
         self.rdps = SimpleRdpsStream::with_game_data_identity(
             Arc::clone(&self.domain),
             GameDataIdentity::from_live_manifest(gd_sha),
         );
+        self.rdps.set_initial_schema_preset(Some(meta.schema_preset));
         self.live_buffs.clear();
         self.cooldown_estimates.clear();
         self.actor_hp.clear();
@@ -590,6 +609,22 @@ impl LiveOverlayEngine {
         let session_dir = logs_root.join(format!("{stamp}-{}", meta.pid));
         let capture_dir = session_dir.join("capture");
         if fs::create_dir_all(capture_dir.join("battles")).is_ok() {
+            let mut schema_profile_json = json!({
+                "id": meta.schema_profile_id,
+                "count": meta.schema_preset,
+                "sha256": meta.schema_sha256,
+                "source": meta.schema_source.as_str(),
+                "clientBuildSha256": meta.client_build_sha256,
+                "gameDataSha256": meta.game_data.manifest_sha256,
+                "legacyReplayFallback": false,
+            });
+            if meta.schema_source == SchemaSource::RemoteSigned {
+                if let Some(ref proof) = meta.decoder_proof {
+                    if let Some(obj) = schema_profile_json.as_object_mut() {
+                        obj.insert("decoderProof".to_string(), json!(proof));
+                    }
+                }
+            }
             let _ = atomic_write_json(
                 &capture_dir.join("manifest.json"),
                 &json!({
@@ -599,6 +634,9 @@ impl LiveOverlayEngine {
                     "clientBuildSha256": meta.client_build_sha256,
                     "gameData": meta.game_data,
                     "schemaPreset": meta.schema_preset,
+                    "schemaSource": meta.schema_source.as_str(),
+                    "uploadEligible": meta.schema_source.is_upload_eligible(),
+                    "propertySchemaProfile": schema_profile_json,
                 }),
             );
             self.session_capture_dir = Some(capture_dir);
@@ -2293,6 +2331,7 @@ mod tests {
                 dungeon_serial_id: 2,
             }],
             preset: 10487,
+            decoder_proof: None,
         };
 
         // Pull starts
@@ -2398,6 +2437,7 @@ mod tests {
                     dungeon_serial_id: 2,
                 }],
                 preset: 10487,
+                decoder_proof: None,
             }));
         init_out.attribute_events.push(AttributeEvent {
             target_actor_hash: Some(boss),
@@ -2452,6 +2492,7 @@ mod tests {
                 dungeon_game_id: None,
                 npcs: Vec::new(),
                 preset: 10487,
+                decoder_proof: None,
             },
         });
         engine.ingest_decoded(2, 15_000, "2026-12-25T00:00:15.000Z", kill_out);
@@ -2514,6 +2555,7 @@ mod tests {
                 dungeon_serial_id: 2,
             }],
             preset: 10487,
+            decoder_proof: None,
         };
         let ctx_s2 = EncounterIdentityContext {
             space_hash: s2,
@@ -2528,6 +2570,7 @@ mod tests {
                 dungeon_serial_id: 2,
             }],
             preset: 10487,
+            decoder_proof: None,
         };
         let ctx_s3 = EncounterIdentityContext {
             space_hash: s3,
@@ -2535,6 +2578,7 @@ mod tests {
             dungeon_game_id: None,
             npcs: Vec::new(),
             preset: 10487,
+            decoder_proof: None,
         };
 
         // 1. Open Boss 1 fight on S1 (枕月 挑战竞速) with HP & Qi weak active
@@ -2709,6 +2753,10 @@ mod tests {
             transport: TransportProtocol::Tcp,
             capture_interface: "test".to_string(),
             schema_preset: 10487,
+            schema_profile_id: "schema-10487".to_string(),
+            schema_sha256: "0".repeat(64),
+            schema_source: SchemaSource::Builtin,
+            decoder_proof: None,
         }));
         let doc3: Value =
             serde_json::from_slice(&fs::read(cap3.join("completion.json")).unwrap()).unwrap();
@@ -2738,6 +2786,10 @@ mod tests {
             transport: TransportProtocol::Kcp,
             capture_interface: "test".to_string(),
             schema_preset: 10487,
+            schema_profile_id: "schema-10487".to_string(),
+            schema_sha256: "0".repeat(64),
+            schema_source: SchemaSource::Builtin,
+            decoder_proof: None,
         }));
         assert_eq!(
             engine.rdps.game_data_identity(),
@@ -3080,5 +3132,165 @@ mod tests {
         assert_eq!(engine.boss_qi.extension_stacks, 0);
         assert!(!engine.current_fight_has_xueji);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn start_new_session_manages_schema_sources_manifests_and_rotation() {
+        use yysls_memory::fingerprint::GameDataProfile;
+        use yysls_memory::state_reader::TransportProtocol;
+        use yysls_proto::schema_dict::DecoderProof;
+        use yysls_storage::yylogs_pack::assert_upload_eligible_manifest;
+
+        struct CleanupDirs(Vec<PathBuf>);
+        impl Drop for CleanupDirs {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+
+        let (mut engine, tmp) = new_test_engine("schema_sources");
+        let mut cleanup = CleanupDirs(vec![tmp]);
+        let gd_sha = "e".repeat(64);
+        let local_preset = 10612usize;
+        let remote_preset = 10613usize;
+
+        assert!(!engine.domain.is_preset_validated(local_preset));
+        assert!(!engine.domain.is_preset_validated(remote_preset));
+        assert!(!engine.domain.is_verified_preset_for_game_data(&gd_sha, local_preset));
+        assert!(!engine.domain.is_verified_preset_for_game_data(&gd_sha, remote_preset));
+
+        // 1. LocalRuntime session: unlocks display/rDPS preset locally, NEVER verifies for game_data,
+        // NEVER writes decoderProof, and marks manifest.json uploadEligible=false.
+        engine.handle_capture_event(CaptureServiceEvent::SessionStarted(LiveSessionMetadata {
+            session_id: "sess-local".to_string(),
+            pid: 991_001,
+            client_build_sha256: "1".repeat(64),
+            game_data: GameDataProfile {
+                manifest_sha256: Some(gd_sha.clone()),
+            },
+            transport: TransportProtocol::Tcp,
+            capture_interface: "test".to_string(),
+            schema_preset: local_preset,
+            schema_profile_id: "runtime-10612".to_string(),
+            schema_sha256: "2".repeat(64),
+            schema_source: SchemaSource::LocalRuntime,
+            decoder_proof: Some(DecoderProof {
+                payload: "should-be-stripped".to_string(),
+                signature: "should-be-stripped".to_string(),
+            }),
+        }));
+        let cap_local = engine.session_capture_dir.clone().unwrap();
+        if let Some(parent) = cap_local.parent() {
+            cleanup.0.push(parent.to_path_buf());
+        }
+        assert!(engine.domain.is_preset_validated(local_preset));
+        assert!(!engine.domain.is_verified_preset_for_game_data(&gd_sha, local_preset));
+
+        let local_manifest: Value =
+            serde_json::from_slice(&fs::read(cap_local.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(local_manifest["schemaSource"], "local-runtime-schema");
+        assert_eq!(local_manifest["uploadEligible"], false);
+        assert_eq!(local_manifest["schemaPreset"], local_preset);
+        assert_eq!(
+            local_manifest["propertySchemaProfile"]["source"],
+            "local-runtime-schema"
+        );
+        assert!(
+            local_manifest["propertySchemaProfile"]
+                .get("decoderProof")
+                .is_none()
+        );
+        assert!(assert_upload_eligible_manifest(Some(&local_manifest)).is_err());
+
+        // 2. Rotation back to Builtin clears local_runtime_preset and writes uploadEligible=true.
+        engine.handle_capture_event(CaptureServiceEvent::SessionStarted(LiveSessionMetadata {
+            session_id: "sess-builtin".to_string(),
+            pid: 991_002,
+            client_build_sha256: "3".repeat(64),
+            game_data: GameDataProfile {
+                manifest_sha256: Some(gd_sha.clone()),
+            },
+            transport: TransportProtocol::Tcp,
+            capture_interface: "test".to_string(),
+            schema_preset: 10487,
+            schema_profile_id: "schema-10487".to_string(),
+            schema_sha256: "4".repeat(64),
+            schema_source: SchemaSource::Builtin,
+            decoder_proof: None,
+        }));
+        let cap_builtin = engine.session_capture_dir.clone().unwrap();
+        if let Some(parent) = cap_builtin.parent() {
+            cleanup.0.push(parent.to_path_buf());
+        }
+        assert!(!engine.domain.is_preset_validated(local_preset));
+        assert!(engine.domain.is_preset_validated(10487));
+
+        let builtin_manifest: Value =
+            serde_json::from_slice(&fs::read(cap_builtin.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(builtin_manifest["schemaSource"], "builtin");
+        assert_eq!(builtin_manifest["uploadEligible"], true);
+        assert_eq!(builtin_manifest["propertySchemaProfile"]["source"], "builtin");
+        assert!(
+            builtin_manifest["propertySchemaProfile"]
+                .get("decoderProof")
+                .is_none()
+        );
+        assert!(assert_upload_eligible_manifest(Some(&builtin_manifest)).is_ok());
+
+        // 3. RemoteSigned session with decoderProof admits verified remote preset & persists decoderProof.
+        engine.handle_capture_event(CaptureServiceEvent::SessionStarted(LiveSessionMetadata {
+            session_id: "sess-remote".to_string(),
+            pid: 991_003,
+            client_build_sha256: "5".repeat(64),
+            game_data: GameDataProfile {
+                manifest_sha256: Some(gd_sha.clone()),
+            },
+            transport: TransportProtocol::Kcp,
+            capture_interface: "test".to_string(),
+            schema_preset: remote_preset,
+            schema_profile_id: "schema-10613".to_string(),
+            schema_sha256: "6".repeat(64),
+            schema_source: SchemaSource::RemoteSigned,
+            decoder_proof: Some(DecoderProof {
+                payload: "{\"format\":1}".to_string(),
+                signature: "sig-b64".to_string(),
+            }),
+        }));
+        let cap_remote = engine.session_capture_dir.clone().unwrap();
+        if let Some(parent) = cap_remote.parent() {
+            cleanup.0.push(parent.to_path_buf());
+        }
+        assert!(engine.domain.is_preset_validated(remote_preset));
+        assert!(engine.domain.is_verified_preset_for_game_data(&gd_sha, remote_preset));
+
+        let remote_manifest: Value =
+            serde_json::from_slice(&fs::read(cap_remote.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(remote_manifest["schemaSource"], "remote-signed");
+        assert_eq!(remote_manifest["uploadEligible"], true);
+        assert_eq!(
+            remote_manifest["propertySchemaProfile"]["source"],
+            "remote-signed"
+        );
+        assert_eq!(
+            remote_manifest["propertySchemaProfile"]["decoderProof"]["payload"],
+            "{\"format\":1}"
+        );
+        assert_eq!(
+            remote_manifest["propertySchemaProfile"]["decoderProof"]["signature"],
+            "sig-b64"
+        );
+        assert!(assert_upload_eligible_manifest(Some(&remote_manifest)).is_ok());
+
+        // 4. Diagnostic events are ignored without mutating status fields
+        let prev_label = engine.status_label.clone();
+        engine.handle_capture_event(CaptureServiceEvent::Diagnostic {
+            level: "warn",
+            message: "test diagnostic".to_string(),
+        });
+        assert_eq!(engine.status_label, prev_label);
+
+        engine.flush_and_close();
     }
 }

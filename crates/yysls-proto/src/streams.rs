@@ -12,7 +12,7 @@ use crate::msgpack_rpc::{
     NumberTipEvent, StatisticRpc, WireIdentityEvent, decode_area_sync_events,
     decode_match_identities, decode_statistic_or_settlement, hash_actor_id, valid_nickname,
 };
-use crate::schema_dict::SchemaDictionary;
+use crate::schema_dict::{DecoderProof, SchemaDictionary, SchemaSource};
 use anyhow::{Result, bail};
 use prost_reflect::{DynamicMessage, ReflectMessage, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -138,6 +138,8 @@ pub struct EncounterIdentityContext {
     pub dungeon_game_id: Option<i64>,
     pub npcs: Vec<NpcIdentityRow>,
     pub preset: usize,
+    #[serde(rename = "decoderProof", default, skip_serializing_if = "Option::is_none")]
+    pub decoder_proof: Option<DecoderProof>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +324,7 @@ struct NpcMeta {
 pub struct ProtoDecoderWorker {
     schema: GateClientSchema,
     dict: SchemaDictionary,
+    decoder_proof: Option<DecoderProof>,
     // Shared entity tracking
     guids: FxHashMap<u64, ActorId>,
     classes: FxHashMap<ActorId, String>,
@@ -352,6 +355,7 @@ impl ProtoDecoderWorker {
         Self {
             schema,
             dict,
+            decoder_proof: None,
             guids: FxHashMap::default(),
             classes: FxHashMap::default(),
             known_names: FxHashMap::default(),
@@ -366,6 +370,15 @@ impl ProtoDecoderWorker {
             resource_rules,
             monitor_identity: None,
         }
+    }
+
+    /// Attach an optional Ed25519 remote decoder proof to emitted `EncounterIdentityContext`s.
+    ///
+    /// Defense-in-depth: strictly strips any proof unless `self.dict.source == SchemaSource::RemoteSigned`,
+    /// making it impossible for `Builtin` or `LocalRuntime` dictionaries to emit `decoderProof`.
+    pub fn with_decoder_proof(mut self, proof: Option<DecoderProof>) -> Self {
+        self.decoder_proof = proof.filter(|_| self.dict.source == SchemaSource::RemoteSigned);
+        self
     }
 
     pub fn schema(&self) -> &GateClientSchema {
@@ -920,6 +933,7 @@ impl ProtoDecoderWorker {
                             dungeon_game_id: None,
                             npcs,
                             preset: self.dict.preset_count,
+                            decoder_proof: self.decoder_proof.clone(),
                         }));
                 }
             }
@@ -1117,6 +1131,7 @@ impl ProtoDecoderWorker {
             dungeon_game_id: sp.dungeon_game_id,
             npcs,
             preset: self.dict.preset_count,
+            decoder_proof: self.decoder_proof.clone(),
         }
     }
 
