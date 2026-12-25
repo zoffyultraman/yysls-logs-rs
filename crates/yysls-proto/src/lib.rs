@@ -683,4 +683,681 @@ mod tests {
                 if *a == boss2 && reason == "observed_aoi_leave"
         )));
     }
+
+    #[test]
+    fn streams_buff_invalidation_ordering_buffs_data_clear_and_unknown_opcode() {
+        use crate::msgpack_rpc::hash_actor_id;
+        use crate::streams::{MonitorControlEvent, ProtoDecoderWorker};
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, ReflectMessage, Value};
+        use rustc_hash::FxHashMap;
+
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&dir).unwrap();
+        let dict = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+
+        let set_f = |m: &mut DynamicMessage, name: &str, v: Value| {
+            let f = m
+                .descriptor()
+                .fields()
+                .find(|fd| fd.name() == name)
+                .unwrap();
+            m.set_field(&f, v);
+        };
+        let sub_desc = |parent: &prost_reflect::MessageDescriptor, field: &str| {
+            let f = parent.fields().find(|fd| fd.name() == field).unwrap();
+            match f.kind() {
+                Kind::Message(d) => d,
+                _ => panic!("expected message field {field}"),
+            }
+        };
+
+        let aoi_prop_desc = schema.method_descriptor(10).unwrap().clone();
+        let prop_item_desc = sub_desc(&aoi_prop_desc, "props");
+        let prop_value_desc = sub_desc(&prop_item_desc, "name");
+        let prop_dict_desc = sub_desc(&prop_item_desc, "dict");
+        let create_desc = schema.method_descriptor(12).unwrap().clone();
+
+        let pv_sindex = |name: &str| {
+            let idx = dict.index_of(name).unwrap();
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "sindex", Value::U32(idx));
+            Value::Message(m)
+        };
+        let pv_bytes = |b: &[u8]| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "svalue", Value::Bytes(b.to_vec().into()));
+            Value::Message(m)
+        };
+        let pv_i64 = |v: i64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "ivalue", Value::I64(v));
+            Value::Message(m)
+        };
+        let pv_f64 = |v: f64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "dvalue", Value::F64(v));
+            Value::Message(m)
+        };
+        let encode_rpc = |mi: u16, msg: &DynamicMessage| {
+            let mut body = mi.to_le_bytes().to_vec();
+            body.extend_from_slice(&msg.encode_to_vec());
+            body
+        };
+
+        let mk_buff_item = |inst: &[u8], oper: u32, buff_no: i64, from_id: Option<&[u8]>| {
+            let mut no_item = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut no_item, "name", pv_sindex("No"));
+            set_f(&mut no_item, "value", pv_i64(buff_no));
+            let mut items = vec![Value::Message(no_item)];
+            if let Some(src) = from_id {
+                let mut src_item = DynamicMessage::new(prop_item_desc.clone());
+                set_f(&mut src_item, "name", pv_sindex("fromid"));
+                set_f(&mut src_item, "value", pv_bytes(src));
+                items.push(Value::Message(src_item));
+            }
+            let mut d = DynamicMessage::new(prop_dict_desc.clone());
+            set_f(&mut d, "item", Value::List(items));
+            let mut inst_item = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut inst_item, "oper", Value::U32(oper));
+            set_f(&mut inst_item, "name", pv_bytes(inst));
+            set_f(&mut inst_item, "dict", Value::Message(d));
+            inst_item
+        };
+
+        let mut rules = FxHashMap::default();
+        rules.insert(1870156u32, -2i64);
+        let mut worker = ProtoDecoderWorker::new(schema, dict.clone(), rules);
+
+        let mut create_p1 = DynamicMessage::new(create_desc);
+        set_f(&mut create_p1, "name", Value::Bytes(b"Avatar".to_vec().into()));
+        set_f(&mut create_p1, "id", Value::Bytes(b"player_1".to_vec().into()));
+        set_f(&mut create_p1, "guid", Value::U64(10));
+        worker.decode_body(&encode_rpc(12, &create_p1)).unwrap();
+
+        let p1 = hash_actor_id(b"player_1");
+        let healer = hash_actor_id(b"healer_1");
+        let inst1_key = hash_actor_id(b"inst1").to_hex_16();
+        let inst2_key = hash_actor_id(b"inst2").to_hex_16();
+        let inst_oc_key = hash_actor_id(b"inst_oc").to_hex_16();
+
+        // (a1) Same AoiProp: [apply inst1, clear ac_buffs (oper=2)] -> inst1 must NOT be resurrected,
+        // and Invalidate(ac_buffs) must appear AFTER Buff(inst1).
+        let mut apply_inst1 = mk_buff_item(b"inst1", 11, 1058032, Some(b"healer_1"));
+        set_f(
+            &mut apply_inst1,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        let mut clear_ac = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut clear_ac, "oper", Value::U32(2));
+        set_f(
+            &mut clear_ac,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        let mut prop_apply_then_clear = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_apply_then_clear, "guid", Value::U64(10));
+        set_f(
+            &mut prop_apply_then_clear,
+            "props",
+            Value::List(vec![Value::Message(apply_inst1), Value::Message(clear_ac)]),
+        );
+        let out_ac = worker
+            .decode_body(&encode_rpc(10, &prop_apply_then_clear))
+            .unwrap();
+        assert!(!worker.has_buff_state(p1, "ac_buffs", &inst1_key));
+        let idx_buff = out_ac
+            .monitor_events
+            .iter()
+            .position(|e| matches!(e, MonitorControlEvent::Buff(b) if b.kind == "apply_candidate"))
+            .unwrap();
+        let idx_inv = out_ac
+            .monitor_events
+            .iter()
+            .position(|e| matches!(
+                e,
+                MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: Some(bag), .. }
+                    if *a == p1 && bag == "ac_buffs"
+            ))
+            .unwrap();
+        assert!(idx_buff < idx_inv);
+
+        // (a2) Same AoiProp: [apply inst1, bag_snapshot ac_buffs { inst2 }] -> only inst2 remains.
+        let mut apply_inst1_again = mk_buff_item(b"inst1", 11, 1058032, Some(b"healer_1"));
+        set_f(
+            &mut apply_inst1_again,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        let mut snap_dict = DynamicMessage::new(prop_dict_desc.clone());
+        set_f(
+            &mut snap_dict,
+            "item",
+            Value::List(vec![Value::Message(mk_buff_item(
+                b"inst2",
+                49,
+                1058032,
+                Some(b"healer_1"),
+            ))]),
+        );
+        let mut bag_snap = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut bag_snap, "oper", Value::U32(49));
+        set_f(
+            &mut bag_snap,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut bag_snap, "dict", Value::Message(snap_dict));
+        let mut prop_apply_then_snap = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_apply_then_snap, "guid", Value::U64(10));
+        set_f(
+            &mut prop_apply_then_snap,
+            "props",
+            Value::List(vec![
+                Value::Message(apply_inst1_again),
+                Value::Message(bag_snap),
+            ]),
+        );
+        let out_snap = worker
+            .decode_body(&encode_rpc(10, &prop_apply_then_snap))
+            .unwrap();
+        assert!(!worker.has_buff_state(p1, "ac_buffs", &inst1_key));
+        assert!(worker.has_buff_state(p1, "ac_buffs", &inst2_key));
+        let pos_b1 = out_snap
+            .monitor_events
+            .iter()
+            .position(|e| matches!(e, MonitorControlEvent::Buff(b) if b.kind == "apply_candidate"))
+            .unwrap();
+        let pos_inv = out_snap
+            .monitor_events
+            .iter()
+            .position(|e| matches!(
+                e,
+                MonitorControlEvent::Invalidate { reason, .. } if reason == "bag_snapshot"
+            ))
+            .unwrap();
+        let pos_b2 = out_snap
+            .monitor_events
+            .iter()
+            .position(|e| matches!(e, MonitorControlEvent::Buff(b) if b.kind == "snapshot"))
+            .unwrap();
+        assert!(pos_b1 < pos_inv && pos_inv < pos_b2);
+
+        // (b) Same AoiProp: [remove inst2 (oper=4), bag_snapshot ac_buffs { inst1 }] ->
+        // remove_candidate MUST preserve inst2's buff_no & source_actor_hash!
+        let mut rem_inst2 = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut rem_inst2, "oper", Value::U32(4));
+        set_f(
+            &mut rem_inst2,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut rem_inst2, "name", pv_bytes(b"inst2"));
+        let mut snap_dict2 = DynamicMessage::new(prop_dict_desc.clone());
+        set_f(
+            &mut snap_dict2,
+            "item",
+            Value::List(vec![Value::Message(mk_buff_item(
+                b"inst1",
+                49,
+                1870156,
+                Some(b"healer_1"),
+            ))]),
+        );
+        let mut bag_snap2 = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut bag_snap2, "oper", Value::U32(49));
+        set_f(
+            &mut bag_snap2,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut bag_snap2, "dict", Value::Message(snap_dict2));
+        let mut prop_rem_then_snap = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_rem_then_snap, "guid", Value::U64(10));
+        set_f(
+            &mut prop_rem_then_snap,
+            "props",
+            Value::List(vec![Value::Message(rem_inst2), Value::Message(bag_snap2)]),
+        );
+        let out_rem = worker
+            .decode_body(&encode_rpc(10, &prop_rem_then_snap))
+            .unwrap();
+        let rem_ev = out_rem
+            .buff_events
+            .iter()
+            .find(|b| b.kind == "remove_candidate")
+            .expect("expected remove_candidate");
+        assert_eq!(rem_ev.buff_no, Some(1058032));
+        assert_eq!(rem_ev.source_actor_hash, Some(healer));
+
+        // (c) Container-level `path = ["buffs_data"]` (`oper=2`, no `dict`) invalidates BOTH
+        // `ac_buffs` & `oc_buffs` AND clears prior same-message `res_changed_record`.
+        let mut apply_oc = mk_buff_item(b"inst_oc", 11, 1058032, Some(b"healer_1"));
+        set_f(
+            &mut apply_oc,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("oc_buffs")]),
+        );
+        let mut p_oc = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_oc, "guid", Value::U64(10));
+        set_f(&mut p_oc, "props", Value::List(vec![Value::Message(apply_oc)]));
+        worker.decode_body(&encode_rpc(10, &p_oc)).unwrap();
+        assert!(worker.has_buff_state(p1, "ac_buffs", &inst1_key));
+        assert!(worker.has_buff_state(p1, "oc_buffs", &inst_oc_key));
+
+        let mut res_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut res_item, "oper", Value::U32(7));
+        set_f(
+            &mut res_item,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("res_changed_record"),
+                pv_i64(-2),
+            ]),
+        );
+        set_f(&mut res_item, "value", pv_f64(0.0));
+        let mut bd_clear = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut bd_clear, "oper", Value::U32(2));
+        set_f(&mut bd_clear, "path", Value::List(vec![pv_sindex("buffs_data")]));
+        let mut apply_post_clear = mk_buff_item(b"inst2", 11, 1870156, Some(b"healer_1"));
+        set_f(
+            &mut apply_post_clear,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        let mut prop_bd_clear = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_bd_clear, "guid", Value::U64(10));
+        set_f(
+            &mut prop_bd_clear,
+            "props",
+            Value::List(vec![
+                Value::Message(res_item),
+                Value::Message(bd_clear),
+                Value::Message(apply_post_clear),
+            ]),
+        );
+        let out_bd = worker
+            .decode_body(&encode_rpc(10, &prop_bd_clear))
+            .unwrap();
+        assert!(!worker.has_buff_state(p1, "ac_buffs", &inst1_key));
+        assert!(!worker.has_buff_state(p1, "oc_buffs", &inst_oc_key));
+        assert!(worker.has_buff_state(p1, "ac_buffs", &inst2_key));
+        assert!(out_bd.monitor_events.iter().any(|e| matches!(
+            e,
+            MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: Some(b), .. }
+                if *a == p1 && b == "ac_buffs"
+        )));
+        assert!(out_bd.monitor_events.iter().any(|e| matches!(
+            e,
+            MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: Some(b), .. }
+                if *a == p1 && b == "oc_buffs"
+        )));
+        // Pre-clear res_changed_record[-2]=0.0 must NOT bleed onto post-clear inst2!
+        assert!(
+            !out_bd
+                .buff_events
+                .iter()
+                .any(|b| b.resource_change_success == Some(true))
+        );
+
+        // (c2) Container-level `path = ["buffs_data"]` snapshot (`oper=49`, WITH `dict`) omitting
+        // `oc_buffs` must still invalidate the omitted `oc_buffs` bag and prior `res_changed_record`.
+        let mut apply_oc2 = mk_buff_item(b"inst_oc", 11, 1058032, Some(b"healer_1"));
+        set_f(
+            &mut apply_oc2,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("oc_buffs")]),
+        );
+        let mut p_oc2 = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_oc2, "guid", Value::U64(10));
+        set_f(&mut p_oc2, "props", Value::List(vec![Value::Message(apply_oc2)]));
+        worker.decode_body(&encode_rpc(10, &p_oc2)).unwrap();
+        assert!(worker.has_buff_state(p1, "ac_buffs", &inst2_key));
+        assert!(worker.has_buff_state(p1, "oc_buffs", &inst_oc_key));
+
+        let mut res_item2 = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut res_item2, "oper", Value::U32(7));
+        set_f(
+            &mut res_item2,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("res_changed_record"),
+                pv_i64(-2),
+            ]),
+        );
+        set_f(&mut res_item2, "value", pv_f64(0.0));
+        let mut ac_snap_dict = DynamicMessage::new(prop_dict_desc.clone());
+        set_f(
+            &mut ac_snap_dict,
+            "item",
+            Value::List(vec![Value::Message(mk_buff_item(
+                b"inst1",
+                49,
+                1870156,
+                Some(b"healer_1"),
+            ))]),
+        );
+        let mut ac_bag_in_bd = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut ac_bag_in_bd, "oper", Value::U32(49));
+        set_f(&mut ac_bag_in_bd, "name", pv_sindex("ac_buffs"));
+        set_f(&mut ac_bag_in_bd, "dict", Value::Message(ac_snap_dict));
+        let mut bd_snap_dict = DynamicMessage::new(prop_dict_desc.clone());
+        set_f(
+            &mut bd_snap_dict,
+            "item",
+            Value::List(vec![Value::Message(ac_bag_in_bd)]),
+        );
+        let mut bd_snap = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut bd_snap, "oper", Value::U32(49));
+        set_f(&mut bd_snap, "path", Value::List(vec![pv_sindex("buffs_data")]));
+        set_f(&mut bd_snap, "dict", Value::Message(bd_snap_dict));
+        let mut prop_bd_snap = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_bd_snap, "guid", Value::U64(10));
+        set_f(
+            &mut prop_bd_snap,
+            "props",
+            Value::List(vec![Value::Message(res_item2), Value::Message(bd_snap)]),
+        );
+        let out_bd_snap = worker
+            .decode_body(&encode_rpc(10, &prop_bd_snap))
+            .unwrap();
+        assert!(!worker.has_buff_state(p1, "oc_buffs", &inst_oc_key));
+        assert!(!worker.has_buff_state(p1, "ac_buffs", &inst2_key));
+        assert!(worker.has_buff_state(p1, "ac_buffs", &inst1_key));
+        assert!(out_bd_snap.monitor_events.iter().any(|e| matches!(
+            e,
+            MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: Some(b), reason }
+                if *a == p1 && b == "oc_buffs" && reason == "bag_snapshot"
+        )));
+        assert!(
+            !out_bd_snap
+                .buff_events
+                .iter()
+                .any(|b| b.resource_change_success == Some(true))
+        );
+
+        // (d) Unknown buff instance opcode (oper=77) invalidates both buff bags without
+        // emitting a `bag: None` entity-leave invalidation.
+        let mut unk_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut unk_item, "oper", Value::U32(77));
+        set_f(
+            &mut unk_item,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut unk_item, "name", pv_bytes(b"inst1"));
+        let mut prop_unk = DynamicMessage::new(aoi_prop_desc);
+        set_f(&mut prop_unk, "guid", Value::U64(10));
+        set_f(&mut prop_unk, "props", Value::List(vec![Value::Message(unk_item)]));
+        let out_unk = worker.decode_body(&encode_rpc(10, &prop_unk)).unwrap();
+        assert_eq!(worker.buff_state_count(), 0);
+        assert!(out_unk.buff_events.iter().any(|b| b.kind == "unknown_operation"));
+        assert!(out_unk.monitor_events.iter().any(|e| matches!(
+            e,
+            MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: Some(b), reason }
+                if *a == p1 && b == "ac_buffs" && reason == "unknown_instance_opcode_77"
+        )));
+        assert!(out_unk.monitor_events.iter().any(|e| matches!(
+            e,
+            MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: Some(b), reason }
+                if *a == p1 && b == "oc_buffs" && reason == "unknown_instance_opcode_77"
+        )));
+        assert!(!out_unk.monitor_events.iter().any(|e| matches!(
+            e,
+            MonitorControlEvent::Invalidate { bag: None, .. }
+        )));
+    }
+
+    #[test]
+    fn streams_space_cleanup_transport_gap_and_stale_guid_leave_protection() {
+        use crate::msgpack_rpc::hash_actor_id;
+        use crate::streams::{EncounterEvent, MonitorControlEvent, ProtoDecoderWorker};
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, ReflectMessage, Value};
+        use rustc_hash::FxHashMap;
+
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&dir).unwrap();
+        let dict = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+
+        let set_f = |m: &mut DynamicMessage, name: &str, v: Value| {
+            let f = m
+                .descriptor()
+                .fields()
+                .find(|fd| fd.name() == name)
+                .unwrap();
+            m.set_field(&f, v);
+        };
+        let sub_desc = |parent: &prost_reflect::MessageDescriptor, field: &str| {
+            let f = parent.fields().find(|fd| fd.name() == field).unwrap();
+            match f.kind() {
+                Kind::Message(d) => d,
+                _ => panic!("expected message field {field}"),
+            }
+        };
+
+        let aoi_guid_desc = schema.method_descriptor(9).unwrap().clone();
+        let aoi_prop_desc = schema.method_descriptor(10).unwrap().clone();
+        let create_desc = schema.method_descriptor(12).unwrap().clone();
+        let area_prop_desc = sub_desc(&create_desc, "props");
+        let prop_item_desc = sub_desc(&aoi_prop_desc, "props");
+        let prop_value_desc = sub_desc(&prop_item_desc, "name");
+
+        let pv_sindex = |name: &str| {
+            let idx = dict.index_of(name).unwrap();
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "sindex", Value::U32(idx));
+            Value::Message(m)
+        };
+        let pv_bytes = |b: &[u8]| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "svalue", Value::Bytes(b.to_vec().into()));
+            Value::Message(m)
+        };
+        let pv_i64 = |v: i64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "ivalue", Value::I64(v));
+            Value::Message(m)
+        };
+        let pv_f64 = |v: f64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "dvalue", Value::F64(v));
+            Value::Message(m)
+        };
+        let pv_bool = |v: bool| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "bvalue", Value::Bool(v));
+            Value::Message(m)
+        };
+        let encode_rpc = |mi: u16, msg: &DynamicMessage| {
+            let mut body = mi.to_le_bytes().to_vec();
+            body.extend_from_slice(&msg.encode_to_vec());
+            body
+        };
+
+        let mut worker = ProtoDecoderWorker::new(schema, dict.clone(), FxHashMap::default());
+
+        // 1. Create SpaceData (guid=500) and set is_in_boss_battle=true.
+        let mut create_space = DynamicMessage::new(create_desc.clone());
+        set_f(
+            &mut create_space,
+            "name",
+            Value::Bytes(b"SpaceData".to_vec().into()),
+        );
+        set_f(
+            &mut create_space,
+            "id",
+            Value::Bytes(b"space_1".to_vec().into()),
+        );
+        set_f(&mut create_space, "guid", Value::U64(500));
+        worker.decode_body(&encode_rpc(12, &create_space)).unwrap();
+
+        let mut boss_flag = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut boss_flag, "oper", Value::U32(7));
+        set_f(
+            &mut boss_flag,
+            "path",
+            Value::List(vec![pv_sindex("dungeon"), pv_sindex("is_in_boss_battle")]),
+        );
+        set_f(&mut boss_flag, "value", pv_bool(true));
+        let mut prop_space = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_space, "guid", Value::U64(500));
+        set_f(
+            &mut prop_space,
+            "props",
+            Value::List(vec![Value::Message(boss_flag)]),
+        );
+        worker.decode_body(&encode_rpc(10, &prop_space)).unwrap();
+        assert_eq!(worker.space_count(), 1);
+        assert_eq!(worker.battle_state_count(), 1);
+
+        // Leaving SpaceData (guid=500) must remove it from `spaces` & `battle_states`,
+        // restoring mid-instance NPC fallback (`spaces.is_empty()`).
+        let mut leave_space = DynamicMessage::new(aoi_guid_desc.clone());
+        set_f(&mut leave_space, "guid", Value::U64(1));
+        set_f(&mut leave_space, "leave", Value::List(vec![Value::U64(500)]));
+        worker.decode_body(&encode_rpc(9, &leave_space)).unwrap();
+        assert_eq!(worker.space_count(), 0);
+        assert_eq!(worker.battle_state_count(), 0);
+
+        let mut create_mid_npc = DynamicMessage::new(create_desc.clone());
+        set_f(
+            &mut create_mid_npc,
+            "name",
+            Value::Bytes(b"Npc".to_vec().into()),
+        );
+        set_f(
+            &mut create_mid_npc,
+            "id",
+            Value::Bytes(b"mid_boss".to_vec().into()),
+        );
+        set_f(&mut create_mid_npc, "guid", Value::U64(601));
+        let out_mid_npc = worker.decode_body(&encode_rpc(12, &create_mid_npc)).unwrap();
+        let mid_boss = hash_actor_id(b"mid_boss");
+        assert!(out_mid_npc.encounter_events.iter().any(|e| matches!(
+            e,
+            EncounterEvent::Identity(ctx) if ctx.npcs.iter().any(|n| n.actor_hash == mid_boss)
+        )));
+
+        // 2. Transport gap must also clear `spaces`, `guid_spaces`, and `npcs`.
+        let mut create_space2 = DynamicMessage::new(create_desc.clone());
+        set_f(
+            &mut create_space2,
+            "name",
+            Value::Bytes(b"SpaceData".to_vec().into()),
+        );
+        set_f(
+            &mut create_space2,
+            "id",
+            Value::Bytes(b"space_2".to_vec().into()),
+        );
+        set_f(&mut create_space2, "guid", Value::U64(501));
+        worker.decode_body(&encode_rpc(12, &create_space2)).unwrap();
+        assert_eq!(worker.space_count(), 1);
+        let _ = worker.handle_transport_gap();
+        assert_eq!(worker.space_count(), 0);
+        assert_eq!(worker.battle_state_count(), 0);
+
+        // 3. Entity recreated under newer guid2 before stale AoiGuid.leave([guid1]) arrives
+        // must NOT wipe classes, salt/attr_states, or TargetQiState!
+        let salt: i64 = 0x1122_3344_5566_7788;
+        let mk_npc_with_salt = |guid: u64| {
+            let mut salt_item = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut salt_item, "oper", Value::U32(45));
+            set_f(
+                &mut salt_item,
+                "path",
+                Value::List(vec![pv_sindex("attr"), pv_sindex("salt")]),
+            );
+            set_f(&mut salt_item, "value", pv_i64(salt));
+            let mut ap = DynamicMessage::new(area_prop_desc.clone());
+            set_f(&mut ap, "props", Value::List(vec![Value::Message(salt_item)]));
+            let mut msg = DynamicMessage::new(create_desc.clone());
+            set_f(&mut msg, "name", Value::Bytes(b"Npc".to_vec().into()));
+            set_f(&mut msg, "id", Value::Bytes(b"recreated_boss".to_vec().into()));
+            set_f(&mut msg, "guid", Value::U64(guid));
+            set_f(&mut msg, "props", Value::Message(ap));
+            msg
+        };
+        let recreated = hash_actor_id(b"recreated_boss");
+        worker
+            .decode_body(&encode_rpc(12, &mk_npc_with_salt(700)))
+            .unwrap();
+        worker
+            .decode_body(&encode_rpc(12, &mk_npc_with_salt(701)))
+            .unwrap();
+
+        // Stale leave for guid1=700 must be a no-op for `recreated_boss` (guid2=701 is still active).
+        let mut stale_leave = DynamicMessage::new(aoi_guid_desc.clone());
+        set_f(&mut stale_leave, "guid", Value::U64(1));
+        set_f(&mut stale_leave, "leave", Value::List(vec![Value::U64(700)]));
+        let out_stale = worker.decode_body(&encode_rpc(9, &stale_leave)).unwrap();
+        assert!(out_stale.monitor_events.is_empty());
+
+        // Subsequent TargetQiState and salted W_DEF on guid2=701 still decode cleanly!
+        let mut qi_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut qi_item, "oper", Value::U32(7));
+        set_f(
+            &mut qi_item,
+            "path",
+            Value::List(vec![
+                pv_sindex("attr"),
+                pv_sindex("dynamic_attr"),
+                pv_bytes(b"2"),
+            ]),
+        );
+        set_f(&mut qi_item, "value", pv_f64(50.0));
+        let encoded_def = (1200.0_f64.to_bits() ^ (salt as u64)) as i64;
+        let mut def_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut def_item, "oper", Value::U32(7));
+        set_f(
+            &mut def_item,
+            "path",
+            Value::List(vec![pv_sindex("attr"), pv_sindex("W_DEF")]),
+        );
+        set_f(&mut def_item, "value", pv_i64(encoded_def));
+        let mut prop_live = DynamicMessage::new(aoi_prop_desc);
+        set_f(&mut prop_live, "guid", Value::U64(701));
+        set_f(
+            &mut prop_live,
+            "props",
+            Value::List(vec![Value::Message(qi_item), Value::Message(def_item)]),
+        );
+        let out_live = worker.decode_body(&encode_rpc(10, &prop_live)).unwrap();
+        assert!(out_live.encounter_events.iter().any(|e| matches!(
+            e,
+            EncounterEvent::TargetQiState { target_actor_hash, current_qi: Some(v), weak: Some(false), .. }
+                if *target_actor_hash == recreated && (*v - 50.0).abs() < 1e-9
+        )));
+        assert!(out_live.attribute_events.iter().any(|e| {
+            e.target_actor_hash == Some(recreated)
+                && e.attribute.as_deref() == Some("W_DEF")
+                && e.status == "decoded-observation"
+                && e.value.is_some_and(|v| (v - 1200.0).abs() < 1e-9)
+        }));
+
+        // Leaving guid2=701 (no remaining GUIDs) MUST invalidate `recreated_boss`.
+        let mut final_leave = DynamicMessage::new(aoi_guid_desc);
+        set_f(&mut final_leave, "guid", Value::U64(1));
+        set_f(&mut final_leave, "leave", Value::List(vec![Value::U64(701)]));
+        let out_final = worker.decode_body(&encode_rpc(9, &final_leave)).unwrap();
+        assert!(out_final.monitor_events.iter().any(|m| matches!(
+            m,
+            MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: None, reason }
+                if *a == recreated && reason == "observed_aoi_leave"
+        )));
+    }
 }

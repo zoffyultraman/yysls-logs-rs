@@ -780,6 +780,9 @@ impl OverlayCanvasView {
         cx: &mut Context<Self>,
     ) {
         if let Some(d) = dps {
+            if d.current.is_some() || !d.history.is_empty() {
+                self.demo_mode = false;
+            }
             if let Some(idx) = self.selected_history_idx {
                 if idx >= d.history.len() {
                     self.selected_history_idx = None;
@@ -918,12 +921,36 @@ impl OverlayCanvasView {
             "group:lin" => "增伤·霖（组）".to_string(),
             "group:bengjie" => "崩解（组）".to_string(),
             "group:xueji" => "血祭（组）".to_string(),
-            other => other
-                .parse::<u32>()
-                .ok()
-                .and_then(|id| self.buff_catalog.name_of(id))
-                .map(|n| format!("{n} ({other})"))
-                .unwrap_or_else(|| format!("ID {other}")),
+            other => {
+                if let Some(name) = other.strip_prefix("name:") {
+                    let count = self
+                        .buff_catalog
+                        .entries
+                        .binary_search_by(|e| e.display_name.as_str().cmp(name))
+                        .ok()
+                        .map(|idx| self.buff_catalog.entries[idx].ids.len())
+                        .or_else(|| {
+                            self.buff_catalog
+                                .entries
+                                .iter()
+                                .find(|e| e.display_name == name)
+                                .map(|e| e.ids.len())
+                        })
+                        .unwrap_or(0);
+                    if count > 1 {
+                        format!("{name}（全{count}个ID）")
+                    } else {
+                        format!("{name}（组）")
+                    }
+                } else {
+                    other
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(|id| self.buff_catalog.name_of(id))
+                        .map(|n| format!("{n} ({other})"))
+                        .unwrap_or_else(|| format!("ID {other}"))
+                }
+            }
         };
         if item.target == "boss" {
             format!("首领 · {base}")
@@ -1580,8 +1607,9 @@ impl OverlayCanvasView {
                                     ),
                                 )
                                 .when(
-                                    self.dps_live.current.is_none()
-                                        && self.dps_live.history.is_empty(),
+                                    demo_mode
+                                        || (self.dps_live.current.is_none()
+                                            && self.dps_live.history.is_empty()),
                                     |el| {
                                         el.child(
                                             hud_pill_scaled(
@@ -1956,15 +1984,44 @@ impl OverlayCanvasView {
 
         let cur_scope = self.buff_scope;
         let tx_root = self.cmd_tx.clone();
+        let trimmed_query = self.buff_query.trim();
+        let exact_numeric_id: Option<u32> = if editing
+            && !trimmed_query.is_empty()
+            && trimmed_query.bytes().all(|b| b.is_ascii_digit())
+        {
+            trimmed_query.parse::<u32>().ok().filter(|&id| id > 0)
+        } else {
+            None
+        };
         let matches = if editing {
             self.buff_catalog
                 .search(&self.buff_query, 8)
                 .into_iter()
-                .map(|e| (e.display_name.clone(), e.primary_id, e.ids.len()))
+                .map(|e| {
+                    let key = if e.ids.len() > 1 {
+                        format!("name:{}", e.display_name)
+                    } else {
+                        e.primary_id.to_string()
+                    };
+                    (e.display_name.clone(), e.primary_id, e.ids.len(), key)
+                })
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
+        let exact_id_option: Option<(u32, Option<String>)> = exact_numeric_id.and_then(|exact_id| {
+            let already_single = matches
+                .iter()
+                .any(|(_, primary_id, count, _)| *count == 1 && *primary_id == exact_id);
+            if already_single {
+                None
+            } else {
+                Some((
+                    exact_id,
+                    self.buff_catalog.name_of(exact_id).map(|s| s.to_string()),
+                ))
+            }
+        });
 
         Some(
             div()
@@ -2260,43 +2317,86 @@ impl OverlayCanvasView {
                                     .flex()
                                     .flex_col()
                                     .gap(sp(2.5))
-                                    .children(matches.into_iter().map(|(name, id, count)| {
+                                    .when_some(exact_id_option, |list, (exact_id, known_name)| {
                                         let tx = tx_root.clone();
                                         let scope_str = cur_scope.as_str().to_string();
-                                        div()
-                                            .px(sp(7.0))
-                                            .py(sp(3.5))
-                                            .rounded(sp(4.0))
-                                            .cursor_pointer()
-                                            .bg(rgba(0xFFFF_FF0E))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .text_size(sp(11.5))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = tx.send_blocking(
-                                                    AppCommand::AddMonitorTarget {
-                                                        key: id.to_string(),
-                                                        target: scope_str.clone(),
-                                                    },
-                                                );
-                                            })
-                                            .child(
-                                                div().text_color(hud.text_primary).child(name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(sp(10.5))
-                                                    .text_color(hud.text_secondary)
-                                                    .child(if count > 1 {
-                                                        format!("ID {id} (+{})", count - 1)
-                                                    } else {
-                                                        format!("ID {id}")
-                                                    }),
-                                            )
-                                    })),
+                                        let label = match known_name {
+                                            Some(name) => format!("+ 精确 ID {exact_id} · {name}"),
+                                            None => format!("+ 精确 ID {exact_id}（自定义）"),
+                                        };
+                                        list.child(
+                                            div()
+                                                .px(sp(7.0))
+                                                .py(sp(3.5))
+                                                .rounded(sp(4.0))
+                                                .cursor_pointer()
+                                                .bg(rgba(0x52C4_B824))
+                                                .border_1()
+                                                .border_color(rgba(0x52C4_B870))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_size(sp(11.5))
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = tx.send_blocking(
+                                                        AppCommand::AddMonitorTarget {
+                                                            key: exact_id.to_string(),
+                                                            target: scope_str.clone(),
+                                                        },
+                                                    );
+                                                })
+                                                .child(
+                                                    div().text_color(hud.accent_jade).child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(sp(10.5))
+                                                        .text_color(hud.text_secondary)
+                                                        .child("仅此 ID"),
+                                                ),
+                                        )
+                                    })
+                                    .children(matches.into_iter().map(
+                                        |(name, id, count, add_key)| {
+                                            let tx = tx_root.clone();
+                                            let scope_str = cur_scope.as_str().to_string();
+                                            div()
+                                                .px(sp(7.0))
+                                                .py(sp(3.5))
+                                                .rounded(sp(4.0))
+                                                .cursor_pointer()
+                                                .bg(rgba(0xFFFF_FF0E))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_size(sp(11.5))
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = tx.send_blocking(
+                                                        AppCommand::AddMonitorTarget {
+                                                            key: add_key.clone(),
+                                                            target: scope_str.clone(),
+                                                        },
+                                                    );
+                                                })
+                                                .child(
+                                                    div().text_color(hud.text_primary).child(name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(sp(10.5))
+                                                        .text_color(hud.text_secondary)
+                                                        .child(if count > 1 {
+                                                            format!("全部 {count} 个 ID · 含 {id}")
+                                                        } else {
+                                                            format!("ID {id}")
+                                                        }),
+                                                )
+                                        },
+                                    )),
                             )
                             .child(
                                 div()

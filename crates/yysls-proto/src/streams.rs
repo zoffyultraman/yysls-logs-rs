@@ -378,6 +378,9 @@ impl ProtoDecoderWorker {
         self.buff_states.clear();
         self.qi_positive.clear();
         self.battle_states.clear();
+        self.spaces.clear();
+        self.guid_spaces.clear();
+        self.npcs.clear();
         self.monitor_identity = None;
         DecodedRpcOutput {
             monitor_events: vec![MonitorControlEvent::Invalidate {
@@ -427,11 +430,14 @@ impl ProtoDecoderWorker {
         reason: String,
         out: &mut DecodedRpcOutput,
     ) {
+        self.guids.retain(|_, a| *a != actor);
         self.classes.remove(&actor);
         self.attr_states.remove(&actor);
         self.attr_generation += 1;
         self.buff_states.retain(|(a, _, _), _| *a != actor);
         self.npcs.remove(&actor);
+        self.spaces.remove(&actor);
+        self.battle_states.remove(&actor);
         self.guid_spaces.retain(|_, sh| *sh != actor);
         if self.monitor_identity == Some(actor) {
             self.monitor_identity = None;
@@ -478,13 +484,21 @@ impl ProtoDecoderWorker {
                                 Value::U32(g) => *g as u64,
                                 _ => continue,
                             };
-                            self.guid_spaces.remove(&guid);
+                            let removed_space = self.guid_spaces.remove(&guid);
                             if let Some(actor) = self.guids.remove(&guid) {
-                                self.invalidate_actor_state(
-                                    actor,
-                                    format!("observed_aoi_{field}"),
-                                    out,
-                                );
+                                if !self.guids.values().any(|&a| a == actor) {
+                                    self.invalidate_actor_state(
+                                        actor,
+                                        format!("observed_aoi_{field}"),
+                                        out,
+                                    );
+                                }
+                            }
+                            if let Some(sh) = removed_space {
+                                if !self.guid_spaces.values().any(|&s| s == sh) {
+                                    self.spaces.remove(&sh);
+                                    self.battle_states.remove(&sh);
+                                }
                             }
                         }
                     }
@@ -497,15 +511,17 @@ impl ProtoDecoderWorker {
             if let Some(prev_space) = self.guid_spaces.get(&guid).copied() {
                 if prev_space != actor {
                     self.guid_spaces.remove(&guid);
+                    if !self.guid_spaces.values().any(|&s| s == prev_space) {
+                        self.spaces.remove(&prev_space);
+                        self.battle_states.remove(&prev_space);
+                    }
                 }
             }
-            if let Some(prev) = self.guids.get(&guid).copied() {
-                if prev != actor {
-                    self.guid_spaces.remove(&guid);
+            if let Some(prev) = self.guids.insert(guid, actor) {
+                if prev != actor && !self.guids.values().any(|&a| a == prev) {
                     self.invalidate_actor_state(prev, "guid_rebound".to_string(), out);
                 }
             }
-            self.guids.insert(guid, actor);
             if name == "AreaCreateEntityMsg" {
                 if let Some(cls_bytes) = msg_bytes(msg, "name") {
                     self.classes
@@ -1497,155 +1513,109 @@ impl ProtoDecoderWorker {
     }
 
     fn extract_buffs(&mut self, msg: &DynamicMessage, out: &mut DecodedRpcOutput) {
-        let mut raw_rows = Vec::new();
-        let mut res_rows = Vec::new();
-        self.walk_buff_rows(msg, &[], None, false, out, &mut raw_rows, &mut res_rows);
+        let mut items = Vec::new();
+        self.walk_buff_rows(msg, &[], None, false, &mut items);
 
-        // Group buff operations by (actor, bag, instance_hash)
-        let mut groups: Vec<(RawBuffRow, Vec<RawBuffRow>)> = Vec::new();
-        for r in raw_rows {
-            if r.path_len < 3 {
-                continue;
-            }
-            if r.path_len == 3 {
-                groups.push((r, Vec::new()));
-            } else if let Some((root, children)) = groups.last_mut() {
-                if root.actor == r.actor && root.bag == r.bag && root.instance_key == r.instance_key {
-                    children.push(r);
-                } else {
-                    let mut synth = r.clone();
-                    synth.path_len = 3;
-                    synth.oper = None;
-                    groups.push((synth, vec![r]));
+        let mut pending_group: Option<(RawBuffRow, Vec<RawBuffRow>)> = None;
+        let mut pending_res: BTreeMap<(ActorId, i64), Option<f64>> = BTreeMap::new();
+
+        for item in items {
+            match item {
+                BuffWalkItem::MonitorIdentity {
+                    actor,
+                    identity_basis,
+                } => {
+                    if self.monitor_identity != Some(actor) {
+                        if let Some((root, children)) = pending_group.take() {
+                            self.process_buff_group(root, children, &mut pending_res, out);
+                        }
+                        self.monitor_identity = Some(actor);
+                        out.monitor_events.push(MonitorControlEvent::Identity {
+                            target_actor_hash: actor,
+                            identity_basis,
+                        });
+                    }
                 }
-            } else {
-                let mut synth = r.clone();
-                synth.path_len = 3;
-                synth.oper = None;
-                groups.push((synth, vec![r]));
-            }
-        }
-
-        for (root, children) in groups {
-            let Some(actor) = root.actor else { continue };
-            let key = (actor, root.bag.clone(), root.instance_key.clone());
-            let before = self.buff_states.get(&key).cloned().unwrap_or_default();
-            let op = root.oper;
-            let mut next = if matches!(op, Some(11) | Some(49)) {
-                BuffInstanceState::default()
-            } else {
-                before.clone()
-            };
-
-            let mut core_changed = false;
-            for ch in children {
-                if let (Some(field), Some(val)) = (ch.leaf_field.as_deref(), ch.value) {
-                    match field {
-                        "No" => {
-                            let v = val.as_i64().and_then(|x| u32::try_from(x).ok());
-                            if v != before.buff_no {
-                                core_changed = true;
-                            }
-                            next.buff_no = v;
+                BuffWalkItem::InvalidateBag { actor, bag, reason } => {
+                    if let Some((root, children)) = pending_group.take() {
+                        self.process_buff_group(root, children, &mut pending_res, out);
+                    }
+                    self.buff_states
+                        .retain(|(act, b, _), _| !(*act == actor && b == &bag));
+                    out.monitor_events.push(MonitorControlEvent::Invalidate {
+                        target_actor_hash: Some(actor),
+                        bag: Some(bag),
+                        reason,
+                    });
+                }
+                BuffWalkItem::InvalidateBuffsData { actor, reason } => {
+                    if let Some((root, children)) = pending_group.take() {
+                        self.process_buff_group(root, children, &mut pending_res, out);
+                    }
+                    pending_res.retain(|(act, _), _| *act != actor);
+                    self.buff_states.retain(|(act, _, _), _| *act != actor);
+                    for bag_name in ["ac_buffs", "oc_buffs"] {
+                        out.monitor_events.push(MonitorControlEvent::Invalidate {
+                            target_actor_hash: Some(actor),
+                            bag: Some(bag_name.to_string()),
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                BuffWalkItem::BuffRow(r) => {
+                    if r.path_len < 3 {
+                        continue;
+                    }
+                    if r.path_len == 3 {
+                        if let Some((root, children)) = pending_group.take() {
+                            self.process_buff_group(root, children, &mut pending_res, out);
                         }
-                        "level" => next.level = val.as_i64(),
-                        "charge_level" => next.charge_level = val.as_i64(),
-                        "duration" => {
-                            let v = val.as_f64();
-                            if v != before.duration {
-                                core_changed = true;
+                        pending_group = Some((r, Vec::new()));
+                    } else {
+                        let same_group = pending_group.as_ref().is_some_and(|(root, _)| {
+                            root.actor == r.actor
+                                && root.bag == r.bag
+                                && root.instance_key == r.instance_key
+                        });
+                        if same_group {
+                            if let Some((_, children)) = pending_group.as_mut() {
+                                children.push(r);
                             }
-                            next.duration = v;
-                        }
-                        "start_ts" => {
-                            let v = val.as_f64();
-                            if v != before.raw_start_ts {
-                                core_changed = true;
+                        } else {
+                            if let Some((old_root, old_children)) = pending_group.take() {
+                                self.process_buff_group(
+                                    old_root,
+                                    old_children,
+                                    &mut pending_res,
+                                    out,
+                                );
                             }
-                            next.raw_start_ts = v;
+                            let mut synth = r.clone();
+                            synth.path_len = 3;
+                            synth.oper = None;
+                            pending_group = Some((synth, vec![r]));
                         }
-                        "fromid" => {
-                            let v = match val {
-                                PropScalar::Bytes(b) if !b.is_empty() => Some(hash_actor_id(&b)),
-                                _ => None,
-                            };
-                            if v != before.source {
-                                core_changed = true;
-                            }
-                            next.source = v;
-                        }
-                        _ => {}
+                    }
+                }
+                BuffWalkItem::ResourceRow(rr) => {
+                    if let Some((root, children)) = pending_group.take() {
+                        self.process_buff_group(root, children, &mut pending_res, out);
+                    }
+                    if let Some(actor) = rr.actor {
+                        pending_res.insert((actor, rr.resource_code), rr.remaining);
                     }
                 }
             }
-            if core_changed {
-                next.resource_change_remaining = None;
-            }
-
-            let kind = match op {
-                Some(11) => "apply_candidate",
-                Some(12) => "update",
-                Some(49) => "snapshot",
-                Some(4) => "remove_candidate",
-                None => "field_patch",
-                Some(_) => "unknown_operation",
-            };
-
-            let view = if op == Some(4) { &before } else { &next };
-            let duration_seconds = view.duration.map(|d| d * 0.1);
-            let start_timestamp_seconds = view.raw_start_ts.map(|s| s * 0.1 + 1_576_080_000.0);
-            let resource_rule = view
-                .buff_no
-                .and_then(|no| self.resource_rules.get(&no).copied());
-            let (rem, succ) = if resource_rule.is_some() {
-                (
-                    view.resource_change_remaining,
-                    view.resource_change_remaining.map(|v| v == 0.0),
-                )
-            } else {
-                (None, None)
-            };
-
-            let ev = BuffEvent {
-                kind: kind.to_string(),
-                raw_operation: op,
-                target_actor_hash: Some(actor),
-                target_class: self.classes.get(&actor).cloned(),
-                initial: root.initial,
-                bag: Some(root.bag.clone()),
-                buff_instance_hash: Some(root.instance_key.clone()),
-                buff_no: view.buff_no,
-                level: view.level,
-                charge_level: view.charge_level,
-                duration: view.duration,
-                duration_seconds,
-                raw_start_timestamp: view.raw_start_ts,
-                start_timestamp_seconds,
-                source_actor_hash: view.source,
-                source_changed: before.source.is_some() && before.source != view.source,
-                resource_change_remaining: rem,
-                resource_change_success: succ,
-            };
-
-            out.buff_events.push(ev.clone());
-            out.monitor_events.push(MonitorControlEvent::Buff(ev));
-
-            if op == Some(4) {
-                self.buff_states.remove(&key);
-            } else if kind != "unknown_operation" {
-                self.buff_states.insert(key, next);
-            }
         }
 
-        // Coalesce `res_changed_record` updates (e.g. resource -2 for Blood Sacrifice 1870156)
+        if let Some((root, children)) = pending_group.take() {
+            self.process_buff_group(root, children, &mut pending_res, out);
+        }
+
+        // Apply coalesced `res_changed_record` updates (e.g. resource -2 for Blood Sacrifice 1870156)
         // so container resets (`oper in {2, 11, 49}`) clear absent resource codes while child
         // entries in the same message overwrite them cleanly.
-        let mut resource_changes: BTreeMap<(ActorId, i64), Option<f64>> = BTreeMap::new();
-        for rr in res_rows {
-            let Some(actor) = rr.actor else { continue };
-            resource_changes.insert((actor, rr.resource_code), rr.remaining);
-        }
-        for ((actor, resource_code), remaining) in resource_changes {
+        for ((actor, resource_code), remaining) in pending_res {
             let matching_keys: Vec<(ActorId, String, String)> = self
                 .buff_states
                 .iter()
@@ -1658,8 +1628,10 @@ impl ProtoDecoderWorker {
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
-            let unique_instances: FxHashSet<&str> =
-                matching_keys.iter().map(|(_, _, inst)| inst.as_str()).collect();
+            let unique_instances: FxHashSet<&str> = matching_keys
+                .iter()
+                .map(|(_, _, inst)| inst.as_str())
+                .collect();
             let effective_rem = if unique_instances.len() == 1 {
                 remaining
             } else {
@@ -1697,16 +1669,144 @@ impl ProtoDecoderWorker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk_buff_rows(
+    fn process_buff_group(
         &mut self,
+        root: RawBuffRow,
+        children: Vec<RawBuffRow>,
+        pending_res: &mut BTreeMap<(ActorId, i64), Option<f64>>,
+        out: &mut DecodedRpcOutput,
+    ) {
+        let Some(actor) = root.actor else { return };
+        let key = (actor, root.bag.clone(), root.instance_key.clone());
+        let before = self.buff_states.get(&key).cloned().unwrap_or_default();
+        let op = root.oper;
+        let mut next = if matches!(op, Some(11) | Some(49)) {
+            BuffInstanceState::default()
+        } else {
+            before.clone()
+        };
+
+        let mut core_changed = false;
+        for ch in children {
+            if let (Some(field), Some(val)) = (ch.leaf_field.as_deref(), ch.value) {
+                match field {
+                    "No" => {
+                        let v = val.as_i64().and_then(|x| u32::try_from(x).ok());
+                        if v != before.buff_no {
+                            core_changed = true;
+                        }
+                        next.buff_no = v;
+                    }
+                    "level" => next.level = val.as_i64(),
+                    "charge_level" => next.charge_level = val.as_i64(),
+                    "duration" => {
+                        let v = val.as_f64();
+                        if v != before.duration {
+                            core_changed = true;
+                        }
+                        next.duration = v;
+                    }
+                    "start_ts" => {
+                        let v = val.as_f64();
+                        if v != before.raw_start_ts {
+                            core_changed = true;
+                        }
+                        next.raw_start_ts = v;
+                    }
+                    "fromid" => {
+                        let v = match val {
+                            PropScalar::Bytes(b) if !b.is_empty() => Some(hash_actor_id(&b)),
+                            _ => None,
+                        };
+                        if v != before.source {
+                            core_changed = true;
+                        }
+                        next.source = v;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if core_changed {
+            next.resource_change_remaining = None;
+        }
+
+        let kind = match op {
+            Some(11) => "apply_candidate",
+            Some(12) => "update",
+            Some(49) => "snapshot",
+            Some(4) => "remove_candidate",
+            None => "field_patch",
+            Some(_) => "unknown_operation",
+        };
+
+        let view = if op == Some(4) { &before } else { &next };
+        let duration_seconds = view.duration.map(|d| d * 0.1);
+        let start_timestamp_seconds = view.raw_start_ts.map(|s| s * 0.1 + 1_576_080_000.0);
+        let resource_rule = view
+            .buff_no
+            .and_then(|no| self.resource_rules.get(&no).copied());
+        let (rem, succ) = if resource_rule.is_some() {
+            (
+                view.resource_change_remaining,
+                view.resource_change_remaining.map(|v| v == 0.0),
+            )
+        } else {
+            (None, None)
+        };
+
+        let ev = BuffEvent {
+            kind: kind.to_string(),
+            raw_operation: op,
+            target_actor_hash: Some(actor),
+            target_class: self.classes.get(&actor).cloned(),
+            initial: root.initial,
+            bag: Some(root.bag.clone()),
+            buff_instance_hash: Some(root.instance_key.clone()),
+            buff_no: view.buff_no,
+            level: view.level,
+            charge_level: view.charge_level,
+            duration: view.duration,
+            duration_seconds,
+            raw_start_timestamp: view.raw_start_ts,
+            start_timestamp_seconds,
+            source_actor_hash: view.source,
+            source_changed: before.source.is_some() && before.source != view.source,
+            resource_change_remaining: rem,
+            resource_change_success: succ,
+        };
+
+        out.buff_events.push(ev.clone());
+        out.monitor_events.push(MonitorControlEvent::Buff(ev));
+
+        if op == Some(4) {
+            self.buff_states.remove(&key);
+        } else if kind == "unknown_operation" {
+            self.buff_states.retain(|(a, _, _), _| *a != actor);
+            pending_res.retain(|(a, _), _| *a != actor);
+            if self.monitor_identity == Some(actor) {
+                self.monitor_identity = None;
+            }
+            let reason = format!("unknown_instance_opcode_{}", op.unwrap_or(0));
+            for bag_name in ["ac_buffs", "oc_buffs"] {
+                out.monitor_events.push(MonitorControlEvent::Invalidate {
+                    target_actor_hash: Some(actor),
+                    bag: Some(bag_name.to_string()),
+                    reason: reason.clone(),
+                });
+            }
+        } else {
+            self.buff_states.insert(key, next);
+        }
+    }
+
+    fn walk_buff_rows(
+        &self,
         msg: &DynamicMessage,
         parent_path: &[PropScalar],
         mut actor: Option<ActorId>,
         mut initial: bool,
-        out: &mut DecodedRpcOutput,
-        raw_rows: &mut Vec<RawBuffRow>,
-        res_rows: &mut Vec<RawResourceRow>,
+        items: &mut Vec<BuffWalkItem>,
     ) {
         if let Some(g) = msg_u64(msg, "guid") {
             if let Some(a) = self.guids.get(&g).copied() {
@@ -1749,38 +1849,47 @@ impl ProtoDecoderWorker {
                 }
             }
 
+            let has_dict = msg.has_field_by_name("dict");
+            let oper = msg_u32(msg, "oper");
             if let Some(a) = actor {
-                if cur_path.len() >= 2 && cur_path[0].as_key_str() == Some("buffs_data") {
+                if cur_path.len() == 1 && cur_path[0].as_key_str() == Some("buffs_data") {
+                    if initial || matches!(oper, Some(11) | Some(49)) {
+                        items.push(BuffWalkItem::InvalidateBuffsData {
+                            actor: a,
+                            reason: "bag_snapshot".to_string(),
+                        });
+                    } else if !has_dict {
+                        items.push(BuffWalkItem::InvalidateBuffsData {
+                            actor: a,
+                            reason: format!(
+                                "unresolved_buffs_data_operation_{}",
+                                oper.unwrap_or(0)
+                            ),
+                        });
+                    }
+                } else if cur_path.len() >= 2 && cur_path[0].as_key_str() == Some("buffs_data") {
                     if let Some(bag @ ("oc_buffs" | "oc_flags" | "oc_flags_src")) =
                         cur_path[1].as_key_str()
                     {
-                        if self.monitor_identity != Some(a) {
-                            self.monitor_identity = Some(a);
-                            out.monitor_events.push(MonitorControlEvent::Identity {
-                                target_actor_hash: a,
-                                identity_basis: format!("buffs_data.{bag}"),
-                            });
-                        }
+                        items.push(BuffWalkItem::MonitorIdentity {
+                            actor: a,
+                            identity_basis: format!("buffs_data.{bag}"),
+                        });
                     }
-                    let oper = msg_u32(msg, "oper");
                     if cur_path.len() == 2 {
                         if let Some(bag_name @ ("oc_buffs" | "ac_buffs")) =
                             cur_path[1].as_key_str()
                         {
                             if initial || matches!(oper, Some(11) | Some(49)) {
-                                self.buff_states
-                                    .retain(|(act, b, _), _| !(*act == a && b == bag_name));
-                                out.monitor_events.push(MonitorControlEvent::Invalidate {
-                                    target_actor_hash: Some(a),
-                                    bag: Some(bag_name.to_string()),
+                                items.push(BuffWalkItem::InvalidateBag {
+                                    actor: a,
+                                    bag: bag_name.to_string(),
                                     reason: "bag_snapshot".to_string(),
                                 });
-                            } else if !msg.has_field_by_name("dict") {
-                                self.buff_states
-                                    .retain(|(act, b, _), _| !(*act == a && b == bag_name));
-                                out.monitor_events.push(MonitorControlEvent::Invalidate {
-                                    target_actor_hash: Some(a),
-                                    bag: Some(bag_name.to_string()),
+                            } else if !has_dict {
+                                items.push(BuffWalkItem::InvalidateBag {
+                                    actor: a,
+                                    bag: bag_name.to_string(),
                                     reason: format!(
                                         "unresolved_bag_operation_{}",
                                         oper.unwrap_or(0)
@@ -1812,7 +1921,7 @@ impl ProtoDecoderWorker {
                 } else {
                     None
                 };
-                raw_rows.push(RawBuffRow {
+                items.push(BuffWalkItem::BuffRow(RawBuffRow {
                     actor,
                     initial,
                     bag: cur_path[1].as_key_str().unwrap_or("").to_string(),
@@ -1823,23 +1932,22 @@ impl ProtoDecoderWorker {
                     } else {
                         None
                     },
-                    oper: msg_u32(msg, "oper"),
+                    oper,
                     value,
-                });
+                }));
             } else if cur_path.len() == 2
                 && cur_path[0].as_key_str() == Some("buffs_data")
                 && cur_path[1].as_key_str() == Some("res_changed_record")
             {
-                let oper = msg_u32(msg, "oper").unwrap_or(0);
-                if matches!(oper, 2 | 11 | 49) {
+                if matches!(oper.unwrap_or(0), 2 | 11 | 49) {
                     let unique_codes: FxHashSet<i64> =
                         self.resource_rules.values().copied().collect();
                     for res_code in unique_codes {
-                        res_rows.push(RawResourceRow {
+                        items.push(BuffWalkItem::ResourceRow(RawResourceRow {
                             actor,
                             resource_code: res_code,
                             remaining: None,
-                        });
+                        }));
                     }
                 }
             } else if cur_path.len() == 3
@@ -1847,8 +1955,7 @@ impl ProtoDecoderWorker {
                 && cur_path[1].as_key_str() == Some("res_changed_record")
             {
                 if let PropScalar::Int(res_code) = cur_path[2] {
-                    let oper = msg_u32(msg, "oper").unwrap_or(0);
-                    let remaining = if matches!(oper, 7 | 8 | 39 | 40 | 45 | 49)
+                    let remaining = if matches!(oper.unwrap_or(0), 7 | 8 | 39 | 40 | 45 | 49)
                         && msg.has_field_by_name("value")
                     {
                         msg.get_field_by_name("value")
@@ -1862,11 +1969,11 @@ impl ProtoDecoderWorker {
                     } else {
                         None
                     };
-                    res_rows.push(RawResourceRow {
+                    items.push(BuffWalkItem::ResourceRow(RawResourceRow {
                         actor,
                         resource_code: res_code,
                         remaining,
-                    });
+                    }));
                 }
             }
         }
@@ -1874,20 +1981,39 @@ impl ProtoDecoderWorker {
         for (_, val) in msg.fields() {
             match val {
                 Value::Message(sub) => {
-                    self.walk_buff_rows(sub, &cur_path, actor, initial, out, raw_rows, res_rows);
+                    self.walk_buff_rows(sub, &cur_path, actor, initial, items);
                 }
-                Value::List(items) => {
-                    for it in items {
+                Value::List(sub_items) => {
+                    for it in sub_items {
                         if let Value::Message(sub) = it {
-                            self.walk_buff_rows(
-                                sub, &cur_path, actor, initial, out, raw_rows, res_rows,
-                            );
+                            self.walk_buff_rows(sub, &cur_path, actor, initial, items);
                         }
                     }
                 }
                 _ => {}
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn space_count(&self) -> usize {
+        self.spaces.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn battle_state_count(&self) -> usize {
+        self.battle_states.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buff_state_count(&self) -> usize {
+        self.buff_states.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_buff_state(&self, actor: ActorId, bag: &str, inst_key: &str) -> bool {
+        self.buff_states
+            .contains_key(&(actor, bag.to_string(), inst_key.to_string()))
     }
 }
 
@@ -1969,6 +2095,24 @@ struct RawAttrRow {
     wire_kind: Option<&'static str>,
     direct_resource: bool,
     container_invalidate: bool,
+}
+
+enum BuffWalkItem {
+    MonitorIdentity {
+        actor: ActorId,
+        identity_basis: String,
+    },
+    InvalidateBag {
+        actor: ActorId,
+        bag: String,
+        reason: String,
+    },
+    InvalidateBuffsData {
+        actor: ActorId,
+        reason: String,
+    },
+    BuffRow(RawBuffRow),
+    ResourceRow(RawResourceRow),
 }
 
 #[derive(Clone)]

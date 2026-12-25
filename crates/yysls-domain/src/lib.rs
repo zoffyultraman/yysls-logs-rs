@@ -6,6 +6,8 @@ pub mod policy;
 pub mod resistance;
 pub mod rdps_stream;
 
+pub use policy::GameDataIdentity;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,7 +83,7 @@ mod tests {
                 target_weak: Some(false),
                 current_kungfu: None,
                 encounter_school: Some(wind_school),
-                game_data_manifest_sha256: None,
+                game_data: &GameDataIdentity::LegacyUnversioned,
                 schema_preset: Some(10487),
                 raw_calcpoint_id: None,
                 raw_skill_id: None,
@@ -103,15 +105,21 @@ mod tests {
     #[test]
     fn hd_game_data_override_changes_duanshi_defense_per_stack() {
         let domain = load_domain();
-        let legacy = domain.resolve_shared_rule(10245461, None).unwrap();
+        let legacy = domain
+            .resolve_shared_rule(10245461, &GameDataIdentity::LegacyUnversioned)
+            .unwrap();
         let hd_20261212 = domain
             .resolve_shared_rule(
                 10245461,
-                Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+                &GameDataIdentity::Manifest(
+                    "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2".to_string(),
+                ),
             )
             .unwrap();
+        let unknown = domain.resolve_shared_rule(10245461, &GameDataIdentity::ExplicitUnknown);
         assert_eq!(legacy.defense_per_stack, Some(0.05));
         assert_eq!(hd_20261212.defense_per_stack, Some(0.10));
+        assert!(unknown.is_none());
     }
 
     #[test]
@@ -144,7 +152,7 @@ mod tests {
                 target_weak: Some(false),
                 current_kungfu: None,
                 encounter_school: None,
-                game_data_manifest_sha256: None,
+                game_data: &GameDataIdentity::LegacyUnversioned,
                 schema_preset: None,
                 raw_calcpoint_id: None,
                 raw_skill_id: None,
@@ -783,7 +791,7 @@ mod tests {
 
         // Direct test of gap_reconstruction detecting natural buff expiration even with equal revisions.
         let prev_jump = Arc::new(FrozenJumpSnapshot {
-            game_data_manifest_sha256: None,
+            game_data: GameDataIdentity::LegacyUnversioned,
             schema_preset: Some(10487),
             effects: Arc::new(vec![ActiveEffect {
                 buff_no: 1058032,
@@ -800,7 +808,7 @@ mod tests {
             weak: Arc::new(FxHashMap::default()),
         });
         let cur_jump = Arc::new(FrozenJumpSnapshot {
-            game_data_manifest_sha256: None,
+            game_data: GameDataIdentity::LegacyUnversioned,
             schema_preset: Some(10487),
             effects: Arc::new(Vec::new()),
             revisions: Arc::new(FxHashMap::default()),
@@ -897,5 +905,547 @@ mod tests {
         });
         assert!(!boss_stream.has_identity_npc(boss));
         assert_eq!(boss_stream.actor_is_boss(boss), None);
+    }
+
+    #[test]
+    fn mid_instance_boss_battle_with_empty_npcs_preserves_pending_and_live_hits() {
+        let domain = load_domain();
+        let mut stream = SimpleRdpsStream::new(Arc::clone(&domain), None);
+        let dps = ActorId(0x1001);
+        let healer = ActorId(0x1002);
+        let boss = ActorId(0x9001);
+        let space = ActorId(0x5001);
+
+        // Opening hit arrives right before BossBattleState(true), while ctx.npcs is still empty.
+        stream.observe_buff(
+            &BuffEvent {
+                kind: "apply_candidate".to_string(),
+                raw_operation: Some(11),
+                target_actor_hash: Some(dps),
+                target_class: Some("Avatar".to_string()),
+                initial: false,
+                bag: Some("ac_buffs".to_string()),
+                buff_instance_hash: Some("lin_mid".to_string()),
+                buff_no: Some(1058032),
+                level: Some(1),
+                charge_level: Some(1),
+                duration: Some(150.0),
+                duration_seconds: Some(15.0),
+                raw_start_timestamp: Some(50.0),
+                start_timestamp_seconds: None,
+                source_actor_hash: Some(healer),
+                source_changed: false,
+                resource_change_remaining: None,
+                resource_change_success: None,
+            },
+            1_000_000,
+        );
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 3000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_200,
+            Some(1),
+        );
+
+        // Mid-instance BossBattleState arrives with synthesized empty `npcs: []`.
+        let empty_ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: None,
+            dungeon_game_id: None,
+            npcs: Vec::new(),
+            preset: 10487,
+        };
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: empty_ctx,
+            },
+            "2026-12-25T08:00:00.500Z",
+            1_000_500,
+        );
+
+        // Live hit during fight + accidental PvP hit (which must be filtered by roster in snapshot).
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 7000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_001_000,
+            Some(2),
+        );
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: healer,
+                amount: 500.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_001_100,
+            Some(3),
+        );
+
+        stream.observe_statistic(
+            151,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 10000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 2000.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T08:00:01.500Z",
+            1_001_500,
+            Some(4),
+        );
+
+        let snap = stream.snapshot();
+        assert_eq!(snap.status, "estimated");
+        let dps_row = snap.actors.iter().find(|a| a.id == dps).unwrap();
+        assert!(
+            (dps_row.observed_damage - 10000.0).abs() < 1e-6,
+            "expected opening 3000 + live 7000 observed damage, got {}",
+            dps_row.observed_damage
+        );
+        assert!(dps_row.external_gain > 0.0);
+        let healer_row = snap.actors.iter().find(|a| a.id == healer).unwrap();
+        assert!(healer_row.external_given > 0.0);
+    }
+
+    #[test]
+    fn game_data_identity_three_state_contract_and_fail_closed_attribution() {
+        let domain = load_domain();
+        let hd_1212 = "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2";
+        let hd_1128 = "df00f6a4d7933baee1b38e6fb72427e2fa583d43999ca0325fd555eb96d70053";
+
+        // 1. Constructors & accessors
+        assert_eq!(
+            GameDataIdentity::from_live_manifest(None),
+            GameDataIdentity::ExplicitUnknown
+        );
+        assert_eq!(
+            GameDataIdentity::from_live_manifest(Some("   ".to_string())),
+            GameDataIdentity::ExplicitUnknown
+        );
+        assert_eq!(
+            GameDataIdentity::from_live_manifest(Some(hd_1212.to_string())),
+            GameDataIdentity::Manifest(hd_1212.to_string())
+        );
+
+        assert_eq!(
+            GameDataIdentity::from_optional_legacy(None),
+            GameDataIdentity::LegacyUnversioned
+        );
+        assert_eq!(
+            GameDataIdentity::from_optional_legacy(Some("".to_string())),
+            GameDataIdentity::LegacyUnversioned
+        );
+        assert_eq!(
+            GameDataIdentity::from_optional_legacy(Some(hd_1212.to_string())),
+            GameDataIdentity::Manifest(hd_1212.to_string())
+        );
+
+        assert_eq!(
+            GameDataIdentity::from_manifest_json(None),
+            GameDataIdentity::LegacyUnversioned
+        );
+        assert_eq!(
+            GameDataIdentity::from_manifest_json(Some(&serde_json::Value::Null)),
+            GameDataIdentity::ExplicitUnknown
+        );
+        let empty_obj = serde_json::json!({});
+        assert_eq!(
+            GameDataIdentity::from_manifest_json(Some(&empty_obj)),
+            GameDataIdentity::ExplicitUnknown
+        );
+        let null_sha = serde_json::json!({ "manifestSha256": null });
+        assert_eq!(
+            GameDataIdentity::from_manifest_json(Some(&null_sha)),
+            GameDataIdentity::ExplicitUnknown
+        );
+        let blank_sha = serde_json::json!({ "manifestSha256": "  " });
+        assert_eq!(
+            GameDataIdentity::from_manifest_json(Some(&blank_sha)),
+            GameDataIdentity::ExplicitUnknown
+        );
+        let valid_sha = serde_json::json!({ "manifestSha256": hd_1212 });
+        let parsed = GameDataIdentity::from_manifest_json(Some(&valid_sha));
+        assert_eq!(parsed, GameDataIdentity::Manifest(hd_1212.to_string()));
+        assert_eq!(parsed.as_manifest_sha256(), Some(hd_1212));
+        assert_eq!(GameDataIdentity::LegacyUnversioned.as_manifest_sha256(), None);
+        assert_eq!(GameDataIdentity::ExplicitUnknown.as_manifest_sha256(), None);
+
+        // 2. Versioned rule 10245461 (断石) & non-versioned rule 1058032 (增伤·霖)
+        assert_eq!(
+            domain
+                .resolve_shared_rule(10245461, &GameDataIdentity::LegacyUnversioned)
+                .unwrap()
+                .defense_per_stack,
+            Some(0.05)
+        );
+        assert!(
+            domain
+                .resolve_shared_rule(10245461, &GameDataIdentity::ExplicitUnknown)
+                .is_none()
+        );
+        assert!(
+            domain
+                .resolve_shared_rule(
+                    10245461,
+                    &GameDataIdentity::Manifest("0".repeat(64)),
+                )
+                .is_none()
+        );
+        assert_eq!(
+            domain
+                .resolve_shared_rule(10245461, &GameDataIdentity::Manifest(hd_1212.to_string()))
+                .unwrap()
+                .defense_per_stack,
+            Some(0.10)
+        );
+        assert!(
+            domain
+                .resolve_shared_rule(1058032, &GameDataIdentity::ExplicitUnknown)
+                .is_some()
+        );
+
+        // 3. Versioned calcpoint class 720021022001 (preset 10487)
+        assert_eq!(
+            domain.resolve_calcpoint_class(
+                Some(720021022001),
+                Some(10487),
+                &GameDataIdentity::LegacyUnversioned,
+                Some(0),
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            domain.resolve_calcpoint_class(
+                Some(720021022001),
+                Some(10487),
+                &GameDataIdentity::ExplicitUnknown,
+                Some(0),
+            ),
+            None
+        );
+        assert_eq!(
+            domain.resolve_calcpoint_class(
+                Some(720021022001),
+                Some(10487),
+                &GameDataIdentity::Manifest(hd_1128.to_string()),
+                Some(0),
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            domain.resolve_calcpoint_class(
+                Some(720021022001),
+                Some(10487),
+                &GameDataIdentity::Manifest(hd_1212.to_string()),
+                Some(0),
+            ),
+            Some(109)
+        );
+        assert_eq!(
+            domain.resolve_calcpoint_class(
+                Some(720021022001),
+                Some(10012),
+                &GameDataIdentity::Manifest(hd_1212.to_string()),
+                Some(0),
+            ),
+            None
+        );
+
+        // 4. End-to-end hit credit + personal baseline calcpoint check under ExplicitUnknown
+        let dps = ActorId(0x2001);
+        let sup = ActorId(0x2002);
+        let boss = ActorId(0x9002);
+        let source_attrs = ActorAttributesSnapshot::default();
+        let mut target_attrs = ActorAttributesSnapshot::default();
+        target_attrs.base_defense = Some(1000.0);
+
+        let effects = vec![
+            ActiveEffect {
+                buff_no: 10245461,
+                level: 1,
+                charge_level: 1,
+                buff_instance_hash: "ds".to_string(),
+                target_actor_hash: boss,
+                source_actor_hash: Some(sup),
+                ambiguous_stack_owner: false,
+                resource_change_success: None,
+            },
+            ActiveEffect {
+                buff_no: 200177, // 惊春: checks calcpointClassAny [104]
+                level: 1,
+                charge_level: 1,
+                buff_instance_hash: "jc".to_string(),
+                target_actor_hash: dps,
+                source_actor_hash: Some(dps),
+                ambiguous_stack_owner: false,
+                resource_change_success: None,
+            },
+        ];
+
+        let legacy_id = GameDataIdentity::LegacyUnversioned;
+        let unknown_id = GameDataIdentity::ExplicitUnknown;
+        let hd_id = GameDataIdentity::Manifest(hd_1212.to_string());
+
+        let run_credit = |gd: &GameDataIdentity| {
+            simple_hit_credit(
+                &domain,
+                &HitCreditInput {
+                    amount: 10000.0,
+                    source_actor_hash: dps,
+                    target_actor_hash: Some(boss),
+                    effects: &effects,
+                    source_attrs: &source_attrs,
+                    target_attrs: &target_attrs,
+                    target_weak: Some(false),
+                    current_kungfu: None,
+                    encounter_school: None,
+                    game_data: gd,
+                    schema_preset: Some(10487),
+                    raw_calcpoint_id: Some(720021022001),
+                    raw_skill_id: None,
+                    damage_flags: None,
+                    personal_damage_bonus: None,
+                    conditional_damage_eligible: Some(true),
+                },
+            )
+            .unwrap()
+        };
+
+        let res_unknown = run_credit(&unknown_id);
+        assert_eq!(res_unknown.gain, 0.0);
+        assert!(
+            res_unknown
+                .issues
+                .iter()
+                .any(|i| i == "game_data_version_unknown:10245461")
+        );
+        assert!(
+            res_unknown
+                .issues
+                .iter()
+                .any(|i| i == "personal_buff_hit_condition_unknown:200177")
+        );
+
+        let res_legacy = run_credit(&legacy_id);
+        let res_hd = run_credit(&hd_id);
+        assert!(res_legacy.gain > 0.0);
+        assert!(res_hd.gain > res_legacy.gain);
+        assert!(
+            !res_hd
+                .issues
+                .iter()
+                .any(|i| i == "personal_buff_hit_condition_unknown:200177")
+        );
+
+        // 5. SimpleRdpsStream::with_game_data_identity propagates ExplicitUnknown through live hits & gap jumps
+        let mut stream = SimpleRdpsStream::with_game_data_identity(
+            Arc::clone(&domain),
+            GameDataIdentity::ExplicitUnknown,
+        );
+        let space = ActorId(0x6001);
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800004),
+                custom_value_id: Some(228000042),
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+        };
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-25T08:00:00.000Z",
+            1_000_000,
+        );
+        stream.observe_attribute(&AttributeEvent {
+            target_actor_hash: Some(boss),
+            target_class: Some("Npc".to_string()),
+            attribute: Some("W_DEF".to_string()),
+            initial: true,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(1000.0),
+            reason: None,
+        });
+        stream.observe_buff(
+            &BuffEvent {
+                kind: "apply_candidate".to_string(),
+                raw_operation: Some(11),
+                target_actor_hash: Some(boss),
+                target_class: Some("Npc".to_string()),
+                initial: false,
+                bag: Some("ac_buffs".to_string()),
+                buff_instance_hash: Some("ds_live".to_string()),
+                buff_no: Some(10245461),
+                level: Some(1),
+                charge_level: Some(1),
+                duration: Some(150.0),
+                duration_seconds: Some(15.0),
+                raw_start_timestamp: Some(100.0),
+                start_timestamp_seconds: None,
+                source_actor_hash: Some(sup),
+                source_changed: false,
+                resource_change_remaining: None,
+                resource_change_success: None,
+            },
+            1_000_100,
+        );
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 0.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: sup,
+                    damage: 0.0,
+                    heal: 100.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T08:00:00.500Z",
+            1_000_500,
+            Some(1),
+        );
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 5000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_001_000,
+            Some(2),
+        );
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 8000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: sup,
+                    damage: 0.0,
+                    heal: 200.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T08:00:01.500Z",
+            1_001_500,
+            Some(3),
+        );
+
+        let snap = stream.snapshot();
+        assert_eq!(snap.status, "estimated");
+        let dps_row = snap.actors.iter().find(|a| a.id == dps).unwrap();
+        assert_eq!(dps_row.external_gain, 0.0);
+        assert!(
+            snap.reasons
+                .iter()
+                .any(|r| r == "game_data_version_unknown:10245461")
+        );
+        assert!(
+            snap.reasons
+                .iter()
+                .any(|r| r == "gap:game_data_version_unknown:10245461")
+        );
+
+        // 6. `unknown_operation` buff event clears/does not resurrect actor buffs in SimpleRdpsStream
+        stream.observe_buff(
+            &BuffEvent {
+                kind: "unknown_operation".to_string(),
+                raw_operation: Some(77),
+                target_actor_hash: Some(boss),
+                target_class: Some("Npc".to_string()),
+                initial: false,
+                bag: Some("ac_buffs".to_string()),
+                buff_instance_hash: Some("ds_live".to_string()),
+                buff_no: Some(10245461),
+                level: Some(1),
+                charge_level: Some(1),
+                duration: Some(150.0),
+                duration_seconds: Some(15.0),
+                raw_start_timestamp: Some(100.0),
+                start_timestamp_seconds: None,
+                source_actor_hash: Some(sup),
+                source_changed: false,
+                resource_change_remaining: None,
+                resource_change_success: None,
+            },
+            1_001_600,
+        );
+        assert_eq!(stream.buff_history()[0].end_ms, 1_001_600);
     }
 }

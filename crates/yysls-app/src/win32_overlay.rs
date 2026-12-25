@@ -118,7 +118,7 @@ impl Win32OverlayHandle {
             if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 {
                 return HotZonePollResult {
                     want_interactive: false,
-                    close_dropdown: false,
+                    close_dropdown: hotzone.dropdown_rect.is_some(),
                 };
             }
 

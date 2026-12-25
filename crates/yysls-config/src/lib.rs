@@ -348,7 +348,7 @@ impl OverlayBuffsConfig {
 
 pub fn parse_hex_rgb(hex: &str) -> Option<u32> {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() != 6 {
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     u32::from_str_radix(s, 16).ok()
@@ -390,5 +390,14 @@ mod tests {
         let dir = resolve_resources_dir().expect("resources dir");
         let schools = OverlaySchoolsCatalog::load(&dir).expect("load overlay-schools.json");
         assert!(schools.colored_schools.len() >= 18);
+    }
+
+    #[test]
+    fn parse_hex_rgb_rejects_non_ascii_and_invalid_hex() {
+        assert_eq!(parse_hex_rgb("#7c96b4"), Some(0x7c96b4));
+        assert_eq!(parse_hex_rgb(" 7C96B4 "), Some(0x7c96b4));
+        for bad in ["#ff000红", "1测试2", "红绿", "+12345", "#11223344", "#zzzzzz"] {
+            assert_eq!(parse_hex_rgb(bad), None, "parse_hex_rgb({bad:?})");
+        }
     }
 }

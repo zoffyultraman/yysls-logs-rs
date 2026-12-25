@@ -14,8 +14,8 @@ use chrono::Utc;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use yysls_memory::auto_adapt::{
@@ -32,9 +32,9 @@ use yysls_memory::fingerprint::{
 };
 use yysls_memory::state_reader::{Rc4SnapshotResult, StateReadFailure, TransportProtocol};
 use yysls_proto::descriptor::GateClientSchema;
-use yysls_proto::framing::{BlockStream, FragmentMeta};
+use yysls_proto::framing::{BlockStream, EmittedBlock, FragmentMeta};
 use yysls_proto::kcp::{
-    IKCP_CMD_PUSH, KcpEnvelope, KcpSegment, KcpStream, RemoteEndpoint, parse_segments,
+    IKCP_CMD_PUSH, KcpChunk, KcpEnvelope, KcpSegment, KcpStream, RemoteEndpoint, parse_segments,
     unwrap_datagram, unwrap_sn,
 };
 use yysls_proto::rc4::{AlignConfig, AlignmentResult, Rc4State, align_late_state};
@@ -47,6 +47,17 @@ const PRE_SNAPSHOT_WAIT: Duration = Duration::from_secs(6);
 const POST_SNAPSHOT_WAIT_TCP: Duration = Duration::from_secs(12);
 const POST_SNAPSHOT_WAIT_KCP: Duration = Duration::from_secs(6);
 const GAP_TIMEOUT_MS: i64 = 3_000;
+
+/// Single monotonic millisecond clock shared across TCP/KCP gap timers (`push`/`drain`/`tick`
+/// and KCP `future_runs`) so QPC-derived Npcap `observed_at_ms` drift or wall-clock steps
+/// cannot trigger premature gap timeouts or stall recovery.
+pub(crate) fn gap_clock_now_ms() -> i64 {
+    static EPOCH: OnceLock<(Instant, i64)> = OnceLock::new();
+    let (start, base_utc_ms) =
+        *EPOCH.get_or_init(|| (Instant::now(), Utc::now().timestamp_millis()));
+    let elapsed_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+    base_utc_ms.saturating_add(elapsed_ms)
+}
 
 #[derive(Debug, Clone)]
 pub enum CaptureStatusKind {
@@ -107,7 +118,59 @@ pub struct AlignedTcpHandoff {
     pub origin_seq: u64,
     pub cipher: OrderedCipher,
     pub block_stream: BlockStream,
+    pub init_blocks: Vec<EmittedBlock>,
     pub remaining_packets: Vec<CapturedTcpPacket>,
+}
+
+fn replay_tcp_init_stream(
+    origin_state: Rc4State,
+    origin: u64,
+    ordered_group: &[(u64, &CapturedTcpPacket)],
+    initial_skip: usize,
+    now_ms: i64,
+) -> Result<(OrderedCipher, BlockStream, Vec<EmittedBlock>)> {
+    let mut cipher = OrderedCipher::new(origin_state, origin, true)?;
+    let mut bs = BlockStream::new();
+    let mut init_blocks = Vec::new();
+    let mut remaining_skip = initial_skip;
+    let mut started = false;
+    // Feed every packet already captured incrementally so >4 MiB init buffers never trip
+    // OrderedCipher's 4 MiB pending cap or BlockStream's 16 MiB cap, while collecting all
+    // early RPC blocks and bringing OrderedCipher & BlockStream to the live frontier.
+    for &(seq, p) in ordered_group {
+        let (mut chunks, _gaps) = cipher.push(
+            TcpPacket {
+                seq,
+                data: p.payload.clone(),
+                observed_at_ms: p.observed_at_ms,
+                frame: p.frame,
+            },
+            now_ms,
+        )?;
+        if !started {
+            started = true;
+            chunks.extend(cipher.start(now_ms)?);
+        } else {
+            chunks.extend(cipher.drain(now_ms)?);
+        }
+        for ch in chunks {
+            let skip = remaining_skip.min(ch.plain.len());
+            remaining_skip -= skip;
+            let slice = &ch.plain[skip..];
+            if !slice.is_empty() {
+                let (blocks, _) = bs.push(
+                    slice,
+                    FragmentMeta {
+                        seq: ch.seq + skip as u64,
+                        observed_at_ms: ch.observed_at_ms,
+                        frame: ch.frame,
+                    },
+                )?;
+                init_blocks.extend(blocks);
+            }
+        }
+    }
+    Ok((cipher, bs, init_blocks))
 }
 
 pub fn align_tcp_init_buffer(
@@ -150,6 +213,7 @@ pub fn align_tcp_init_buffer(
 
         let mut end = origin;
         let mut cipher_bytes: Vec<u8> = Vec::new();
+        let mut row_ends: Vec<(i64, usize)> = Vec::new();
         let mut ok = true;
 
         for &(seq, p) in &ordered_group {
@@ -165,90 +229,76 @@ pub fn align_tcp_init_buffer(
                 ok = false;
                 break;
             }
-            cipher_bytes.extend_from_slice(&p.payload[overlap..]);
-            end += (p.payload.len() - overlap) as u64;
+            let added = p.payload.len() - overlap;
+            if added > 0 {
+                cipher_bytes.extend_from_slice(&p.payload[overlap..]);
+                end += added as u64;
+                row_ends.push((p.observed_at_ms, cipher_bytes.len()));
+            }
         }
         if !ok || cipher_bytes.len() < 64 {
             continue;
         }
 
         let snap_ms = snapshot.snapshot_at_ms;
-        let min_cursor = ordered_group
-            .iter()
-            .filter(|(_, p)| p.observed_at_ms < snap_ms - 3_000)
-            .map(|&(seq, p)| (seq - origin) as usize + p.payload.len())
-            .max()
-            .unwrap_or(0);
-        let max_cursor = ordered_group
-            .iter()
-            .filter(|(_, p)| p.observed_at_ms <= snap_ms + 3_000)
-            .map(|&(seq, p)| (seq - origin) as usize + p.payload.len())
-            .max()
-            .unwrap_or(cipher_bytes.len());
-        if max_cursor < min_cursor {
+        let (found, _f_cands, _v_cands, _err_opt) =
+            try_align_windowed(&snapshot.rc4_state, &cipher_bytes, &row_ends, snap_ms, schema);
+        let Some((mut aligned, win_start)) = found else {
             continue;
+        };
+        let Some(mut origin_state) = aligned.state_at_start.clone() else {
+            continue;
+        };
+        if win_start > 0 {
+            origin_state.rewind(win_start);
+            aligned.state_at_start = Some(origin_state.clone());
         }
-
-        let cfg = AlignConfig {
-            min_cursor,
-            max_cursor: max_cursor.min(cipher_bytes.len()),
-            max_prefix: 256,
-            ..Default::default()
-        };
-        let Ok(aligned) = align_late_state(&snapshot.rc4_state, &cipher_bytes, &cfg, schema) else {
-            continue;
-        };
-        if !aligned.unique || !aligned.round_trip_verified {
-            continue;
-        }
-        let Some(origin_state) = aligned.state_at_start.clone() else {
-            continue;
-        };
-
-        let mut cipher = OrderedCipher::new(origin_state, origin, true)?;
-        let mut bs = BlockStream::new();
-        let mut init_blocks_discarded = aligned.discarded_prefix_bytes.unwrap_or(0);
-        let mut started = false;
-        // Feed every packet already captured incrementally so >4 MiB init buffers never trip
-        // OrderedCipher's 4 MiB pending cap, bringing OrderedCipher & BlockStream to the live frontier!
-        for &(seq, p) in &ordered_group {
-            let (mut chunks, _gaps) = cipher.push(
-                TcpPacket {
-                    seq,
-                    data: p.payload.clone(),
-                    observed_at_ms: p.observed_at_ms,
-                    frame: p.frame,
-                },
-                p.observed_at_ms,
-            )?;
-            if !started {
-                started = true;
-                chunks.extend(cipher.start(p.observed_at_ms)?);
-            } else {
-                chunks.extend(cipher.drain(p.observed_at_ms)?);
-            }
-            for ch in chunks {
-                let skip = init_blocks_discarded.min(ch.plain.len());
-                init_blocks_discarded -= skip;
-                let slice = &ch.plain[skip..];
-                if !slice.is_empty() {
-                    let _ = bs.push(
-                        slice,
-                        FragmentMeta {
-                            seq: ch.seq + skip as u64,
-                            observed_at_ms: ch.observed_at_ms,
-                            frame: ch.frame,
-                        },
-                    )?;
+        let known_boundary = win_start + aligned.discarded_prefix_bytes.unwrap_or(0);
+        let gap_now_ms = gap_clock_now_ms();
+        let (cipher, bs, init_blocks) = if win_start > 0 {
+            let expected_boundary_seq = origin + known_boundary as u64;
+            match replay_tcp_init_stream(
+                origin_state.clone(),
+                origin,
+                &ordered_group,
+                0,
+                gap_now_ms,
+            ) {
+                Ok((cipher, bs, blks))
+                    if blks
+                        .iter()
+                        .any(|b| b.wire_sequence == expected_boundary_seq) =>
+                {
+                    aligned.discarded_prefix_bytes = Some(bs.skipped);
+                    (cipher, bs, blks)
+                }
+                _ => {
+                    aligned.discarded_prefix_bytes = Some(known_boundary);
+                    replay_tcp_init_stream(
+                        origin_state,
+                        origin,
+                        &ordered_group,
+                        known_boundary,
+                        gap_now_ms,
+                    )?
                 }
             }
-        }
+        } else {
+            replay_tcp_init_stream(
+                origin_state,
+                origin,
+                &ordered_group,
+                known_boundary,
+                gap_now_ms,
+            )?
+        };
 
         return Ok(AlignedTcpHandoff {
             alignment: aligned,
             origin_seq: origin,
             cipher,
             block_stream: bs,
+            init_blocks,
             remaining_packets: Vec::new(),
         });
     }
@@ -267,6 +317,38 @@ pub struct AlignedKcpHandoff {
     pub kcp_stream: KcpStream,
     pub rc4_state: Rc4State,
     pub block_stream: BlockStream,
+    pub init_blocks: Vec<EmittedBlock>,
+}
+
+fn replay_kcp_init_stream(
+    origin_state: Rc4State,
+    ordered: &[KcpChunk],
+    initial_skip: usize,
+) -> Result<(Rc4State, BlockStream, Vec<EmittedBlock>)> {
+    let mut rc4 = origin_state;
+    let mut bs = BlockStream::new();
+    let mut init_blocks = Vec::new();
+    let mut remaining_skip = initial_skip;
+    // Decrypt and feed each ordered KCP chunk incrementally so >16 MiB init buffers never trip
+    // BlockStream's STREAM_LIMIT_BYTES cap and every emitted block keeps its real packet timestamp.
+    for ch in ordered {
+        let plain = rc4.crypt(&ch.data);
+        let skip = remaining_skip.min(plain.len());
+        remaining_skip -= skip;
+        let slice = &plain[skip..];
+        if !slice.is_empty() {
+            let (blocks, _) = bs.push(
+                slice,
+                FragmentMeta {
+                    seq: ch.offset + skip as u64,
+                    observed_at_ms: ch.observed_at_ms,
+                    frame: ch.frame,
+                },
+            )?;
+            init_blocks.extend(blocks);
+        }
+    }
+    Ok((rc4, bs, init_blocks))
 }
 
 pub fn align_kcp_init_buffer(
@@ -377,10 +459,11 @@ pub fn align_kcp_init_buffer(
         let first_raw_sn = run[0].3.sequence;
 
         let mut ks = KcpStream::new(conv, first_raw_sn, GAP_TIMEOUT_MS);
+        let init_now_ms = gap_clock_now_ms();
         let mut ordered = Vec::with_capacity(run.len());
         let mut failed = false;
         for (_, ts, frame, seg) in run {
-            match ks.push(seg, ts, frame, ts) {
+            match ks.push(seg, ts, frame, init_now_ms) {
                 Ok(chunks) => ordered.extend(chunks),
                 Err(_) => {
                     failed = true;
@@ -390,13 +473,6 @@ pub fn align_kcp_init_buffer(
         }
         if failed || ordered.is_empty() {
             continue;
-        }
-        // Pre-buffer any trailing out-of-order future segments into `ks.pending` so when the
-        // missing bridging segment arrives live on `rx`, no trailing data is dropped!
-        for f_run in future_runs {
-            for (_, ts, frame, seg) in f_run {
-                let _ = ks.push(seg, ts, frame, ts);
-            }
         }
 
         best_ordered = best_ordered.max(ordered.len());
@@ -418,24 +494,44 @@ pub fn align_kcp_init_buffer(
         if let Some(err) = err_opt {
             last_align_err = Some(err);
         }
-        let Some((aligned, win_start)) = found else {
+        let Some((mut aligned, win_start)) = found else {
             continue;
         };
-        let Some(mut live_rc4) = aligned.state_at_start.clone() else {
+        let Some(mut origin_state) = aligned.state_at_start.clone() else {
             continue;
         };
-        let plain = live_rc4.crypt(&cipher_bytes[win_start..]);
-        let mut bs = BlockStream::new();
-        let skip = aligned.discarded_prefix_bytes.unwrap_or(0).min(plain.len());
-        if skip < plain.len() {
-            let _ = bs.push(
-                &plain[skip..],
-                FragmentMeta {
-                    seq: (win_start + skip) as u64,
-                    observed_at_ms: ordered.last().map(|c| c.observed_at_ms).unwrap_or(snap_ms),
-                    frame: ordered.last().map(|c| c.frame).unwrap_or(0),
-                },
-            )?;
+        if win_start > 0 {
+            origin_state.rewind(win_start);
+            aligned.state_at_start = Some(origin_state.clone());
+        }
+        let known_boundary = win_start + aligned.discarded_prefix_bytes.unwrap_or(0);
+        let (live_rc4, bs, init_blocks) = if win_start > 0 {
+            match replay_kcp_init_stream(origin_state.clone(), &ordered, 0) {
+                Ok((rc4, bs, blks))
+                    if blks
+                        .iter()
+                        .any(|b| b.wire_sequence == known_boundary as u64) =>
+                {
+                    aligned.discarded_prefix_bytes = Some(bs.skipped);
+                    (rc4, bs, blks)
+                }
+                _ => {
+                    aligned.discarded_prefix_bytes = Some(known_boundary);
+                    replay_kcp_init_stream(origin_state, &ordered, known_boundary)?
+                }
+            }
+        } else {
+            replay_kcp_init_stream(origin_state, &ordered, known_boundary)?
+        };
+
+        // Pre-buffer any trailing out-of-order future segments into `ks.pending` using the
+        // unified gap clock right at handoff so alignment latency and QPC drift cannot trigger
+        // premature gap timeouts when live ticking starts.
+        let handoff_now_ms = gap_clock_now_ms();
+        for f_run in future_runs {
+            for (_, ts, frame, seg) in f_run {
+                let _ = ks.push(seg, ts, frame, handoff_now_ms);
+            }
         }
 
         matches.push(AlignedKcpHandoff {
@@ -448,6 +544,7 @@ pub fn align_kcp_init_buffer(
             kcp_stream: ks,
             rc4_state: live_rc4,
             block_stream: bs,
+            init_blocks,
         });
     }
 
@@ -1321,6 +1418,13 @@ fn run_single_candidate_session(
         ConnectionCandidate::Tcp { .. } => {
             let mut handoff = align_tcp_init_buffer(&init_tcp, &snapshot, schema)?;
             announce_live(&mut announced_live, last_hint);
+            replay_init_blocks(
+                &mut decoder,
+                std::mem::take(&mut handoff.init_blocks),
+                stop,
+                tx,
+                &mut ordinal,
+            );
             let mut queue: VecDeque<CaptureEvent> = VecDeque::new();
             while let Ok(ev) = rx.try_recv() {
                 queue.push_back(ev);
@@ -1333,14 +1437,14 @@ fn run_single_candidate_session(
                     match rx.try_recv() {
                         Ok(v) => v,
                         Err(async_channel::TryRecvError::Empty) => {
-                            let now_ms = Utc::now().timestamp_millis();
-                            let (chunks, gaps) = handoff.cipher.tick(now_ms)?;
+                            let gap_now_ms = gap_clock_now_ms();
+                            let (chunks, gaps) = handoff.cipher.tick(gap_now_ms)?;
                             process_cipher_output(
                                 &mut handoff.block_stream,
                                 &mut decoder,
                                 chunks,
                                 gaps,
-                                now_ms,
+                                Utc::now().timestamp_millis(),
                                 tx,
                                 &mut ordinal,
                             )?;
@@ -1372,6 +1476,7 @@ fn run_single_candidate_session(
                         }
                         if !t.payload.is_empty() {
                             let obs_ms = t.observed_at_ms;
+                            let gap_now_ms = gap_clock_now_ms();
                             let (push_chunks, push_gaps) = handoff.cipher.push(
                                 TcpPacket {
                                     seq: t.seq_raw as u64,
@@ -1379,7 +1484,7 @@ fn run_single_candidate_session(
                                     observed_at_ms: obs_ms,
                                     frame: t.frame,
                                 },
-                                obs_ms,
+                                gap_now_ms,
                             )?;
                             process_cipher_output(
                                 &mut handoff.block_stream,
@@ -1390,7 +1495,7 @@ fn run_single_candidate_session(
                                 tx,
                                 &mut ordinal,
                             )?;
-                            let chunks = handoff.cipher.drain(obs_ms)?;
+                            let chunks = handoff.cipher.drain(gap_now_ms)?;
                             for ch in chunks {
                                 process_plain_chunk(
                                     &mut handoff.block_stream,
@@ -1420,6 +1525,13 @@ fn run_single_candidate_session(
             let mut handoff =
                 align_kcp_init_buffer(&init_udp, *envelope, *remote, &snapshot, schema)?;
             announce_live(&mut announced_live, last_hint);
+            replay_init_blocks(
+                &mut decoder,
+                std::mem::take(&mut handoff.init_blocks),
+                stop,
+                tx,
+                &mut ordinal,
+            );
             while !stop.load(Ordering::Relaxed) {
                 match rx.try_recv() {
                     Ok(CaptureEvent::Packet(ParsedL4Packet::Udp(u))) => {
@@ -1438,6 +1550,7 @@ fn run_single_candidate_session(
                         let Ok(segs) = parse_segments(unwrapped.body) else {
                             continue;
                         };
+                        let gap_now_ms = gap_clock_now_ms();
                         for seg in segs {
                             if seg.conversation != handoff.conversation {
                                 continue;
@@ -1446,7 +1559,7 @@ fn run_single_candidate_session(
                                 seg,
                                 u.observed_at_ms,
                                 u.frame,
-                                u.observed_at_ms,
+                                gap_now_ms,
                             )?;
                             for ch in chunks {
                                 let plain = handoff.rc4_state.crypt(&ch.data);
@@ -1468,8 +1581,8 @@ fn run_single_candidate_session(
                     Ok(CaptureEvent::Error(e)) => bail!("live KCP capture error: {e}"),
                     Ok(CaptureEvent::Closed) => break,
                     Err(async_channel::TryRecvError::Empty) => {
-                        let now_ms = Utc::now().timestamp_millis();
-                        handoff.kcp_stream.tick(now_ms)?;
+                        let gap_now_ms = gap_clock_now_ms();
+                        handoff.kcp_stream.tick(gap_now_ms)?;
                         if last_health_check.elapsed() >= Duration::from_secs(2) {
                             last_health_check = Instant::now();
                             if let DiscoveryStatus::Running(now) = discover_game(
@@ -1555,6 +1668,23 @@ fn process_cipher_output(
         )?;
     }
     Ok(())
+}
+
+pub(crate) fn replay_init_blocks(
+    decoder: &mut ProtoDecoderWorker,
+    init_blocks: Vec<EmittedBlock>,
+    stop: &AtomicBool,
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+    ordinal: &mut u64,
+) {
+    for blk in init_blocks {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Ok(out) = decoder.decode_body(&blk.body) {
+            emit_decoded(tx, ordinal, blk.observed_at_ms, out);
+        }
+    }
 }
 
 fn process_plain_chunk(

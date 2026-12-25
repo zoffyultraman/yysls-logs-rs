@@ -84,6 +84,67 @@ pub struct CalcpointClassVersion {
     pub by_manifest: BTreeMap<String, i64>,
 }
 
+/// 3-state immutable game-data identity matching upstream `game-data-version.cjs`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum GameDataIdentity {
+    #[default]
+    LegacyUnversioned,
+    ExplicitUnknown,
+    Manifest(String),
+}
+
+impl GameDataIdentity {
+    pub fn from_live_manifest(sha: Option<String>) -> Self {
+        match sha {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Self::ExplicitUnknown
+                } else {
+                    Self::Manifest(trimmed.to_string())
+                }
+            }
+            None => Self::ExplicitUnknown,
+        }
+    }
+
+    pub fn from_optional_legacy(sha: Option<String>) -> Self {
+        match sha {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Self::LegacyUnversioned
+                } else {
+                    Self::Manifest(trimmed.to_string())
+                }
+            }
+            None => Self::LegacyUnversioned,
+        }
+    }
+
+    pub fn from_manifest_json(game_data: Option<&serde_json::Value>) -> Self {
+        let Some(val) = game_data else {
+            return Self::LegacyUnversioned;
+        };
+        match val
+            .as_object()
+            .and_then(|obj| obj.get("manifestSha256"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+        {
+            Some(s) if !s.is_empty() => Self::Manifest(s.to_string()),
+            _ => Self::ExplicitUnknown,
+        }
+    }
+
+    pub fn as_manifest_sha256(&self) -> Option<&str> {
+        match self {
+            Self::Manifest(sha) => Some(sha.as_str()),
+            Self::LegacyUnversioned | Self::ExplicitUnknown => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct KungfuChannelsFile {
     #[serde(rename = "byLiupai")]
@@ -620,26 +681,31 @@ impl DomainContext {
     pub fn resolve_shared_rule(
         &self,
         buff_no: u32,
-        game_data_manifest_sha256: Option<&str>,
+        game_data: &GameDataIdentity,
     ) -> Option<SharedRule> {
         let base = self.rules_by_id.get(&buff_no)?;
         let id_str = buff_no.to_string();
-        if !self.game_data.versioned_rule_ids.contains(&id_str) || game_data_manifest_sha256.is_none() {
+        if !self.game_data.versioned_rule_ids.contains(&id_str) {
             return Some(base.clone());
         }
-        let hash = game_data_manifest_sha256?;
-        let prof = self.game_data.profiles.get(hash)?;
-        let ov = prof.rule_overrides.get(&id_str)?;
-        let mut cloned = base.clone();
-        cloned.defense_per_stack = Some(ov.defense_per_stack);
-        Some(cloned)
+        match game_data {
+            GameDataIdentity::LegacyUnversioned => Some(base.clone()),
+            GameDataIdentity::ExplicitUnknown => None,
+            GameDataIdentity::Manifest(hash) => {
+                let prof = self.game_data.profiles.get(hash)?;
+                let ov = prof.rule_overrides.get(&id_str)?;
+                let mut cloned = base.clone();
+                cloned.defense_per_stack = Some(ov.defense_per_stack);
+                Some(cloned)
+            }
+        }
     }
 
     pub fn resolve_calcpoint_class(
         &self,
         raw_calcpoint_id: Option<i64>,
         schema_preset: Option<usize>,
-        game_data_manifest_sha256: Option<&str>,
+        game_data: &GameDataIdentity,
         original: Option<i64>,
     ) -> Option<i64> {
         let Some(cp_id) = raw_calcpoint_id else {
@@ -649,13 +715,16 @@ impl DomainContext {
         let Some(row) = self.game_data.calcpoint_classes.get(&key) else {
             return original;
         };
-        let Some(hash) = game_data_manifest_sha256 else {
-            return original;
-        };
-        if schema_preset != Some(row.preset) {
-            return None;
+        match game_data {
+            GameDataIdentity::LegacyUnversioned => original,
+            GameDataIdentity::ExplicitUnknown => None,
+            GameDataIdentity::Manifest(hash) => {
+                if schema_preset != Some(row.preset) {
+                    return None;
+                }
+                row.by_manifest.get(hash).copied()
+            }
         }
-        row.by_manifest.get(hash).copied()
     }
 
     pub fn resolve_encounter_school(

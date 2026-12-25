@@ -21,6 +21,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use yysls_domain::GameDataIdentity;
 use yysls_domain::policy::{DomainContext, format_difficulty_name};
 use yysls_domain::rdps_stream::{BuffInterval, SimpleRdpsStream};
 use yysls_proto::msgpack_rpc::{ActorStatisticRow, DamageHitEvent};
@@ -1059,6 +1060,23 @@ impl JsonlMergeCursor {
     }
 }
 
+pub(crate) fn resolve_game_data_identity(
+    battle: &Value,
+    manifest: Option<&Value>,
+) -> GameDataIdentity {
+    if let Some(gd) = battle.pointer("/source/gameData") {
+        return GameDataIdentity::from_manifest_json(Some(gd));
+    }
+    if let Some(m) = manifest {
+        let m_sid = m.get("sessionId").and_then(|v| v.as_str());
+        let b_sid = battle.pointer("/source/sessionId").and_then(|v| v.as_str());
+        if m_sid.is_none() || m_sid == b_sid {
+            return GameDataIdentity::from_manifest_json(m.get("gameData"));
+        }
+    }
+    GameDataIdentity::LegacyUnversioned
+}
+
 struct HistoricalAttributionOutcome {
     meta: Value,
     revisions: HashMap<String, Value>,
@@ -1199,11 +1217,17 @@ fn compute_historical_attribution(
         });
     }
 
-    let gd_sha = chosen[0]
-        .battle
-        .pointer("/source/gameData/manifestSha256")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let manifest_doc = reader.read_json("manifest.json").ok().flatten();
+    let gd_identity = resolve_game_data_identity(&chosen[0].battle, manifest_doc.as_ref());
+    if chosen
+        .iter()
+        .any(|x| resolve_game_data_identity(&x.battle, manifest_doc.as_ref()) != gd_identity)
+    {
+        return Ok(HistoricalAttributionOutcome {
+            meta: json!({ "status": "unavailable", "message": "记录存在游戏数据版本不一致，保留原伤害。" }),
+            revisions: HashMap::new(),
+        });
+    }
 
     let mut final_stats: HashMap<String, (Value, Option<Value>)> = HashMap::new();
     for x in chosen {
@@ -1272,7 +1296,8 @@ fn compute_historical_attribution(
             cursors.push(c);
         }
 
-        let mut stream = SimpleRdpsStream::new(Arc::clone(domain), gd_sha.clone());
+        let mut stream =
+            SimpleRdpsStream::with_game_data_identity(Arc::clone(domain), gd_identity.clone());
         let mut results: HashMap<String, Value> = HashMap::new();
         let mut series: HashMap<String, Vec<Value>> = HashMap::new();
 
@@ -1628,6 +1653,16 @@ where
                         .filter(|s| !s.is_null())
                     {
                         if loaded.battle.pointer("/source/sessionId") != Some(rev_sid) {
+                            continue;
+                        }
+                    }
+                    if let Some(rev_src) = res_obj.get("source").filter(|s| s.is_object()) {
+                        let rev_gd =
+                            GameDataIdentity::from_manifest_json(rev_src.get("gameData"));
+                        let battle_gd = GameDataIdentity::from_manifest_json(
+                            loaded.battle.pointer("/source/gameData"),
+                        );
+                        if rev_gd != battle_gd {
                             continue;
                         }
                     }
@@ -2059,7 +2094,10 @@ where
 
     on_progress(7, 10, "正在本地计算增益覆盖与活跃区间…");
     let mut last_target: HashMap<String, String> = HashMap::new();
-    let mut rdps_timeline = SimpleRdpsStream::new(Arc::clone(domain), None);
+    let manifest_doc = reader.read_json("manifest.json").ok().flatten();
+    let timeline_gd_identity = resolve_game_data_identity(&chosen[0].battle, manifest_doc.as_ref());
+    let mut rdps_timeline =
+        SimpleRdpsStream::with_game_data_identity(Arc::clone(domain), timeline_gd_identity);
     let mut activity_tracker = ActivityTracker::new(activity_cfg);
     hint = 0;
     if reader.has("buff-events.jsonl") {

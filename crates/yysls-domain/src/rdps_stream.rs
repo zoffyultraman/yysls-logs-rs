@@ -7,7 +7,7 @@ use crate::gap_reconstruction::{
 };
 use crate::hit_credit::{HitCreditInput, HitCreditResult, ProviderId, simple_hit_credit};
 use crate::personal_baseline::{ActiveEffect, ActorAttributesSnapshot};
-use crate::policy::{DomainContext, LiupaiInfo};
+use crate::policy::{DomainContext, GameDataIdentity, LiupaiInfo};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -155,7 +155,7 @@ pub struct RdpsSnapshot {
 
 pub struct SimpleRdpsStream {
     domain: Arc<DomainContext>,
-    game_data_manifest_sha256: Option<String>,
+    game_data_identity: GameDataIdentity,
     buffs: FxHashMap<(ActorId, String), LiveBuff>,
     buff_revisions: FxHashMap<ActorId, u64>,
     buff_history: Vec<BuffInterval>,
@@ -174,9 +174,19 @@ pub struct SimpleRdpsStream {
 
 impl SimpleRdpsStream {
     pub fn new(domain: Arc<DomainContext>, game_data_manifest_sha256: Option<String>) -> Self {
+        Self::with_game_data_identity(
+            domain,
+            GameDataIdentity::from_optional_legacy(game_data_manifest_sha256),
+        )
+    }
+
+    pub fn with_game_data_identity(
+        domain: Arc<DomainContext>,
+        game_data_identity: GameDataIdentity,
+    ) -> Self {
         Self {
             domain,
-            game_data_manifest_sha256,
+            game_data_identity,
             buffs: FxHashMap::default(),
             buff_revisions: FxHashMap::default(),
             buff_history: Vec::new(),
@@ -192,6 +202,10 @@ impl SimpleRdpsStream {
             pending: Vec::new(),
             last_time_ms: 0,
         }
+    }
+
+    pub fn game_data_identity(&self) -> &GameDataIdentity {
+        &self.game_data_identity
     }
 
     pub fn mark_gap(&mut self) {
@@ -409,6 +423,32 @@ impl SimpleRdpsStream {
 
     pub fn observe_buff(&mut self, e: &BuffEvent, t_ms: i64) {
         self.last_time_ms = self.last_time_ms.max(t_ms);
+        if e.kind == "unknown_operation" {
+            if let Some(actor) = e.target_actor_hash {
+                let keys: Vec<_> = self
+                    .buffs
+                    .keys()
+                    .filter(|(a, _)| *a == actor)
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    let closed = self.close_history(&k, t_ms);
+                    if let Some(b) = self.buffs.remove(&k) {
+                        if !closed {
+                            *self
+                                .buff_revisions
+                                .entry(b.effect.target_actor_hash)
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+                if let Some(a) = self.attrs.get_mut(&actor) {
+                    a.absent_own_personal_buffs.clear();
+                    a.absent_personal_buffs.clear();
+                }
+            }
+            return;
+        }
         let is_clear = e.kind.contains("clear") || e.kind.contains("aoi") || e.kind.contains("leave");
         if is_clear {
             if e.bag.is_none() {
@@ -668,7 +708,8 @@ impl SimpleRdpsStream {
                     self.prune_old_buff_history(t_ms.saturating_sub(60_000));
                     let mut hits = Vec::new();
                     for h in self.pending.drain(..) {
-                        if h.timestamp_ms >= t_ms - 1000 && self.npcs.contains(&h.target_actor_hash)
+                        if h.timestamp_ms >= t_ms - 1000
+                            && (self.npcs.is_empty() || self.npcs.contains(&h.target_actor_hash))
                         {
                             hits.push(h);
                         }
@@ -846,7 +887,7 @@ impl SimpleRdpsStream {
             return;
         }
         self.last_time_ms = self.last_time_ms.max(t_ms);
-        let allow_mid_instance_target = self.npcs.is_empty() && self.identity_context.is_none();
+        let allow_mid_instance_target = self.npcs.is_empty();
         if hit.source_actor_hash == hit.target_actor_hash
             || (!allow_mid_instance_target && !self.npcs.contains(&hit.target_actor_hash))
         {
@@ -900,7 +941,7 @@ impl SimpleRdpsStream {
                 target_weak,
                 current_kungfu: None,
                 encounter_school: None,
-                game_data_manifest_sha256: self.game_data_manifest_sha256.as_deref(),
+                game_data: &self.game_data_identity,
                 schema_preset: self.schema_preset,
                 raw_calcpoint_id: hit.raw_calcpoint_id,
                 raw_skill_id: hit.raw_skill_id,
@@ -1005,7 +1046,7 @@ impl SimpleRdpsStream {
             .map(|b| b.effect.clone())
             .collect();
         let jump = Arc::new(FrozenJumpSnapshot {
-            game_data_manifest_sha256: self.game_data_manifest_sha256.clone(),
+            game_data: self.game_data_identity.clone(),
             schema_preset: self.schema_preset,
             effects: Arc::new(live_effects),
             revisions: Arc::new(self.buff_revisions.clone()),
@@ -1157,7 +1198,7 @@ impl SimpleRdpsStream {
                         target_weak: h.target_weak,
                         current_kungfu: None,
                         encounter_school: school,
-                        game_data_manifest_sha256: self.game_data_manifest_sha256.as_deref(),
+                        game_data: &self.game_data_identity,
                         schema_preset: h.schema_preset,
                         raw_calcpoint_id: h.raw_calcpoint_id,
                         raw_skill_id: h.raw_skill_id,

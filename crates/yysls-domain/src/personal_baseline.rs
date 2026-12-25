@@ -2,7 +2,7 @@
 //!
 //! Faithful Rust port of `resources/modules/domain/personal-buff-baselines.cjs`.
 
-use crate::policy::{DomainContext, LiupaiInfo};
+use crate::policy::{DomainContext, GameDataIdentity, LiupaiInfo};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use yysls_types::ActorId;
@@ -131,7 +131,7 @@ pub struct PersonalEvalContext<'a> {
     pub target_weak: Option<bool>,
     pub current_kungfu: Option<i64>,
     pub encounter_school: Option<&'a LiupaiInfo>,
-    pub game_data_manifest_sha256: Option<&'a str>,
+    pub game_data: &'a GameDataIdentity,
     pub schema_preset: Option<usize>,
     pub raw_calcpoint_id: Option<i64>,
     pub raw_skill_id: Option<i64>,
@@ -623,7 +623,7 @@ fn matches_condition(
         let resolved = domain.resolve_calcpoint_class(
             eval.raw_calcpoint_id,
             eval.schema_preset,
-            eval.game_data_manifest_sha256,
+            eval.game_data,
             orig,
         );
         if !record(resolved.map(|v| arr.iter().any(|x| x.as_i64() == Some(v)))) {

@@ -403,7 +403,6 @@ fn main() {
                         && (force_publish || last_publish.elapsed() >= UI_PUSH_MIN_INTERVAL)
                     {
                         if let Some(engine) = engine_opt.as_mut() {
-                            cd_active.store(engine.has_active_countdowns(), Ordering::Relaxed);
                             let now = Utc::now().timestamp_millis();
                             let bundle = UiSnapshotBundle {
                                 dps: if dirty_dps {
@@ -414,6 +413,7 @@ fn main() {
                                 buff: engine.snapshot_buffs(now),
                                 boss: engine.snapshot_boss_hp(now),
                             };
+                            cd_active.store(engine.has_active_countdowns(now), Ordering::Relaxed);
                             if let Ok(mut slot) = latest_slot.lock() {
                                 // Preserve any unconsumed DPS snapshot when coalescing a Buff-only tick
                                 let merged_dps = bundle

@@ -7,7 +7,7 @@ use crate::personal_baseline::{
     ActiveEffect, ActorAttributesSnapshot, PersonalEvalContext, calcpoint_type, full_channel_index,
     normal_damage_eligible, observed_personal_baseline,
 };
-use crate::policy::{DomainContext, LiupaiInfo, SharedRule};
+use crate::policy::{DomainContext, GameDataIdentity, LiupaiInfo, SharedRule};
 use crate::resistance::{defense_multiplier, physical_resistance_multiplier};
 use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -45,7 +45,7 @@ pub struct HitCreditInput<'a> {
     pub target_weak: Option<bool>,
     pub current_kungfu: Option<i64>,
     pub encounter_school: Option<&'a LiupaiInfo>,
-    pub game_data_manifest_sha256: Option<&'a str>,
+    pub game_data: &'a GameDataIdentity,
     pub schema_preset: Option<usize>,
     pub raw_calcpoint_id: Option<i64>,
     pub raw_skill_id: Option<i64>,
@@ -160,9 +160,7 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
         if expected_holder != Some(eff.target_actor_hash) {
             continue;
         }
-        let Some(rule) =
-            domain.resolve_shared_rule(eff.buff_no, input.game_data_manifest_sha256)
-        else {
+        let Some(rule) = domain.resolve_shared_rule(eff.buff_no, input.game_data) else {
             issues.push(format!("game_data_version_unknown:{}", eff.buff_no));
             continue;
         };
@@ -312,7 +310,7 @@ pub fn simple_hit_credit(domain: &DomainContext, input: &HitCreditInput<'_>) -> 
             target_weak: input.target_weak,
             current_kungfu: input.current_kungfu,
             encounter_school: fixed_school,
-            game_data_manifest_sha256: input.game_data_manifest_sha256,
+            game_data: input.game_data,
             schema_preset: input.schema_preset,
             raw_calcpoint_id: input.raw_calcpoint_id,
             raw_skill_id: input.raw_skill_id,

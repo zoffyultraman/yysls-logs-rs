@@ -55,12 +55,17 @@ enum UploaderEvent {
     LoginOk(UploadUser, Vec<RemoteUploadTask>),
     LoginErr(String),
     LoggedOut,
+    LogoutErr(String),
     TasksUpdated(Vec<RemoteUploadTask>),
+    TaskCancelErr(String),
     Notice(String),
-    Error(String),
     BattlesLoaded {
         session_dir: PathBuf,
         battles: Vec<BattleSummary>,
+    },
+    BattlesLoadErr {
+        session_dir: PathBuf,
+        err: String,
     },
     PackProgress {
         done: usize,
@@ -68,6 +73,7 @@ enum UploaderEvent {
         label: String,
     },
     PackFinished(QueueEntry),
+    PackErr(String),
     UploadProgress {
         id: u64,
         stage: String,
@@ -208,18 +214,18 @@ impl UploaderWindowView {
                 self.remote_tasks.clear();
                 self.notice = "已退出登录".to_string();
             }
+            UploaderEvent::LogoutErr(err) => {
+                self.auth_busy = false;
+                self.notice = format!("退出登录失败：{err}");
+            }
             UploaderEvent::TasksUpdated(tasks) => {
                 self.remote_tasks = tasks;
             }
+            UploaderEvent::TaskCancelErr(err) => {
+                self.notice = format!("取消云端任务失败：{err}");
+            }
             UploaderEvent::Notice(msg) => {
                 self.notice = msg;
-            }
-            UploaderEvent::Error(err) => {
-                self.loading_battles = false;
-                self.pack_busy = false;
-                self.upload_busy = false;
-                self.npcap_busy = false;
-                self.notice = format!("错误：{err}");
             }
             UploaderEvent::BattlesLoaded {
                 session_dir,
@@ -237,6 +243,16 @@ impl UploaderWindowView {
                     self.battles = battles;
                 }
             }
+            UploaderEvent::BattlesLoadErr { session_dir, err } => {
+                let still_selected = self
+                    .selected_session
+                    .and_then(|idx| self.sessions.get(idx))
+                    .is_some_and(|s| s.session_dir == session_dir);
+                if still_selected {
+                    self.loading_battles = false;
+                    self.notice = format!("读取场次失败：{err}");
+                }
+            }
             UploaderEvent::PackProgress { done, total, label } => {
                 self.pack_progress_text = format!("[{done}/{total}] {label}");
             }
@@ -247,6 +263,11 @@ impl UploaderWindowView {
                 entry.id = self.next_queue_id;
                 self.next_queue_id = self.next_queue_id.saturating_add(1);
                 self.queue.push(entry);
+            }
+            UploaderEvent::PackErr(err) => {
+                self.pack_busy = false;
+                self.pack_progress_text.clear();
+                self.notice = format!("打包失败：{err}");
             }
             UploaderEvent::UploadProgress {
                 id,
@@ -309,7 +330,7 @@ impl UploaderWindowView {
     }
 
     fn start_login(&mut self, cx: &mut Context<Self>) {
-        if self.auth_busy {
+        if self.auth_busy || self.upload_busy {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -338,19 +359,36 @@ impl UploaderWindowView {
     }
 
     fn start_logout(&mut self, cx: &mut Context<Self>) {
+        if self.auth_busy {
+            return;
+        }
+        if self.upload_busy {
+            self.notice = "当前正在上传，请先停止上传后再退出登录".to_string();
+            cx.notify();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         self.auth_busy = true;
         let tx = self.ev_tx.clone();
-        std::thread::spawn(move || {
-            let _ = client.logout();
-            let _ = tx.send_blocking(UploaderEvent::LoggedOut);
+        std::thread::spawn(move || match client.logout() {
+            Ok(()) => {
+                let _ = tx.send_blocking(UploaderEvent::LoggedOut);
+            }
+            Err(e) => {
+                let _ = tx.send_blocking(UploaderEvent::LogoutErr(e.to_string()));
+            }
         });
         cx.notify();
     }
 
     fn cancel_remote_task(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.upload_busy {
+            self.notice = "当前正在上传，请先停止上传后再取消云端任务".to_string();
+            cx.notify();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -362,7 +400,7 @@ impl UploaderWindowView {
                 let _ = tx.send_blocking(UploaderEvent::Notice("已取消云端上传任务".to_string()));
             }
             Err(e) => {
-                let _ = tx.send_blocking(UploaderEvent::Error(e.to_string()));
+                let _ = tx.send_blocking(UploaderEvent::TaskCancelErr(e.to_string()));
             }
         });
         cx.notify();
@@ -405,7 +443,10 @@ impl UploaderWindowView {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send_blocking(UploaderEvent::Error(e.to_string()));
+                    let _ = tx.send_blocking(UploaderEvent::BattlesLoadErr {
+                        session_dir,
+                        err: e.to_string(),
+                    });
                 }
             }
         });
@@ -539,7 +580,7 @@ impl UploaderWindowView {
                     let _ = tx.send_blocking(UploaderEvent::PackFinished(entry));
                 }
                 Err(e) => {
-                    let _ = tx.send_blocking(UploaderEvent::Error(e.to_string()));
+                    let _ = tx.send_blocking(UploaderEvent::PackErr(e.to_string()));
                 }
             }
         });
@@ -547,7 +588,7 @@ impl UploaderWindowView {
     }
 
     fn start_upload_queue(&mut self, cx: &mut Context<Self>) {
-        if self.upload_busy {
+        if self.upload_busy || self.auth_busy {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -781,18 +822,20 @@ impl Render for UploaderWindowView {
                                     .when(!logged_in, |el| {
                                         el.child(Input::new(&self.username_input))
                                             .child(Input::new(&self.password_input))
-                                            .child(
-                                                action_btn(
-                                                    if self.auth_busy { "登录中…" } else { "登录官网" },
-                                                    true,
-                                                )
-                                                .on_mouse_down(
+                                            .child(if self.auth_busy || self.upload_busy {
+                                                action_btn_disabled(if self.auth_busy {
+                                                    "登录中…"
+                                                } else {
+                                                    "登录官网"
+                                                })
+                                            } else {
+                                                action_btn("登录官网", true).on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
                                                         this.start_login(cx);
                                                     }),
-                                                ),
-                                            )
+                                                )
+                                            })
                                     })
                                     .when(logged_in, |el| {
                                         let name = self
@@ -811,14 +854,23 @@ impl Render for UploaderWindowView {
                                                         .text_color(rgb(0x70dece))
                                                         .child(format!("已登录：{name}")),
                                                 )
-                                                .child(action_btn("退出", false).on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.start_logout(cx);
-                                                    }),
-                                                )),
+                                                .child(if self.upload_busy || self.auth_busy {
+                                                    action_btn_disabled(if self.auth_busy {
+                                                        "处理中…"
+                                                    } else {
+                                                        "退出"
+                                                    })
+                                                } else {
+                                                    action_btn("退出", false).on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.start_logout(cx);
+                                                        }),
+                                                    )
+                                                }),
                                         )
                                         .when(!self.remote_tasks.is_empty(), |t| {
+                                            let upload_busy = self.upload_busy;
                                             t.child(
                                                 div()
                                                     .pt(px(4.0))
@@ -849,7 +901,9 @@ impl Render for UploaderWindowView {
                                                                     .collect::<String>(),
                                                                 task.status
                                                             ))
-                                                            .child(
+                                                            .child(if upload_busy {
+                                                                action_btn_disabled("取消")
+                                                            } else {
                                                                 action_btn("取消", false)
                                                                     .on_mouse_down(
                                                                         MouseButton::Left,
@@ -859,8 +913,8 @@ impl Render for UploaderWindowView {
                                                                                 cx,
                                                                             );
                                                                         }),
-                                                                    ),
-                                                            )
+                                                                    )
+                                                            })
                                                     })),
                                             )
                                         })
@@ -1213,16 +1267,20 @@ impl Render for UploaderWindowView {
                                                         div()
                                                             .flex()
                                                             .gap(px(6.0))
-                                                            .child(
+                                                            .child(if self.pack_busy {
+                                                                action_btn_disabled("生成原始包")
+                                                            } else {
                                                                 action_btn("生成原始包", false)
                                                                     .on_mouse_down(
                                                                         MouseButton::Left,
                                                                         cx.listener(|this, _, _, cx| {
                                                                             this.start_pack(false, cx);
                                                                         }),
-                                                                    ),
-                                                            )
-                                                            .child(
+                                                                    )
+                                                            })
+                                                            .child(if self.pack_busy {
+                                                                action_btn_disabled("打包中…")
+                                                            } else {
                                                                 action_btn(
                                                                     "本地预解析并加入队列",
                                                                     true,
@@ -1232,8 +1290,8 @@ impl Render for UploaderWindowView {
                                                                     cx.listener(|this, _, _, cx| {
                                                                         this.start_pack(true, cx);
                                                                     }),
-                                                                ),
-                                                            ),
+                                                                )
+                                                            }),
                                                     ),
                                             ),
                                     ),
@@ -1287,12 +1345,17 @@ impl Render for UploaderWindowView {
                                                         ))
                                                     })
                                                     .when(!self.upload_busy, |el| {
-                                                        el.child(action_btn("开始上传", true).on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(|this, _, _, cx| {
-                                                                this.start_upload_queue(cx);
-                                                            }),
-                                                        ))
+                                                        el.child(if self.auth_busy {
+                                                            action_btn_disabled("开始上传")
+                                                        } else {
+                                                            action_btn("开始上传", true)
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        this.start_upload_queue(cx);
+                                                                    }),
+                                                                )
+                                                        })
                                                     }),
                                             ),
                                     )
@@ -1453,6 +1516,19 @@ fn action_btn(label: impl Into<String>, primary: bool) -> gpui::Div {
             rgba(0xffffff1c)
         })
         .text_color(rgb(0xffffff))
+        .child(label.into())
+}
+
+fn action_btn_disabled(label: impl Into<String>) -> gpui::Div {
+    div()
+        .px(px(9.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .text_size(px(11.0))
+        .bg(rgba(0xffffff0a))
+        .border_1()
+        .border_color(rgba(0xffffff10))
+        .text_color(rgb(0x6c7a8c))
         .child(label.into())
 }
 

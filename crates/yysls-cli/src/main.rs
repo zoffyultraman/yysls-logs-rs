@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use yysls_domain::policy::DomainContext;
@@ -43,11 +43,28 @@ fn parse_fights_flag(args: &[String]) -> Option<Vec<String>> {
     None
 }
 
+fn ensure_core_digests_verified(report: &yysls_config::DigestVerificationReport) -> Result<()> {
+    if !report.all_verified {
+        bail!(
+            "core digest verification failed: {}",
+            report
+                .error
+                .as_deref()
+                .unwrap_or("unknown digest mismatch")
+        );
+    }
+    Ok(())
+}
+
 fn cmd_verify_config() -> Result<()> {
     let res_dir = yysls_config::resolve_resources_dir()?;
     println!("resources dir: {}", res_dir.display());
-    yysls_config::verify_core_digests(&res_dir)?;
-    println!("core digests: OK (5 pinned files verified)");
+    let report = yysls_config::verify_core_digests(&res_dir)?;
+    ensure_core_digests_verified(&report)?;
+    println!(
+        "core digests: OK ({} pinned files verified)",
+        report.checked_files
+    );
 
     let domain = DomainContext::load(&res_dir)?;
     println!(
@@ -203,6 +220,103 @@ fn load_parsed_fight_counts(
     Ok((head, counts))
 }
 
+fn diff_parsed_fight(
+    fid: usize,
+    ha: &Value,
+    ca: &BTreeMap<String, usize>,
+    hb: &Value,
+    cb: &BTreeMap<String, usize>,
+    diffs: &mut Vec<String>,
+) {
+    for field in ["name", "startTime", "endTime", "preStartHits"] {
+        if ha.get(field) != hb.get(field) {
+            diffs.push(format!(
+                "fight #{fid} {field}: A={:?} vs B={:?}",
+                ha.get(field),
+                hb.get(field)
+            ));
+        }
+    }
+    if ha.pointer("/outcome/result") != hb.pointer("/outcome/result") {
+        diffs.push(format!(
+            "fight #{fid} outcome: A={:?} vs B={:?}",
+            ha.pointer("/outcome/result"),
+            hb.pointer("/outcome/result")
+        ));
+    }
+    if ha.pointer("/difficulty/mode") != hb.pointer("/difficulty/mode") {
+        diffs.push(format!(
+            "fight #{fid} difficulty: A={:?} vs B={:?}",
+            ha.pointer("/difficulty/mode"),
+            hb.pointer("/difficulty/mode")
+        ));
+    }
+    if ca != cb {
+        diffs.push(format!("fight #{fid} section counts: A={ca:?} vs B={cb:?}"));
+    }
+
+    let status_a = ha.pointer("/finalAttribution/status");
+    let status_b = hb.pointer("/finalAttribution/status");
+    if status_a != status_b {
+        diffs.push(format!(
+            "fight #{fid} finalAttribution.status: A={status_a:?} vs B={status_b:?}"
+        ));
+    }
+
+    // Compare rDPS actor totals within 1e-6 tolerance if both estimated
+    if status_a.and_then(|v| v.as_str()) == Some("estimated")
+        && status_b.and_then(|v| v.as_str()) == Some("estimated")
+    {
+        match (
+            ha.pointer("/finalAttribution/actors")
+                .and_then(|v| v.as_array()),
+            hb.pointer("/finalAttribution/actors")
+                .and_then(|v| v.as_array()),
+        ) {
+            (Some(aa), Some(ab)) => {
+                let ids_a: BTreeSet<&str> = aa
+                    .iter()
+                    .filter_map(|x| x.get("id").and_then(|v| v.as_str()))
+                    .collect();
+                let map_b: BTreeMap<&str, &Value> = ab
+                    .iter()
+                    .filter_map(|x| x.get("id").and_then(|v| v.as_str()).map(|id| (id, x)))
+                    .collect();
+                for row_a in aa {
+                    let id = row_a.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let Some(&row_b) = map_b.get(id) else {
+                        diffs.push(format!("fight #{fid} actor {id} missing in B"));
+                        continue;
+                    };
+                    for metric in ["damage", "externalGain", "externalGiven"] {
+                        let va = row_a.get(metric).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let vb = row_b.get(metric).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        if (va - vb).abs() > 1e-6 * va.abs().max(vb.abs()).max(1.0) {
+                            diffs.push(format!(
+                                "fight #{fid} actor {id} {metric}: A={va:.6} vs B={vb:.6}"
+                            ));
+                        }
+                    }
+                }
+                for row_b in ab {
+                    let id = row_b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if !ids_a.contains(id) {
+                        diffs.push(format!("fight #{fid} actor {id} missing in A"));
+                    }
+                }
+            }
+            (None, None) => {}
+            (aa, ab) => {
+                diffs.push(format!(
+                    "fight #{fid} finalAttribution.actors presence mismatch: A={} vs B={}",
+                    aa.is_some(),
+                    ab.is_some()
+                ));
+            }
+        }
+    }
+}
+
 fn cmd_diff_parsed(a_path: &PathBuf, b_path: &PathBuf) -> Result<()> {
     let res_dir = yysls_config::resolve_resources_dir()?;
     let limits = UploadFormatLimits::load(&res_dir)?;
@@ -229,63 +343,7 @@ fn cmd_diff_parsed(a_path: &PathBuf, b_path: &PathBuf) -> Result<()> {
         let fid = i + 1;
         let (ha, ca) = load_parsed_fight_counts(&a, fid)?;
         let (hb, cb) = load_parsed_fight_counts(&b, fid)?;
-        for field in ["name", "startTime", "endTime", "preStartHits"] {
-            if ha.get(field) != hb.get(field) {
-                diffs.push(format!(
-                    "fight #{fid} {field}: A={:?} vs B={:?}",
-                    ha.get(field),
-                    hb.get(field)
-                ));
-            }
-        }
-        if ha.pointer("/outcome/result") != hb.pointer("/outcome/result") {
-            diffs.push(format!(
-                "fight #{fid} outcome: A={:?} vs B={:?}",
-                ha.pointer("/outcome/result"),
-                hb.pointer("/outcome/result")
-            ));
-        }
-        if ha.pointer("/difficulty/mode") != hb.pointer("/difficulty/mode") {
-            diffs.push(format!(
-                "fight #{fid} difficulty: A={:?} vs B={:?}",
-                ha.pointer("/difficulty/mode"),
-                hb.pointer("/difficulty/mode")
-            ));
-        }
-        if ca != cb {
-            diffs.push(format!("fight #{fid} section counts: A={ca:?} vs B={cb:?}"));
-        }
-
-        // Compare rDPS actor totals within 1e-6 tolerance if both estimated
-        if ha.pointer("/finalAttribution/status").and_then(|v| v.as_str()) == Some("estimated")
-            && hb.pointer("/finalAttribution/status").and_then(|v| v.as_str()) == Some("estimated")
-        {
-            if let (Some(aa), Some(ab)) = (
-                ha.pointer("/finalAttribution/actors").and_then(|v| v.as_array()),
-                hb.pointer("/finalAttribution/actors").and_then(|v| v.as_array()),
-            ) {
-                let map_b: BTreeMap<&str, &Value> = ab
-                    .iter()
-                    .filter_map(|x| x.get("id").and_then(|v| v.as_str()).map(|id| (id, x)))
-                    .collect();
-                for row_a in aa {
-                    let id = row_a.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let Some(&row_b) = map_b.get(id) else {
-                        diffs.push(format!("fight #{fid} actor {id} missing in B"));
-                        continue;
-                    };
-                    for metric in ["damage", "externalGain", "externalGiven"] {
-                        let va = row_a.get(metric).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let vb = row_b.get(metric).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        if (va - vb).abs() > 1e-6 * va.abs().max(vb.abs()).max(1.0) {
-                            diffs.push(format!(
-                                "fight #{fid} actor {id} {metric}: A={va:.6} vs B={vb:.6}"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        diff_parsed_fight(fid, &ha, &ca, &hb, &cb, &mut diffs);
     }
 
     if diffs.is_empty() {
@@ -332,5 +390,113 @@ fn main() -> Result<()> {
             eprintln!("{}", usage());
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn verify_config_rejects_unverified_digest_report() {
+        let ok_report = yysls_config::DigestVerificationReport {
+            policy_id: "p1".to_string(),
+            policy_sha256: "a".repeat(64),
+            all_verified: true,
+            checked_files: 5,
+            error: None,
+        };
+        assert!(ensure_core_digests_verified(&ok_report).is_ok());
+
+        let bad_report = yysls_config::DigestVerificationReport {
+            policy_id: "p1".to_string(),
+            policy_sha256: "a".repeat(64),
+            all_verified: false,
+            checked_files: 5,
+            error: Some("SHA-256 mismatch for common.proto.descriptor.bin".to_string()),
+        };
+        let err = ensure_core_digests_verified(&bad_report).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn diff_parsed_fight_checks_attribution_status_and_bidirectional_actors() {
+        let counts = BTreeMap::new();
+        let make_head = |status: Value, actors: Value| {
+            json!({
+                "name": "Boss",
+                "startTime": 0,
+                "endTime": 10_000,
+                "preStartHits": 0,
+                "outcome": { "result": "kill" },
+                "difficulty": { "mode": "normal" },
+                "finalAttribution": {
+                    "status": status,
+                    "actors": actors,
+                }
+            })
+        };
+
+        // 1. finalAttribution.status mismatch ("estimated" vs "unavailable" and vs null)
+        let a_est = make_head(
+            json!("estimated"),
+            json!([{ "id": "p1", "damage": 100.0, "externalGain": 10.0, "externalGiven": 0.0 }]),
+        );
+        let b_unavail = make_head(json!("unavailable"), json!([]));
+        let mut diffs = Vec::new();
+        diff_parsed_fight(1, &a_est, &counts, &b_unavail, &counts, &mut diffs);
+        assert!(
+            diffs.iter().any(|d| d.contains("finalAttribution.status")),
+            "expected status diff, got {diffs:?}"
+        );
+
+        let b_null_attr = json!({
+            "name": "Boss",
+            "startTime": 0,
+            "endTime": 10_000,
+            "preStartHits": 0,
+            "outcome": { "result": "kill" },
+            "difficulty": { "mode": "normal" },
+            "finalAttribution": null
+        });
+        let mut diffs_null = Vec::new();
+        diff_parsed_fight(1, &a_est, &counts, &b_null_attr, &counts, &mut diffs_null);
+        assert!(
+            diffs_null
+                .iter()
+                .any(|d| d.contains("finalAttribution.status")),
+            "expected status diff against null attribution, got {diffs_null:?}"
+        );
+
+        // 2. Bidirectional actor check: extra actor in B absent from A must emit diff
+        let b_extra = make_head(
+            json!("estimated"),
+            json!([
+                { "id": "p1", "damage": 100.0, "externalGain": 10.0, "externalGiven": 0.0 },
+                { "id": "p2", "damage": 50.0, "externalGain": 0.0, "externalGiven": 10.0 }
+            ]),
+        );
+        let mut diffs_ab = Vec::new();
+        diff_parsed_fight(1, &a_est, &counts, &b_extra, &counts, &mut diffs_ab);
+        assert!(
+            diffs_ab.iter().any(|d| d.contains("actor p2 missing in A")),
+            "expected extra actor in B to be reported, got {diffs_ab:?}"
+        );
+
+        let mut diffs_ba = Vec::new();
+        diff_parsed_fight(1, &b_extra, &counts, &a_est, &counts, &mut diffs_ba);
+        assert!(
+            diffs_ba.iter().any(|d| d.contains("actor p2 missing in B")),
+            "expected missing actor in B to be reported, got {diffs_ba:?}"
+        );
+
+        // 3. Identical estimated fights produce zero diffs
+        let mut diffs_eq = Vec::new();
+        diff_parsed_fight(1, &b_extra, &counts, &b_extra, &counts, &mut diffs_eq);
+        assert!(diffs_eq.is_empty(), "expected no diffs, got {diffs_eq:?}");
     }
 }

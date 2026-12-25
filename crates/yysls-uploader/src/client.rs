@@ -175,6 +175,36 @@ struct UploadControl {
     poll_done: bool,
 }
 
+struct UploadPhaseGuard<'a> {
+    client: &'a UploadClient,
+}
+
+impl<'a> UploadPhaseGuard<'a> {
+    fn acquire(client: &'a UploadClient) -> Result<Self> {
+        let mut ctrl = client.control.lock().unwrap();
+        if ctrl.phase != UploadPhase::Idle {
+            bail!("已有上传任务");
+        }
+        ctrl.phase = UploadPhase::Uploading;
+        ctrl.poll_done = false;
+        client.stop_flag.store(false, Ordering::SeqCst);
+        Ok(Self { client })
+    }
+}
+
+impl Drop for UploadPhaseGuard<'_> {
+    fn drop(&mut self) {
+        let mut ctrl = self
+            .client
+            .control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ctrl.phase = UploadPhase::Idle;
+        ctrl.poll_done = true;
+        self.client.control_cvar.notify_all();
+    }
+}
+
 pub(crate) fn percent_encode_uri_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -337,8 +367,14 @@ impl UploadClient {
     }
 
     pub fn login(&self, username: &str, password: &str) -> Result<UploadUser> {
+        {
+            let ctrl = self.control.lock().unwrap();
+            if ctrl.phase != UploadPhase::Idle {
+                bail!("请先停止上传");
+            }
+        }
         if self.current_user().is_some() {
-            let _ = self.logout();
+            self.logout()?;
         }
         let val = self.request_json(
             "/api/auth/login",
@@ -363,6 +399,12 @@ impl UploadClient {
     }
 
     pub fn logout(&self) -> Result<()> {
+        {
+            let ctrl = self.control.lock().unwrap();
+            if ctrl.phase != UploadPhase::Idle {
+                bail!("请先停止上传");
+            }
+        }
         let had_user = self.current_user().is_some();
         if had_user {
             let _ = self.request_json("/api/auth/logout", reqwest::Method::POST, Some(&json!({})), None);
@@ -390,6 +432,12 @@ impl UploadClient {
     }
 
     pub fn cancel_task(&self, id: &str) -> Result<()> {
+        {
+            let ctrl = self.control.lock().unwrap();
+            if ctrl.phase != UploadPhase::Idle {
+                bail!("请先停止当前上传");
+            }
+        }
         let Some(user) = self.current_user() else {
             bail!("请先登录");
         };
@@ -430,14 +478,13 @@ impl UploadClient {
         F: Fn(UploadProgress) + Send + Sync,
     {
         let Some(user) = self.current_user() else {
+            let ctrl = self.control.lock().unwrap();
+            if ctrl.phase != UploadPhase::Idle {
+                bail!("已有上传任务");
+            }
             bail!("请先登录");
         };
-        {
-            let mut ctrl = self.control.lock().unwrap();
-            ctrl.phase = UploadPhase::Uploading;
-            ctrl.poll_done = false;
-            self.stop_flag.store(false, Ordering::SeqCst);
-        }
+        let _phase_guard = UploadPhaseGuard::acquire(self)?;
 
         let pack = inspect_upload_package(file, &self.limits)?;
         let mut state = self.load_state();
@@ -787,12 +834,6 @@ impl UploadClient {
             })
         })();
 
-        {
-            let mut ctrl = self.control.lock().unwrap();
-            ctrl.phase = UploadPhase::Idle;
-            ctrl.poll_done = true;
-            self.control_cvar.notify_all();
-        }
         if result.is_err() && !committed && self.stop_flag.load(Ordering::SeqCst) {
             if self
                 .request_json(
@@ -826,4 +867,136 @@ fn calc_done_bytes(received: &HashSet<usize>, chunk_bytes: u64, total_bytes: u64
             }
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn dummy_client(tag: &str) -> UploadClient {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_file = std::env::temp_dir().join(format!(
+            "yysls_upload_client_{tag}_{}_{nanos}.json",
+            std::process::id()
+        ));
+        let client = UploadClient::with_origin(
+            "http://127.0.0.1:1".to_string(),
+            state_file,
+            UploadFormatLimits::default(),
+        )
+        .unwrap();
+        {
+            let mut auth = client.auth.lock().unwrap();
+            auth.cookie = "sid=test".to_string();
+            auth.csrf = "csrf-test".to_string();
+            auth.user = Some(UploadUser {
+                id: json!("user-1"),
+                username: "tester".to_string(),
+                nickname: Some("测试账号".to_string()),
+            });
+        }
+        client
+    }
+
+    #[test]
+    fn concurrency_guard_rejects_operations_during_active_upload() {
+        let client = dummy_client("guard");
+        for active_phase in [UploadPhase::Uploading, UploadPhase::Committing] {
+            {
+                let mut ctrl = client.control.lock().unwrap();
+                ctrl.phase = active_phase;
+                ctrl.poll_done = false;
+            }
+
+            let login_err = client.login("u", "p").unwrap_err().to_string();
+            assert!(login_err.contains("请先停止上传"), "got {login_err}");
+
+            let logout_err = client.logout().unwrap_err().to_string();
+            assert!(logout_err.contains("请先停止上传"), "got {logout_err}");
+            assert!(
+                client.current_user().is_some(),
+                "rejected logout must not clear active auth state"
+            );
+
+            let cancel_err = client.cancel_task("job-1").unwrap_err().to_string();
+            assert!(cancel_err.contains("请先停止当前上传"), "got {cancel_err}");
+
+            let upload_err = client
+                .upload_file(Path::new("nonexistent.yylogs"), |_| {})
+                .unwrap_err()
+                .to_string();
+            assert!(upload_err.contains("已有上传任务"), "got {upload_err}");
+
+            let ctrl = client.control.lock().unwrap();
+            assert_eq!(ctrl.phase, active_phase);
+            assert!(!ctrl.poll_done);
+        }
+    }
+
+    #[test]
+    fn upload_file_early_return_resets_phase_and_guard_drop_notifies_cvar() {
+        let client = Arc::new(dummy_client("early_reset"));
+        let missing = std::env::temp_dir().join(format!(
+            "yysls_definitely_missing_{}.yylogs",
+            std::process::id()
+        ));
+
+        // 1. Early `?` return inside inspect_upload_package must reset phase & poll_done
+        let err = client.upload_file(&missing, |_| {}).unwrap_err();
+        assert!(
+            !err.to_string().contains("已有上传任务"),
+            "first upload should fail on missing file, not concurrency guard: {err}"
+        );
+        {
+            let ctrl = client.control.lock().unwrap();
+            assert_eq!(ctrl.phase, UploadPhase::Idle);
+            assert!(ctrl.poll_done);
+        }
+
+        // Subsequent upload_file is NOT stuck behind stale Uploading phase
+        let err2 = client.upload_file(&missing, |_| {}).unwrap_err();
+        assert!(
+            !err2.to_string().contains("已有上传任务"),
+            "phase leaked after early return: {err2}"
+        );
+
+        // 2. UploadPhaseGuard Drop resets phase, poll_done, and wakes control_cvar even on unwind
+        let waiter_client = Arc::clone(&client);
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_bg = Arc::clone(&ready);
+        let guard = UploadPhaseGuard::acquire(&client).unwrap();
+        {
+            let ctrl = client.control.lock().unwrap();
+            assert_eq!(ctrl.phase, UploadPhase::Uploading);
+            assert!(!ctrl.poll_done);
+        }
+        let waiter = std::thread::spawn(move || {
+            let ctrl = waiter_client.control.lock().unwrap();
+            ready_bg.store(true, Ordering::SeqCst);
+            let (ctrl, timeout) = waiter_client
+                .control_cvar
+                .wait_timeout_while(ctrl, Duration::from_secs(5), |c| {
+                    c.phase != UploadPhase::Idle || !c.poll_done
+                })
+                .unwrap();
+            (!timeout.timed_out(), ctrl.phase, ctrl.poll_done)
+        });
+        while !ready.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || -> () {
+            let _held = guard;
+            panic!("simulated early unwind");
+        }));
+        assert!(unwind_res.is_err());
+
+        let (woke, phase, poll_done) = waiter.join().unwrap();
+        assert!(woke, "control_cvar waiter timed out");
+        assert_eq!(phase, UploadPhase::Idle);
+        assert!(poll_done);
+    }
 }

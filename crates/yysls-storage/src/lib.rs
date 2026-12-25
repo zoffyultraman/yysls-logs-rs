@@ -7,7 +7,9 @@ pub mod yylogs_pack;
 mod tests {
     use super::*;
     use crate::battle_selection::{export_filtered_reader_to_package, inspect_reader_battles};
-    use crate::preparser::{ActivityLeadInsConfig, build_parsed_package_from_reader};
+    use crate::preparser::{
+        ActivityLeadInsConfig, build_parsed_package_from_reader, resolve_game_data_identity,
+    };
     use crate::session_store::{
         IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, normalize_windows_path,
     };
@@ -21,6 +23,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use yysls_domain::GameDataIdentity;
     use yysls_domain::policy::DomainContext;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
@@ -579,5 +582,78 @@ mod tests {
         assert_eq!(hex::encode(Sha256::digest(&stored_battle)), expected_sha);
 
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn resolve_game_data_identity_distinguishes_legacy_explicit_unknown_and_manifest() {
+        let sha = "a".repeat(64);
+
+        // 1. Legacy battle with no gameData and no manifest -> LegacyUnversioned
+        let legacy_battle = json!({ "source": { "sessionId": "s1", "mode": "live" } });
+        assert_eq!(
+            resolve_game_data_identity(&legacy_battle, None),
+            GameDataIdentity::LegacyUnversioned
+        );
+
+        // 2. Battle with explicit gameData: { manifestSha256: null } -> ExplicitUnknown
+        let unknown_battle = json!({
+            "source": {
+                "sessionId": "s1",
+                "mode": "live",
+                "gameData": { "manifestSha256": null }
+            }
+        });
+        assert_eq!(
+            resolve_game_data_identity(&unknown_battle, None),
+            GameDataIdentity::ExplicitUnknown
+        );
+
+        // 3. Battle with valid manifestSha256 -> Manifest(sha)
+        let known_battle = json!({
+            "source": {
+                "sessionId": "s1",
+                "mode": "live",
+                "gameData": { "manifestSha256": sha }
+            }
+        });
+        assert_eq!(
+            resolve_game_data_identity(&known_battle, None),
+            GameDataIdentity::Manifest(sha.clone())
+        );
+
+        // 4. Fallback to capture manifest.json when battle.source omits gameData
+        let unknown_manifest = json!({
+            "sessionId": "s1",
+            "gameData": { "manifestSha256": null }
+        });
+        assert_eq!(
+            resolve_game_data_identity(&legacy_battle, Some(&unknown_manifest)),
+            GameDataIdentity::ExplicitUnknown
+        );
+
+        let known_manifest = json!({
+            "sessionId": "s1",
+            "gameData": { "manifestSha256": sha }
+        });
+        assert_eq!(
+            resolve_game_data_identity(&legacy_battle, Some(&known_manifest)),
+            GameDataIdentity::Manifest(sha)
+        );
+
+        let legacy_manifest = json!({ "sessionId": "s1" });
+        assert_eq!(
+            resolve_game_data_identity(&legacy_battle, Some(&legacy_manifest)),
+            GameDataIdentity::LegacyUnversioned
+        );
+
+        // 5. Mismatched manifest sessionId must not override battle identity
+        let other_session_manifest = json!({
+            "sessionId": "other-session",
+            "gameData": { "manifestSha256": null }
+        });
+        assert_eq!(
+            resolve_game_data_identity(&legacy_battle, Some(&other_session_manifest)),
+            GameDataIdentity::LegacyUnversioned
+        );
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::hit_credit::{HitCreditInput, HitCreditResult, simple_hit_credit};
 use crate::personal_baseline::{ActiveEffect, ActorAttributesSnapshot};
-use crate::policy::{DomainContext, LiupaiInfo};
+use crate::policy::{DomainContext, GameDataIdentity, LiupaiInfo};
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use yysls_types::ActorId;
 
 #[derive(Debug, Clone)]
 pub struct FrozenJumpSnapshot {
-    pub game_data_manifest_sha256: Option<String>,
+    pub game_data: GameDataIdentity,
     pub schema_preset: Option<usize>,
     pub effects: Arc<Vec<ActiveEffect>>,
     pub revisions: Arc<FxHashMap<ActorId, u64>>,
@@ -227,7 +227,7 @@ pub fn reconstruct_gap_jump(
             target_weak,
             current_kungfu: None,
             encounter_school,
-            game_data_manifest_sha256: window.jump.game_data_manifest_sha256.as_deref(),
+            game_data: &window.jump.game_data,
             schema_preset: window.jump.schema_preset,
             raw_calcpoint_id: None,
             raw_skill_id: None,

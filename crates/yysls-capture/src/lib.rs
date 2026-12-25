@@ -12,8 +12,12 @@ mod tests {
         CapturedTcpPacket, CapturedUdpPacket, DLT_EN10MB, DLT_NULL, ParsedL4Packet,
         parse_link_layer_packet,
     };
-    use crate::session::{align_kcp_init_buffer, align_tcp_init_buffer};
+    use crate::session::{
+        CaptureServiceEvent, align_kcp_init_buffer, align_tcp_init_buffer, gap_clock_now_ms,
+        replay_init_blocks,
+    };
     use std::net::Ipv4Addr;
+    use std::sync::atomic::AtomicBool;
     use yysls_memory::state_reader::{Rc4SnapshotResult, TransportProtocol};
     use yysls_proto::descriptor::GateClientSchema;
     use yysls_proto::framing::FragmentMeta;
@@ -22,7 +26,70 @@ mod tests {
         parse_segments,
     };
     use yysls_proto::rc4::Rc4State;
+    use yysls_proto::schema_dict::SchemaDictionary;
+    use yysls_proto::streams::ProtoDecoderWorker;
     use yysls_proto::tcp::TcpPacket;
+
+    fn build_sample_rpc_bodies(schema: &GateClientSchema) -> Vec<Vec<u8>> {
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, Value};
+
+        let mut sample_bodies: Vec<Vec<u8>> = Vec::new();
+        for mi in 0..schema.method_count() as u16 {
+            let Some(desc) = schema.method_descriptor(mi) else {
+                continue;
+            };
+            let mut msg = DynamicMessage::new(desc.clone());
+            let mut set_any = false;
+            let mut all_req_ok = true;
+            for f in desc.fields() {
+                if f.is_list() || f.is_map() {
+                    if f.cardinality() == prost_reflect::Cardinality::Required {
+                        all_req_ok = false;
+                    }
+                    continue;
+                }
+                let val = match f.kind() {
+                    Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => Some(Value::I32(1)),
+                    Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => Some(Value::I64(1)),
+                    Kind::Uint32 | Kind::Fixed32 => Some(Value::U32(1)),
+                    Kind::Uint64 | Kind::Fixed64 => Some(Value::U64(1)),
+                    Kind::Bool => Some(Value::Bool(true)),
+                    Kind::String => Some(Value::String("ok".to_string())),
+                    Kind::Bytes => Some(Value::Bytes(vec![1, 2, 3, 4].into())),
+                    _ => None,
+                };
+                if let Some(v) = val {
+                    msg.set_field(&f, v);
+                    set_any = true;
+                } else if f.cardinality() == prost_reflect::Cardinality::Required {
+                    all_req_ok = false;
+                }
+            }
+            if set_any && all_req_ok {
+                let mut body = mi.to_le_bytes().to_vec();
+                body.extend_from_slice(&msg.encode_to_vec());
+                if schema.decode_rpc_body(&body).is_ok() {
+                    sample_bodies.push(body);
+                    if sample_bodies.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(sample_bodies.len(), 2, "expected 2 populated IGateClient methods");
+        sample_bodies
+    }
+
+    fn encode_kcp_seg(conv: u32, cmd: u8, sn: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 24 + payload.len()];
+        out[0..4].copy_from_slice(&conv.to_le_bytes());
+        out[4] = cmd;
+        out[12..16].copy_from_slice(&sn.to_le_bytes());
+        out[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        out[24..].copy_from_slice(payload);
+        out
+    }
 
     fn build_ipv4_tcp(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
         let total_len = (20 + 20 + payload.len()) as u16;
@@ -243,6 +310,9 @@ mod tests {
         let handoff = align_tcp_init_buffer(&pkts, &snapshot, &schema).unwrap();
         assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
         assert_eq!(handoff.origin_seq, 10_000);
+        assert_eq!(handoff.init_blocks.len(), 12);
+        assert_eq!(handoff.init_blocks[0].observed_at_ms, 1000);
+        assert_eq!(handoff.init_blocks[11].observed_at_ms, 8000);
     }
 
     #[test]
@@ -382,13 +452,20 @@ mod tests {
             align_kcp_init_buffer(&pkts, KcpEnvelope::Direct, remote, &snapshot, &schema).unwrap();
         assert_eq!(handoff.conversation, conv);
         assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
+        // Pre-buffered future_runs must use the unified gap clock rather than stale packet
+        // observed_at_ms (8000 ms), so an immediate live tick must not fail with a gap timeout.
+        handoff.kcp_stream.tick(gap_clock_now_ms()).unwrap();
+        assert!(!handoff.init_blocks.is_empty());
 
         // Now deliver missing live sn=50_003: KcpStream must emit BOTH 50_003 and pre-buffered 50_004!
         let seg3 = parse_segments(&encode_kcp_seg(conv, IKCP_CMD_PUSH, 50_003, c3))
             .unwrap()
             .pop()
             .unwrap();
-        let chunks = handoff.kcp_stream.push(seg3, 8500, 6, 8500).unwrap();
+        let chunks = handoff
+            .kcp_stream
+            .push(seg3, 8500, 6, gap_clock_now_ms())
+            .unwrap();
         assert_eq!(chunks.len(), 2);
         let mut recovered = Vec::new();
         for ch in chunks {
@@ -520,6 +597,9 @@ mod tests {
             align_kcp_init_buffer(&pkts, KcpEnvelope::Direct, remote, &snapshot, &schema).unwrap();
         assert_eq!(handoff.conversation, conv);
         assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
+        assert_eq!(handoff.init_blocks.len(), idx);
+        assert!(handoff.init_blocks.first().unwrap().observed_at_ms < 2_000);
+        assert!(handoff.init_blocks.last().unwrap().observed_at_ms >= 10_000);
     }
 
     #[test]
@@ -658,6 +738,9 @@ mod tests {
         assert_eq!(handoff.conversation, conv);
         assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
         assert_eq!(handoff.kcp_stream.offset, init_len as u64);
+        assert_eq!(handoff.init_blocks.len(), idx);
+        assert!(handoff.init_blocks.first().unwrap().observed_at_ms < 2_000);
+        assert!(handoff.init_blocks.last().unwrap().observed_at_ms >= 9_000);
 
         // Deliver the next live KCP segment after init and confirm BlockStream preserves real timestamps!
         let live_seg = parse_segments(&encode_kcp_seg(
@@ -839,6 +922,9 @@ mod tests {
         assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
         assert_eq!(handoff.alignment.discarded_prefix_bytes, Some(5));
         assert_eq!(handoff.origin_seq, start_seq_raw as u64);
+        assert_eq!(handoff.init_blocks.len(), 12);
+        assert_eq!(handoff.init_blocks[0].observed_at_ms, 1000);
+        assert_eq!(handoff.init_blocks[11].observed_at_ms, 8000);
 
         // Push a live post-wraparound TCP packet and verify OrderedCipher + BlockStream timestamps.
         let live_seq_raw = start_seq_raw.wrapping_add(init_len as u32);
@@ -877,6 +963,656 @@ mod tests {
             assert_eq!(blk.observed_at_ms, 12_345);
             assert_eq!(blk.frame, 4);
         }
+    }
+
+    #[test]
+    fn unified_gap_clock_prevents_premature_tcp_and_kcp_gap_timeouts_under_pcap_drift() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+        let sample_bodies = build_sample_rpc_bodies(&schema);
+
+        // --- Part 1: KCP future_runs + live out-of-order push/tick under skewed observed_at_ms ---
+        let mut plain_kcp = Vec::new();
+        for idx in 0..18usize {
+            let body = &sample_bodies[idx % 2];
+            plain_kcp.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_kcp.extend_from_slice(body);
+        }
+        let kcp_snap_cursor = plain_kcp.len() / 3;
+        let mut enc = Rc4State::init_from_key(b"kcp-unified-gap-clock-test").unwrap();
+        let mut cipher_kcp = Vec::with_capacity(plain_kcp.len());
+        let mut kcp_snap_state = None;
+        for (i, &b) in plain_kcp.iter().enumerate() {
+            if i == kcp_snap_cursor {
+                kcp_snap_state = Some(enc.clone());
+            }
+            cipher_kcp.push(b ^ enc.step());
+        }
+
+        let part = cipher_kcp.len() / 6;
+        let conv = 0x2468_1357u32;
+        let src_ip = Ipv4Addr::new(42, 186, 150, 22);
+        let dst_ip = Ipv4Addr::new(192, 168, 31, 222);
+        let remote = RemoteEndpoint {
+            address: src_ip,
+            port: 21308,
+        };
+        let mk_udp = |frame: u64, ts: i64, sn: u32, payload: &[u8]| CapturedUdpPacket {
+            frame,
+            observed_at_ms: ts,
+            src_ip,
+            src_port: 21308,
+            dst_ip,
+            dst_port: 63514,
+            payload: encode_kcp_seg(conv, IKCP_CMD_PUSH, sn, payload),
+        };
+
+        // Init segments 50_000..=50_002 plus out-of-order future_runs segment 50_004 (50_003 missing).
+        // All observed_at_ms values are decades behind Utc::now(), simulating severe pcap clock skew.
+        let kcp_pkts = vec![
+            mk_udp(1, 1_000, 50_000, &cipher_kcp[0..part]),
+            mk_udp(2, 3_000, 50_001, &cipher_kcp[part..part * 2]),
+            mk_udp(3, 5_000, 50_002, &cipher_kcp[part * 2..part * 3]),
+            mk_udp(4, 8_000, 50_004, &cipher_kcp[part * 4..part * 5]),
+        ];
+        let kcp_snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Kcp,
+            remote_endpoint: Some(remote),
+            rc4_state: kcp_snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145ea9438,
+            snapshot_at_ms: 4_000,
+            snapshot_at_utc: "2026-12-25T00:00:04.000Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let mut kcp_handoff =
+            align_kcp_init_buffer(&kcp_pkts, KcpEnvelope::Direct, remote, &kcp_snapshot, &schema)
+                .unwrap();
+        let now = gap_clock_now_ms();
+        // Immediate tick and tick within GAP_TIMEOUT_MS (3000 ms) must succeed.
+        assert!(kcp_handoff.kcp_stream.tick(now).is_ok());
+        assert!(kcp_handoff.kcp_stream.tick(now + 2_500).is_ok());
+        // Real timeout past 3000 ms on the unified clock must still fail.
+        assert!(kcp_handoff.kcp_stream.tick(now + 3_500).is_err());
+
+        // Live out-of-order push (50_005) with skewed observed_at_ms=9_500 stays on unified clock.
+        let seg5 = parse_segments(&encode_kcp_seg(
+            conv,
+            IKCP_CMD_PUSH,
+            50_005,
+            &cipher_kcp[part * 5..],
+        ))
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert!(kcp_handoff.kcp_stream.push(seg5, 9_500, 5, now).unwrap().is_empty());
+        assert!(kcp_handoff.kcp_stream.tick(now + 2_000).is_ok());
+
+        // Bridging segment 50_003 drains 50_003, 50_004, 50_005 with original observed_at_ms metadata.
+        let seg3 = parse_segments(&encode_kcp_seg(
+            conv,
+            IKCP_CMD_PUSH,
+            50_003,
+            &cipher_kcp[part * 3..part * 4],
+        ))
+        .unwrap()
+        .pop()
+        .unwrap();
+        let drained = kcp_handoff.kcp_stream.push(seg3, 8_500, 6, now).unwrap();
+        assert_eq!(drained.len(), 3);
+        assert_eq!(drained[0].observed_at_ms, 8_500);
+        assert_eq!(drained[1].observed_at_ms, 8_000);
+        assert_eq!(drained[2].observed_at_ms, 9_500);
+        assert!(kcp_handoff.kcp_stream.tick(now + 10_000).is_ok());
+
+        // --- Part 2: TCP out-of-order push/drain/tick under skewed observed_at_ms ---
+        let mut plain_tcp_init = Vec::new();
+        for idx in 0..12usize {
+            let body = &sample_bodies[idx % 2];
+            plain_tcp_init.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_tcp_init.extend_from_slice(body);
+        }
+        let init_len = plain_tcp_init.len();
+        let plain_tcp_live = vec![0xABu8; 32];
+        let mut plain_tcp_all = Vec::with_capacity(init_len + plain_tcp_live.len());
+        plain_tcp_all.extend_from_slice(&plain_tcp_init);
+        plain_tcp_all.extend_from_slice(&plain_tcp_live);
+
+        let tcp_snap_cursor = init_len / 2;
+        let mut tcp_enc = Rc4State::init_from_key(b"tcp-unified-gap-clock-test").unwrap();
+        let mut cipher_tcp = Vec::with_capacity(plain_tcp_all.len());
+        let mut tcp_snap_state = None;
+        for (i, &b) in plain_tcp_all.iter().enumerate() {
+            if i == tcp_snap_cursor {
+                tcp_snap_state = Some(tcp_enc.clone());
+            }
+            cipher_tcp.push(b ^ tcp_enc.step());
+        }
+
+        let s1 = init_len / 3;
+        let s2 = (init_len * 2) / 3;
+        let tcp_pkts = vec![
+            CapturedTcpPacket {
+                frame: 1,
+                observed_at_ms: 1_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 10_000,
+                flags: 0x18,
+                payload: cipher_tcp[0..s1].to_vec(),
+            },
+            CapturedTcpPacket {
+                frame: 2,
+                observed_at_ms: 5_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 10_000 + s1 as u32,
+                flags: 0x18,
+                payload: cipher_tcp[s1..s2].to_vec(),
+            },
+            CapturedTcpPacket {
+                frame: 3,
+                observed_at_ms: 8_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 10_000 + s2 as u32,
+                flags: 0x18,
+                payload: cipher_tcp[s2..init_len].to_vec(),
+            },
+        ];
+        let tcp_snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Tcp,
+            remote_endpoint: None,
+            rc4_state: tcp_snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145b7ff98,
+            snapshot_at_ms: 5_500,
+            snapshot_at_utc: "2026-12-25T00:00:05.500Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let mut tcp_handoff = align_tcp_init_buffer(&tcp_pkts, &tcp_snapshot, &schema).unwrap();
+        let tcp_now = gap_clock_now_ms();
+        // Push an out-of-order TCP packet (skipping 10 bytes) with skewed observed_at_ms=9_000.
+        let (push_chunks, push_gaps) = tcp_handoff
+            .cipher
+            .push(
+                TcpPacket {
+                    seq: 10_000 + init_len as u64 + 10,
+                    data: cipher_tcp[init_len + 10..].to_vec(),
+                    observed_at_ms: 9_000,
+                    frame: 4,
+                },
+                tcp_now,
+            )
+            .unwrap();
+        assert!(push_chunks.is_empty());
+        assert!(push_gaps.is_empty());
+        assert!(tcp_handoff.cipher.drain(tcp_now).unwrap().is_empty());
+
+        // Tick 1000 ms later on the unified clock must NOT trigger premature gap recovery.
+        let (early_chunks, early_gaps) = tcp_handoff.cipher.tick(tcp_now + 1_000).unwrap();
+        assert!(early_chunks.is_empty());
+        assert!(early_gaps.is_empty());
+
+        // Tick past 3000 ms recovers the 10-byte gap and preserves observed_at_ms=9_000 metadata.
+        let (late_chunks, late_gaps) = tcp_handoff.cipher.tick(tcp_now + 3_500).unwrap();
+        assert_eq!(late_gaps.len(), 1);
+        assert_eq!(late_gaps[0].bytes, 10);
+        assert_eq!(late_gaps[0].resume_observed_at_ms, 9_000);
+        assert_eq!(late_chunks.len(), 1);
+        assert_eq!(late_chunks[0].observed_at_ms, 9_000);
+        assert_eq!(late_chunks[0].plain, plain_tcp_live[10..]);
+    }
+
+    #[test]
+    fn init_blocks_preserve_per_chunk_timestamps_and_replay_into_decoder() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+        let sample_bodies = build_sample_rpc_bodies(&schema);
+
+        // --- Part 1: KCP with nonzero win_start and non-zero prefix garbage recovers all early blocks ---
+        let mut plain_kcp = vec![0xFFu8; 40];
+        let mut kcp_count = 0usize;
+        while plain_kcp.len() < 36 * 1024 {
+            let body = &sample_bodies[kcp_count % 2];
+            plain_kcp.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_kcp.extend_from_slice(body);
+            kcp_count += 1;
+        }
+        let kcp_snap_cursor = (plain_kcp.len() * 3) / 4;
+        let mut enc_kcp = Rc4State::init_from_key(b"kcp-init-replay-nonzero-win").unwrap();
+        let expected_kcp_origin = enc_kcp.clone();
+        let mut cipher_kcp = Vec::with_capacity(plain_kcp.len());
+        let mut kcp_snap_state = None;
+        for (i, &b) in plain_kcp.iter().enumerate() {
+            if i == kcp_snap_cursor {
+                kcp_snap_state = Some(enc_kcp.clone());
+            }
+            cipher_kcp.push(b ^ enc_kcp.step());
+        }
+
+        let conv = 0x55AA_33CCu32;
+        let src_ip = Ipv4Addr::new(42, 186, 150, 22);
+        let dst_ip = Ipv4Addr::new(192, 168, 31, 222);
+        let remote = RemoteEndpoint {
+            address: src_ip,
+            port: 21308,
+        };
+        let chunk_sz = 300usize;
+        let total_chunks = (cipher_kcp.len() + chunk_sz - 1) / chunk_sz;
+        let mut kcp_pkts = Vec::with_capacity(total_chunks);
+        for (i, ch) in cipher_kcp.chunks(chunk_sz).enumerate() {
+            let ts = 1_000 + ((i as i64) * 10_000) / (total_chunks as i64);
+            kcp_pkts.push(CapturedUdpPacket {
+                frame: (i + 1) as u64,
+                observed_at_ms: ts,
+                src_ip,
+                src_port: 21308,
+                dst_ip,
+                dst_port: 63514,
+                payload: encode_kcp_seg(conv, IKCP_CMD_PUSH, 70_000 + i as u32, ch),
+            });
+        }
+        let kcp_snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Kcp,
+            remote_endpoint: Some(remote),
+            rc4_state: kcp_snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145ea9438,
+            snapshot_at_ms: 8_500,
+            snapshot_at_utc: "2026-12-25T00:00:08.500Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let mut kcp_handoff =
+            align_kcp_init_buffer(&kcp_pkts, KcpEnvelope::Direct, remote, &kcp_snapshot, &schema)
+                .unwrap();
+        assert_eq!(kcp_handoff.alignment.cursor, Some(kcp_snap_cursor));
+        assert_eq!(
+            kcp_handoff.alignment.state_at_start.as_ref(),
+            Some(&expected_kcp_origin)
+        );
+        assert_eq!(kcp_handoff.alignment.discarded_prefix_bytes, Some(40));
+        assert_eq!(kcp_handoff.init_blocks.len(), kcp_count);
+        assert!(kcp_handoff.init_blocks.first().unwrap().observed_at_ms < 2_000);
+        assert!(kcp_handoff.init_blocks.last().unwrap().observed_at_ms >= 9_000);
+
+        // --- Part 2: Replay TCP init_blocks through ProtoDecoderWorker right after handoff ---
+        let mut plain_tcp = Vec::new();
+        for idx in 0..12usize {
+            let body = &sample_bodies[idx % 2];
+            plain_tcp.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_tcp.extend_from_slice(body);
+        }
+        let tcp_snap_cursor = plain_tcp.len() / 2;
+        let mut enc_tcp = Rc4State::init_from_key(b"tcp-init-replay-decoder-test").unwrap();
+        let mut cipher_tcp = Vec::with_capacity(plain_tcp.len());
+        let mut tcp_snap_state = None;
+        for (i, &b) in plain_tcp.iter().enumerate() {
+            if i == tcp_snap_cursor {
+                tcp_snap_state = Some(enc_tcp.clone());
+            }
+            cipher_tcp.push(b ^ enc_tcp.step());
+        }
+        let s1 = cipher_tcp.len() / 3;
+        let s2 = (cipher_tcp.len() * 2) / 3;
+        let tcp_pkts = vec![
+            CapturedTcpPacket {
+                frame: 1,
+                observed_at_ms: 1_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 20_000,
+                flags: 0x18,
+                payload: cipher_tcp[0..s1].to_vec(),
+            },
+            CapturedTcpPacket {
+                frame: 2,
+                observed_at_ms: 5_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 20_000 + s1 as u32,
+                flags: 0x18,
+                payload: cipher_tcp[s1..s2].to_vec(),
+            },
+            CapturedTcpPacket {
+                frame: 3,
+                observed_at_ms: 8_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 20_000 + s2 as u32,
+                flags: 0x18,
+                payload: cipher_tcp[s2..].to_vec(),
+            },
+        ];
+        let tcp_snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Tcp,
+            remote_endpoint: None,
+            rc4_state: tcp_snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145b7ff98,
+            snapshot_at_ms: 5_500,
+            snapshot_at_utc: "2026-12-25T00:00:05.500Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let mut tcp_handoff = align_tcp_init_buffer(&tcp_pkts, &tcp_snapshot, &schema).unwrap();
+        let expected_ts: Vec<i64> = tcp_handoff
+            .init_blocks
+            .iter()
+            .map(|b| b.observed_at_ms)
+            .collect();
+        let expected_mi: Vec<u16> = tcp_handoff
+            .init_blocks
+            .iter()
+            .map(|b| b.method_index)
+            .collect();
+        assert_eq!(expected_ts.len(), 12);
+
+        let live_schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+        let dict = SchemaDictionary::load_for_build(&res_dir, None, None).unwrap();
+        let mut decoder = ProtoDecoderWorker::new(live_schema, dict, Default::default());
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = async_channel::bounded::<CaptureServiceEvent>(64);
+        let mut ordinal = 0u64;
+
+        replay_init_blocks(
+            &mut decoder,
+            std::mem::take(&mut tcp_handoff.init_blocks),
+            &stop,
+            &tx,
+            &mut ordinal,
+        );
+        assert!(tcp_handoff.init_blocks.is_empty());
+        assert_eq!(ordinal, 12);
+
+        for idx in 0..12usize {
+            match rx.try_recv().unwrap() {
+                CaptureServiceEvent::Decoded {
+                    ordinal: ord,
+                    observed_at_ms,
+                    output,
+                    ..
+                } => {
+                    assert_eq!(ord, (idx + 1) as u64);
+                    assert_eq!(observed_at_ms, expected_ts[idx]);
+                    assert_eq!(output.method_index, expected_mi[idx]);
+                }
+                other => panic!("expected Decoded event, got {other:?}"),
+            }
+        }
+        assert!(rx.try_recv().is_err());
+
+        // Also replay a subset of KCP init_blocks to verify KCP handoff blocks decode cleanly.
+        let kcp_take: Vec<_> = std::mem::take(&mut kcp_handoff.init_blocks)
+            .into_iter()
+            .take(8)
+            .collect();
+        replay_init_blocks(&mut decoder, kcp_take, &stop, &tx, &mut ordinal);
+        assert_eq!(ordinal, 20);
+    }
+
+    #[test]
+    fn tcp_init_handoff_uses_windowed_alignment_for_large_prefix_clock_skew_and_nonzero_win_start() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+        let sample_bodies = build_sample_rpc_bodies(&schema);
+
+        // 1. Mid-frame prefix > 256 bytes (1024B) that previously failed fixed max_prefix=256.
+        let mut plain_prefixed = vec![0xFFu8; 1_024];
+        for idx in 0..12usize {
+            let body = &sample_bodies[idx % 2];
+            plain_prefixed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_prefixed.extend_from_slice(body);
+        }
+        let pref_snap_cursor = 1_024 + (plain_prefixed.len() - 1_024) / 2;
+        let mut enc1 = Rc4State::init_from_key(b"tcp-large-prefix-1024-test").unwrap();
+        let mut cipher1 = Vec::with_capacity(plain_prefixed.len());
+        let mut snap1 = None;
+        for (i, &b) in plain_prefixed.iter().enumerate() {
+            if i == pref_snap_cursor {
+                snap1 = Some(enc1.clone());
+            }
+            cipher1.push(b ^ enc1.step());
+        }
+        let p1 = cipher1.len() / 2;
+        let pkts1 = vec![
+            CapturedTcpPacket {
+                frame: 1,
+                observed_at_ms: 1_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 30_000,
+                flags: 0x18,
+                payload: cipher1[0..p1].to_vec(),
+            },
+            CapturedTcpPacket {
+                frame: 2,
+                observed_at_ms: 6_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: 30_000 + p1 as u32,
+                flags: 0x18,
+                payload: cipher1[p1..].to_vec(),
+            },
+        ];
+        let snapshot1 = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Tcp,
+            remote_endpoint: None,
+            rc4_state: snap1.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145b7ff98,
+            snapshot_at_ms: 5_000,
+            snapshot_at_utc: "2026-12-25T00:00:05.000Z".to_string(),
+            total_bytes_read: 1040,
+        };
+        let handoff1 = align_tcp_init_buffer(&pkts1, &snapshot1, &schema).unwrap();
+        assert_eq!(handoff1.alignment.cursor, Some(pref_snap_cursor));
+        assert_eq!(handoff1.alignment.discarded_prefix_bytes, Some(1_024));
+        assert_eq!(handoff1.init_blocks.len(), 12);
+
+        // 2. Clock skew > 3s (+19s skew between observed_at_ms and snapshot_at_ms).
+        let skewed_snapshot = Rc4SnapshotResult {
+            snapshot_at_ms: 25_000,
+            ..snapshot1.clone()
+        };
+        let handoff2 = align_tcp_init_buffer(&pkts1, &skewed_snapshot, &schema).unwrap();
+        assert_eq!(handoff2.alignment.cursor, Some(pref_snap_cursor));
+        assert_eq!(handoff2.init_blocks.len(), 12);
+
+        // 3. Non-zero win_start > 0 rewinds state_at_start back to origin, recovers early blocks,
+        //    and keeps OrderedCipher + BlockStream aligned for subsequent live TCP segments.
+        let mut plain_init = vec![0xFFu8; 50];
+        let mut init_record_count = 0usize;
+        while plain_init.len() < 36 * 1024 {
+            let body = &sample_bodies[init_record_count % 2];
+            plain_init.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_init.extend_from_slice(body);
+            init_record_count += 1;
+        }
+        let init_len = plain_init.len();
+
+        let mut plain_live = Vec::new();
+        for live_idx in 0..3usize {
+            let body = &sample_bodies[live_idx % 2];
+            plain_live.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_live.extend_from_slice(body);
+        }
+        let mut plain_all = Vec::with_capacity(init_len + plain_live.len());
+        plain_all.extend_from_slice(&plain_init);
+        plain_all.extend_from_slice(&plain_live);
+
+        let snap_cursor3 = (init_len * 3) / 4;
+        let mut enc3 = Rc4State::init_from_key(b"tcp-nonzero-win-start-rewind-test").unwrap();
+        let expected_origin_state = enc3.clone();
+        let mut cipher3 = Vec::with_capacity(plain_all.len());
+        let mut snap3 = None;
+        for (i, &b) in plain_all.iter().enumerate() {
+            if i == snap_cursor3 {
+                snap3 = Some(enc3.clone());
+            }
+            cipher3.push(b ^ enc3.step());
+        }
+
+        let origin_seq = 40_000u32;
+        let chunk_sz = 400usize;
+        let cipher_init = &cipher3[..init_len];
+        let total_chunks = (cipher_init.len() + chunk_sz - 1) / chunk_sz;
+        let mut pkts3 = Vec::with_capacity(total_chunks);
+        let mut off = 0usize;
+        for (i, ch) in cipher_init.chunks(chunk_sz).enumerate() {
+            let ts = 1_000 + ((i as i64) * 10_000) / (total_chunks as i64);
+            pkts3.push(CapturedTcpPacket {
+                frame: (i + 1) as u64,
+                observed_at_ms: ts,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: origin_seq.wrapping_add(off as u32),
+                flags: 0x18,
+                payload: ch.to_vec(),
+            });
+            off += ch.len();
+        }
+        let snapshot3 = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Tcp,
+            remote_endpoint: None,
+            rc4_state: snap3.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145b7ff98,
+            snapshot_at_ms: 8_500,
+            snapshot_at_utc: "2026-12-25T00:00:08.500Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let mut handoff3 = align_tcp_init_buffer(&pkts3, &snapshot3, &schema).unwrap();
+        assert_eq!(handoff3.alignment.cursor, Some(snap_cursor3));
+        assert_eq!(
+            handoff3.alignment.state_at_start.as_ref(),
+            Some(&expected_origin_state)
+        );
+        assert_eq!(handoff3.alignment.discarded_prefix_bytes, Some(50));
+        assert_eq!(handoff3.origin_seq, origin_seq as u64);
+        assert_eq!(handoff3.init_blocks.len(), init_record_count);
+        assert!(handoff3.init_blocks.first().unwrap().observed_at_ms < 2_000);
+        assert!(handoff3.init_blocks.last().unwrap().observed_at_ms >= 9_000);
+
+        let live_now = gap_clock_now_ms();
+        let (mut chunks, gaps) = handoff3
+            .cipher
+            .push(
+                TcpPacket {
+                    seq: origin_seq.wrapping_add(init_len as u32) as u64,
+                    data: cipher3[init_len..].to_vec(),
+                    observed_at_ms: 15_555,
+                    frame: 9999,
+                },
+                live_now,
+            )
+            .unwrap();
+        assert!(gaps.is_empty());
+        chunks.extend(handoff3.cipher.drain(live_now).unwrap());
+        let mut live_blocks = Vec::new();
+        for ch in chunks {
+            let (blks, _) = handoff3
+                .block_stream
+                .push(
+                    &ch.plain,
+                    FragmentMeta {
+                        seq: ch.seq,
+                        observed_at_ms: ch.observed_at_ms,
+                        frame: ch.frame,
+                    },
+                )
+                .unwrap();
+            live_blocks.extend(blks);
+        }
+        assert_eq!(live_blocks.len(), 3);
+        for blk in &live_blocks {
+            assert_eq!(blk.observed_at_ms, 15_555);
+            assert_eq!(blk.frame, 9999);
+        }
+    }
+
+    #[test]
+    fn tcp_init_handoff_chunks_heavy_burst_without_exceeding_probe_budget() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+        let sample_bodies = build_sample_rpc_bodies(&schema);
+
+        // > 1.16 MiB within ±3s around snapshot_at_ms previously tripped max_probe_pairs (300M).
+        let mut plain = Vec::with_capacity(1_300 * 1024);
+        let mut record_count = 0usize;
+        while plain.len() < 1_280 * 1024 {
+            let body = &sample_bodies[record_count % 2];
+            plain.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain.extend_from_slice(body);
+            record_count += 1;
+        }
+        let snap_cursor = 64 * 1024;
+        let mut enc = Rc4State::init_from_key(b"tcp-heavy-burst-probe-budget-test").unwrap();
+        let mut cipher = Vec::with_capacity(plain.len());
+        let mut snap_state = None;
+        for (i, &b) in plain.iter().enumerate() {
+            if i == snap_cursor {
+                snap_state = Some(enc.clone());
+            }
+            cipher.push(b ^ enc.step());
+        }
+
+        let origin_seq = 50_000u32;
+        let chunk_sz = 1_400usize;
+        let total_chunks = (cipher.len() + chunk_sz - 1) / chunk_sz;
+        let mut pkts = Vec::with_capacity(total_chunks);
+        let mut off = 0usize;
+        for (i, ch) in cipher.chunks(chunk_sz).enumerate() {
+            let ts = 5_000 + ((i as i64) * 1_000) / (total_chunks as i64);
+            pkts.push(CapturedTcpPacket {
+                frame: (i + 1) as u64,
+                observed_at_ms: ts,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: origin_seq.wrapping_add(off as u32),
+                flags: 0x18,
+                payload: ch.to_vec(),
+            });
+            off += ch.len();
+        }
+        let snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Tcp,
+            remote_endpoint: None,
+            rc4_state: snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145b7ff98,
+            snapshot_at_ms: 5_500,
+            snapshot_at_utc: "2026-12-25T00:00:05.500Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let handoff = align_tcp_init_buffer(&pkts, &snapshot, &schema).unwrap();
+        assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
+        assert_eq!(handoff.init_blocks.len(), record_count);
     }
 
     #[test]

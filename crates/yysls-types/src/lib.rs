@@ -161,6 +161,9 @@ impl OverlayTheme {
 
 pub fn parse_hex_rgba(s: &str) -> Option<u32> {
     let hex = s.trim().trim_start_matches('#');
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match hex.len() {
         8 => u32::from_str_radix(hex, 16).ok(),
         6 => u32::from_str_radix(hex, 16).ok().map(|rgb| (rgb << 8) | 0xff),
@@ -170,9 +173,12 @@ pub fn parse_hex_rgba(s: &str) -> Option<u32> {
 
 pub fn parse_hex_rgb(s: &str) -> Option<u32> {
     let hex = s.trim().trim_start_matches('#');
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match hex.len() {
         6 => u32::from_str_radix(hex, 16).ok(),
-        8 => u32::from_str_radix(&hex[..6], 16).ok(),
+        8 => hex.get(..6).and_then(|rgb| u32::from_str_radix(rgb, 16).ok()),
         _ => None,
     }
 }
@@ -203,5 +209,35 @@ mod tests {
         assert_eq!(t.dps_bg_rgba(), 0x0d1117cc);
         assert_eq!(t.boss_hp_real_rgb(), 0xc93b3b);
         assert_eq!(parse_hex_rgba("#112233"), Some(0x112233ff));
+        assert_eq!(parse_hex_rgb("#112233cc"), Some(0x112233));
+    }
+
+    #[test]
+    fn hex_parsers_reject_non_ascii_eight_byte_strings_without_panicking() {
+        // 8-byte UTF-8 inputs whose byte offset 6 falls mid-character
+        for bad in [
+            "#ff000红",
+            "ff000红",
+            "1测试2",
+            "#1测试2",
+            "红绿",
+            "#红绿",
+            "+12345",
+            "+1234567",
+            "#ff0000zz",
+        ] {
+            assert_eq!(parse_hex_rgb(bad), None, "parse_hex_rgb({bad:?})");
+            assert_eq!(parse_hex_rgba(bad), None, "parse_hex_rgba({bad:?})");
+        }
+
+        let theme = OverlayTheme {
+            boss_hp_real: "#ff000红".to_string(),
+            boss_hp_fake: "1测试2".to_string(),
+            dps_bg: "#ff000红".to_string(),
+            ..OverlayTheme::default()
+        };
+        assert_eq!(theme.boss_hp_real_rgb(), 0xc93b3b);
+        assert_eq!(theme.boss_hp_fake_rgb(), 0x3b82c9);
+        assert_eq!(theme.dps_bg_rgba(), 0x0d1117cc);
     }
 }
