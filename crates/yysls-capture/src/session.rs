@@ -50,6 +50,8 @@ const PRE_SNAPSHOT_WAIT: Duration = Duration::from_secs(6);
 const POST_SNAPSHOT_WAIT_TCP: Duration = Duration::from_secs(12);
 const POST_SNAPSHOT_WAIT_KCP: Duration = Duration::from_secs(6);
 const GAP_TIMEOUT_MS: i64 = 3_000;
+pub(crate) const MAX_KCP_PREBUFFER_BYTES: usize = (4 * 1024 * 1024) - (64 * 1024);
+pub(crate) const MAX_KCP_PREBUFFER_SEGS: usize = 65_536 - 64;
 pub(crate) const UNAVAILABLE_DIAG_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 pub(crate) const RUNTIME_SCHEMA_RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
@@ -510,6 +512,46 @@ pub struct AlignedKcpHandoff {
     pub rc4_state: Rc4State,
     pub block_stream: BlockStream,
     pub init_blocks: Vec<EmittedBlock>,
+    pub remaining_segments: VecDeque<(i64, u64, KcpSegment)>,
+}
+
+impl AlignedKcpHandoff {
+    /// Push a live KCP segment and, whenever `kcp_stream` drains in-order chunks, feed any
+    /// deferred `remaining_segments` that exceeded the 4 MiB pending pre-buffer cap at handoff.
+    pub fn push_live_segment(
+        &mut self,
+        seg: KcpSegment,
+        observed_at_ms: i64,
+        frame: u64,
+        now_ms: i64,
+    ) -> Result<Vec<KcpChunk>> {
+        let mut chunks = self.kcp_stream.push(seg, observed_at_ms, frame, now_ms)?;
+        if !chunks.is_empty() && !self.remaining_segments.is_empty() {
+            let mut buffered_after_gap_bytes = 0usize;
+            let mut buffered_after_gap_segs = 0usize;
+            while let Some((_, _, rem_seg)) = self.remaining_segments.front() {
+                let seg_len = rem_seg.data.len();
+                if buffered_after_gap_bytes > 0
+                    && (buffered_after_gap_bytes.saturating_add(seg_len)
+                        > MAX_KCP_PREBUFFER_BYTES
+                        || buffered_after_gap_segs + 1 > MAX_KCP_PREBUFFER_SEGS)
+                {
+                    break;
+                }
+                let (rem_ts, rem_frame, rem_seg) = self.remaining_segments.pop_front().unwrap();
+                let more = self.kcp_stream.push(rem_seg, rem_ts, rem_frame, now_ms)?;
+                if more.is_empty() {
+                    buffered_after_gap_bytes = buffered_after_gap_bytes.saturating_add(seg_len);
+                    buffered_after_gap_segs += 1;
+                } else {
+                    buffered_after_gap_bytes = 0;
+                    buffered_after_gap_segs = 0;
+                    chunks.extend(more);
+                }
+            }
+        }
+        Ok(chunks)
+    }
 }
 
 fn replay_kcp_init_stream(
@@ -629,115 +671,140 @@ pub fn align_kcp_init_buffer(
             }
         }
 
-        // Pick the contiguous run whose timestamps cover the RC4 snapshot (preferring most bytes).
-        let Some(best_run_idx) = runs
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, run)| {
-                let t_min = run.iter().map(|(_, ts, _, _)| *ts).min().unwrap_or(0);
-                let t_max = run.iter().map(|(_, ts, _, _)| *ts).max().unwrap_or(0);
-                let covers_snap = t_min <= snap_ms + 3_500 && t_max >= snap_ms - 3_500;
-                let total_bytes: usize = run.iter().map(|(_, _, _, s)| s.data.len()).sum();
-                (covers_snap, total_bytes, run.len())
-            })
-            .map(|(i, _)| i)
-        else {
-            continue;
-        };
-
-        let future_runs: Vec<Vec<(i64, i64, u64, KcpSegment)>> =
-            runs.split_off(best_run_idx + 1);
-        let run = runs.swap_remove(best_run_idx);
-        let first_raw_sn = run[0].3.sequence;
-
-        let mut ks = KcpStream::new(conv, first_raw_sn, GAP_TIMEOUT_MS);
-        let init_now_ms = gap_clock_now_ms();
-        let mut ordered = Vec::with_capacity(run.len());
-        let mut failed = false;
-        for (_, ts, frame, seg) in run {
-            match ks.push(seg, ts, frame, init_now_ms) {
-                Ok(chunks) => ordered.extend(chunks),
-                Err(_) => {
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        if failed || ordered.is_empty() {
-            continue;
+        for run in &runs {
+            let run_bytes: usize = run.iter().map(|(_, _, _, s)| s.data.len()).sum();
+            best_ordered = best_ordered.max(run.len());
+            best_cipher_bytes = best_cipher_bytes.max(run_bytes);
         }
 
-        best_ordered = best_ordered.max(ordered.len());
-        let mut cipher_bytes = Vec::new();
-        let mut row_ends: Vec<(i64, usize)> = Vec::new();
-        for ch in &ordered {
-            cipher_bytes.extend_from_slice(&ch.data);
-            row_ends.push((ch.observed_at_ms, cipher_bytes.len()));
-        }
-        best_cipher_bytes = best_cipher_bytes.max(cipher_bytes.len());
-        if cipher_bytes.len() < 64 {
-            continue;
-        }
-
-        let (found, f_cands, v_cands, err_opt) =
-            try_align_windowed(&snapshot.rc4_state, &cipher_bytes, &row_ends, snap_ms, schema);
-        best_framing_cands = best_framing_cands.max(f_cands);
-        best_valid_cands = best_valid_cands.max(v_cands);
-        if let Some(err) = err_opt {
-            last_align_err = Some(err);
-        }
-        let Some((mut aligned, win_start)) = found else {
-            continue;
-        };
-        let Some(mut origin_state) = aligned.state_at_start.clone() else {
-            continue;
-        };
-        if win_start > 0 {
-            origin_state.rewind(win_start);
-            aligned.state_at_start = Some(origin_state.clone());
-        }
-        let known_boundary = win_start + aligned.discarded_prefix_bytes.unwrap_or(0);
-        let (live_rc4, bs, init_blocks) = if win_start > 0 {
-            match replay_kcp_init_stream(origin_state.clone(), &ordered, 0) {
-                Ok((rc4, bs, blks))
-                    if blks
-                        .iter()
-                        .any(|b| b.wire_sequence == known_boundary as u64) =>
-                {
-                    aligned.discarded_prefix_bytes = Some(bs.skipped);
-                    (rc4, bs, blks)
-                }
-                _ => {
-                    aligned.discarded_prefix_bytes = Some(known_boundary);
-                    replay_kcp_init_stream(origin_state, &ordered, known_boundary)?
-                }
-            }
-        } else {
-            replay_kcp_init_stream(origin_state, &ordered, known_boundary)?
-        };
-
-        // Pre-buffer any trailing out-of-order future segments into `ks.pending` using the
-        // unified gap clock right at handoff so alignment latency and QPC drift cannot trigger
-        // premature gap timeouts when live ticking starts.
-        let handoff_now_ms = gap_clock_now_ms();
-        for f_run in future_runs {
-            for (_, ts, frame, seg) in f_run {
-                let _ = ks.push(seg, ts, frame, handoff_now_ms);
-            }
-        }
-
-        matches.push(AlignedKcpHandoff {
-            alignment: aligned,
-            src_ip,
-            src_port,
-            dst_ip,
-            dst_port,
-            conversation: conv,
-            kcp_stream: ks,
-            rc4_state: live_rc4,
-            block_stream: bs,
-            init_blocks,
+        // Try contiguous runs covering `snapshot_at_ms` first, preferring most bytes / segments
+        // (1:1 with `align_tcp_init_buffer` so a single missing UDP packet splitting `unique_by_sn`
+        // into two `covers_snap` runs still finds and aligns the run spanning the RC4 cursor).
+        let mut run_order: Vec<usize> = (0..runs.len())
+            .filter(|&i| runs[i].iter().map(|(_, _, _, s)| s.data.len()).sum::<usize>() >= 64)
+            .collect();
+        run_order.sort_by_key(|&i| {
+            let run = &runs[i];
+            let t_min = run.iter().map(|(_, ts, _, _)| *ts).min().unwrap_or(0);
+            let t_max = run.iter().map(|(_, ts, _, _)| *ts).max().unwrap_or(0);
+            let covers_snap = t_min <= snap_ms + 3_500 && t_max >= snap_ms - 3_500;
+            let total_bytes: usize = run.iter().map(|(_, _, _, s)| s.data.len()).sum();
+            std::cmp::Reverse((covers_snap, total_bytes, run.len()))
         });
+
+        for run_idx in run_order {
+            let run = &runs[run_idx];
+            let first_raw_sn = run[0].3.sequence;
+
+            let mut ks = KcpStream::new(conv, first_raw_sn, GAP_TIMEOUT_MS);
+            let init_now_ms = gap_clock_now_ms();
+            let mut ordered = Vec::with_capacity(run.len());
+            let mut failed = false;
+            for (_, ts, frame, seg) in run {
+                match ks.push(seg.clone(), *ts, *frame, init_now_ms) {
+                    Ok(chunks) => ordered.extend(chunks),
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed || ordered.is_empty() {
+                continue;
+            }
+
+            let mut cipher_bytes = Vec::new();
+            let mut row_ends: Vec<(i64, usize)> = Vec::new();
+            for ch in &ordered {
+                cipher_bytes.extend_from_slice(&ch.data);
+                row_ends.push((ch.observed_at_ms, cipher_bytes.len()));
+            }
+            if cipher_bytes.len() < 64 {
+                continue;
+            }
+
+            let (found, f_cands, v_cands, err_opt) =
+                try_align_windowed(&snapshot.rc4_state, &cipher_bytes, &row_ends, snap_ms, schema);
+            best_framing_cands = best_framing_cands.max(f_cands);
+            best_valid_cands = best_valid_cands.max(v_cands);
+            if let Some(err) = err_opt {
+                last_align_err = Some(err);
+            }
+            let Some((mut aligned, win_start)) = found else {
+                continue;
+            };
+            let Some(mut origin_state) = aligned.state_at_start.clone() else {
+                continue;
+            };
+            if win_start > 0 {
+                origin_state.rewind(win_start);
+                aligned.state_at_start = Some(origin_state.clone());
+            }
+            let known_boundary = win_start + aligned.discarded_prefix_bytes.unwrap_or(0);
+            let replay_res = if win_start > 0 {
+                match replay_kcp_init_stream(origin_state.clone(), &ordered, 0) {
+                    Ok((rc4, bs, blks))
+                        if blks
+                            .iter()
+                            .any(|b| b.wire_sequence == known_boundary as u64) =>
+                    {
+                        aligned.discarded_prefix_bytes = Some(bs.skipped);
+                        Ok((rc4, bs, blks))
+                    }
+                    _ => {
+                        aligned.discarded_prefix_bytes = Some(known_boundary);
+                        replay_kcp_init_stream(origin_state, &ordered, known_boundary)
+                    }
+                }
+            } else {
+                replay_kcp_init_stream(origin_state, &ordered, known_boundary)
+            };
+            let Ok((live_rc4, bs, init_blocks)) = replay_res else {
+                continue;
+            };
+
+            // Pre-buffer trailing out-of-order future segments into `ks.pending` using the
+            // unified gap clock right at handoff while staying strictly below KcpStream's
+            // 4 MiB / 65536 segments cap (queueing any overflow into `remaining_segments`).
+            let mut remaining_segments: VecDeque<(i64, u64, KcpSegment)> = VecDeque::new();
+            if run_idx + 1 < runs.len() {
+                let handoff_now_ms = gap_clock_now_ms();
+                let mut prebuffered_bytes = 0usize;
+                let mut prebuffered_segs = 0usize;
+                let mut overflow = false;
+                for f_run in &runs[run_idx + 1..] {
+                    for &(_, ts, frame, ref seg) in f_run {
+                        if !overflow
+                            && prebuffered_bytes.saturating_add(seg.data.len())
+                                <= MAX_KCP_PREBUFFER_BYTES
+                            && prebuffered_segs + 1 <= MAX_KCP_PREBUFFER_SEGS
+                            && ks.push(seg.clone(), ts, frame, handoff_now_ms).is_ok()
+                        {
+                            prebuffered_bytes += seg.data.len();
+                            prebuffered_segs += 1;
+                            continue;
+                        }
+                        overflow = true;
+                        remaining_segments.push_back((ts, frame, seg.clone()));
+                    }
+                }
+            }
+
+            matches.push(AlignedKcpHandoff {
+                alignment: aligned,
+                src_ip,
+                src_port,
+                dst_ip,
+                dst_port,
+                conversation: conv,
+                kcp_stream: ks,
+                rc4_state: live_rc4,
+                block_stream: bs,
+                init_blocks,
+                remaining_segments,
+            });
+            break;
+        }
     }
 
     if matches.len() != 1 {
@@ -1331,6 +1398,7 @@ fn run_capture_service_loop(
         let mut profile: ClientBuildProfile;
         let dict: SchemaDictionary;
         let decoder_proof: Option<DecoderProof>;
+        let mut verified_readiness: Option<yysls_memory::state_reader::ConnectionReadiness> = None;
 
         let cached_remote = cached_schema
             .as_ref()
@@ -1550,58 +1618,170 @@ fn run_capture_service_loop(
                             runtime_backoff.reset();
                             dict = d;
                             decoder_proof = proof;
-                        } else if let Some((cached_local, _)) =
-                            cached_schema.as_ref().and_then(|c| {
-                                c.reusable_for_source(&schema_key, SchemaSource::LocalRuntime)
-                            })
-                        {
-                            // Reuse already-extracted LocalRuntime schema across candidate retries
-                            // while Tier 2 is backed off or not yet published.
-                            dict = cached_local;
-                            decoder_proof = None;
-                        } else if runtime_backoff.is_scan_backed_off(&schema_key, Instant::now()) {
-                            // Tier 5 live-memory scan is backed off (5m after 2 consecutive
-                            // Unavailable results); keep 20s loop responsive to Tier 2 backoff
-                            // expiry, MANIFEST changes, game exit, and stop requests.
-                            emit_status(
-                                tx,
-                                CaptureStatusKind::WaitingProfileAdaptation,
-                                "等待新版协议字典适配",
-                                format_waiting_schema_detail(
+                        } else {
+                            // Verify read-only Lua/gate connection readiness BEFORE entering Tier 5
+                            // (`cached_local` / `runtime_backoff` / `try_extract_runtime_schema_win32`)
+                            // so stale `local-adapted-profiles/<sha>.json` files self-heal immediately
+                            // on `StructureMismatch` and >20s splash/shader loading never trips the
+                            // 5-minute `RuntimeSchemaBackoff`.
+                            let readiness = match evaluate_connection_readiness_result(
+                                check_game_connection_win32(&game, &profile),
+                                used_local_adapted,
+                                data_dir,
+                                &image_sha256,
+                                &mut cached_schema,
+                                &mut runtime_backoff,
+                            ) {
+                                ConnectionCheckOutcome::Ready(r) => r,
+                                ConnectionCheckOutcome::Wait {
+                                    status_kind,
+                                    message,
+                                    detail,
+                                    sleep,
+                                } => {
+                                    emit_status(
+                                        tx,
+                                        status_kind,
+                                        message,
+                                        detail,
+                                        Some(game.pid),
+                                        None,
+                                        None,
+                                    );
+                                    if sleep_interruptible(stop, sleep) {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            };
+                            verified_readiness = Some(readiness);
+
+                            if let Some((cached_local, _)) =
+                                cached_schema.as_ref().and_then(|c| {
+                                    c.reusable_for_source(&schema_key, SchemaSource::LocalRuntime)
+                                })
+                            {
+                                // Reuse already-extracted LocalRuntime schema across candidate retries
+                                // while Tier 2 is backed off or not yet published.
+                                dict = cached_local;
+                                decoder_proof = None;
+                            } else if runtime_backoff
+                                .is_scan_backed_off(&schema_key, Instant::now())
+                            {
+                                // Tier 5 live-memory scan is backed off (5m after 2 consecutive
+                                // Unavailable results); keep 20s loop responsive to Tier 2 backoff
+                                // expiry, MANIFEST changes, game exit, and stop requests.
+                                emit_status(
+                                    tx,
+                                    CaptureStatusKind::WaitingProfileAdaptation,
+                                    "等待新版协议字典适配",
+                                    format_waiting_schema_detail(
+                                        &image_sha256,
+                                        game_data.manifest_sha256.as_deref(),
+                                        remote_last_error.as_deref(),
+                                    ),
+                                    Some(game.pid),
+                                    None,
+                                    None,
+                                );
+                                if sleep_interruptible(stop, Duration::from_secs(20)) {
+                                    break;
+                                }
+                                continue;
+                            } else {
+                                // (d) Tier 5 read-only local runtime schema fallback
+                                match try_extract_runtime_schema_win32(
+                                    game.pid,
+                                    game.image_base,
+                                    &game.module_path,
                                     &image_sha256,
                                     game_data.manifest_sha256.as_deref(),
-                                    remote_last_error.as_deref(),
-                                ),
-                                Some(game.pid),
-                                None,
-                                None,
-                            );
-                            if sleep_interruptible(stop, Duration::from_secs(20)) {
-                                break;
-                            }
-                            continue;
-                        } else {
-                            // (d) Tier 5 read-only local runtime schema fallback
-                            match try_extract_runtime_schema_win32(
-                                game.pid,
-                                game.image_base,
-                                &game.module_path,
-                                &image_sha256,
-                                game_data.manifest_sha256.as_deref(),
-                                &profile,
-                                data_dir,
-                            ) {
-                                RuntimeSchemaOutcome::Extracted(local_dict) => {
-                                    if local_dict.source != SchemaSource::LocalRuntime {
+                                    &profile,
+                                    data_dir,
+                                ) {
+                                    RuntimeSchemaOutcome::Extracted(local_dict) => {
+                                        if local_dict.source != SchemaSource::LocalRuntime {
+                                            if runtime_backoff
+                                                .record_unavailable(&schema_key, Instant::now())
+                                            {
+                                                emit_diagnostic(
+                                                    tx,
+                                                    "warn",
+                                                    format!(
+                                                        "本地运行期协议字典来源异常（期望 local-runtime-schema，实际 {}），已拒绝",
+                                                        local_dict.source.as_str()
+                                                    ),
+                                                );
+                                            }
+                                            emit_status(
+                                                tx,
+                                                CaptureStatusKind::WaitingProfileAdaptation,
+                                                "等待新版协议字典适配",
+                                                format_waiting_schema_detail(
+                                                    &image_sha256,
+                                                    game_data.manifest_sha256.as_deref(),
+                                                    remote_last_error.as_deref(),
+                                                ),
+                                                Some(game.pid),
+                                                None,
+                                                None,
+                                            );
+                                            if sleep_interruptible(stop, Duration::from_secs(20)) {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        emit_diagnostic(
+                                            tx,
+                                            "info",
+                                            format!(
+                                                "已启用本地运行期协议字典（仅本地浮窗，不可上传）：profile={} count={} sha256={}",
+                                                local_dict.profile_id,
+                                                local_dict.preset_count,
+                                                short_hex(&local_dict.sha256, 12),
+                                            ),
+                                        );
+                                        cached_schema = Some(CachedResolvedSchema {
+                                            key: schema_key.clone(),
+                                            dict: local_dict.clone(),
+                                            decoder_proof: None,
+                                            remote_profile: None,
+                                        });
+                                        runtime_backoff.reset();
+                                        dict = local_dict;
+                                        decoder_proof = None;
+                                    }
+                                    RuntimeSchemaOutcome::NotReady(msg) => {
+                                        runtime_backoff.reset();
+                                        emit_status(
+                                            tx,
+                                            CaptureStatusKind::WaitingCharacter,
+                                            "等待进入角色",
+                                            msg,
+                                            Some(game.pid),
+                                            None,
+                                            None,
+                                        );
+                                        if sleep_interruptible(stop, Duration::from_secs(4)) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    RuntimeSchemaOutcome::Unavailable(reason) => {
                                         if runtime_backoff
                                             .record_unavailable(&schema_key, Instant::now())
                                         {
                                             emit_diagnostic(
                                                 tx,
-                                                "warn",
+                                                "info",
                                                 format!(
-                                                    "本地运行期协议字典来源异常（期望 local-runtime-schema，实际 {}），已拒绝",
-                                                    local_dict.source.as_str()
+                                                    "协议字典尚未适配 (client={}, MANIFEST={}): builtin={builtin_err}; runtime={reason}",
+                                                    short_hex(&image_sha256, 12),
+                                                    game_data
+                                                        .manifest_sha256
+                                                        .as_deref()
+                                                        .map(|gd| short_hex(gd, 8))
+                                                        .unwrap_or_else(|| "none".to_string()),
                                                 ),
                                             );
                                         }
@@ -1623,77 +1803,6 @@ fn run_capture_service_loop(
                                         }
                                         continue;
                                     }
-                                    emit_diagnostic(
-                                        tx,
-                                        "info",
-                                        format!(
-                                            "已启用本地运行期协议字典（仅本地浮窗，不可上传）：profile={} count={} sha256={}",
-                                            local_dict.profile_id,
-                                            local_dict.preset_count,
-                                            short_hex(&local_dict.sha256, 12),
-                                        ),
-                                    );
-                                    cached_schema = Some(CachedResolvedSchema {
-                                        key: schema_key.clone(),
-                                        dict: local_dict.clone(),
-                                        decoder_proof: None,
-                                        remote_profile: None,
-                                    });
-                                    runtime_backoff.reset();
-                                    dict = local_dict;
-                                    decoder_proof = None;
-                                }
-                                RuntimeSchemaOutcome::NotReady(msg) => {
-                                    runtime_backoff.reset();
-                                    emit_status(
-                                        tx,
-                                        CaptureStatusKind::WaitingCharacter,
-                                        "等待进入角色",
-                                        msg,
-                                        Some(game.pid),
-                                        None,
-                                        None,
-                                    );
-                                    if sleep_interruptible(stop, Duration::from_secs(4)) {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                RuntimeSchemaOutcome::Unavailable(reason) => {
-                                    if runtime_backoff
-                                        .record_unavailable(&schema_key, Instant::now())
-                                    {
-                                        emit_diagnostic(
-                                            tx,
-                                            "info",
-                                            format!(
-                                                "协议字典尚未适配 (client={}, MANIFEST={}): builtin={builtin_err}; runtime={reason}",
-                                                short_hex(&image_sha256, 12),
-                                                game_data
-                                                    .manifest_sha256
-                                                    .as_deref()
-                                                    .map(|gd| short_hex(gd, 8))
-                                                    .unwrap_or_else(|| "none".to_string()),
-                                            ),
-                                        );
-                                    }
-                                    emit_status(
-                                        tx,
-                                        CaptureStatusKind::WaitingProfileAdaptation,
-                                        "等待新版协议字典适配",
-                                        format_waiting_schema_detail(
-                                            &image_sha256,
-                                            game_data.manifest_sha256.as_deref(),
-                                            remote_last_error.as_deref(),
-                                        ),
-                                        Some(game.pid),
-                                        None,
-                                        None,
-                                    );
-                                    if sleep_interruptible(stop, Duration::from_secs(20)) {
-                                        break;
-                                    }
-                                    continue;
                                 }
                             }
                         }
@@ -1702,48 +1811,31 @@ fn run_capture_service_loop(
             }
         }
 
-        // Pre-flight read-only connection readiness check
-        let readiness = match check_game_connection_win32(&game, &profile) {
-            Ok(r) => r,
-            Err(StateReadFailure::ConnectionNotReady(msg)) => {
-                emit_status(
-                    tx,
-                    CaptureStatusKind::WaitingCharacter,
-                    "等待进入角色",
-                    msg,
-                    Some(game.pid),
-                    None,
-                    None,
-                );
-                if sleep_interruptible(stop, Duration::from_secs(4)) {
-                    break;
-                }
-                continue;
-            }
-            Err(e) => {
-                if used_local_adapted && matches!(e, StateReadFailure::StructureMismatch(_)) {
-                    remove_cached_adapted_profile(data_dir, &image_sha256);
-                    if cached_schema
-                        .as_ref()
-                        .is_some_and(|c| c.dict.source == SchemaSource::LocalRuntime)
-                    {
-                        cached_schema = None;
+        // Pre-flight read-only connection readiness check (reusing verified pre-Tier-5 check)
+        let readiness = match verified_readiness {
+            Some(r) => r,
+            None => match evaluate_connection_readiness_result(
+                check_game_connection_win32(&game, &profile),
+                used_local_adapted,
+                data_dir,
+                &image_sha256,
+                &mut cached_schema,
+                &mut runtime_backoff,
+            ) {
+                ConnectionCheckOutcome::Ready(r) => r,
+                ConnectionCheckOutcome::Wait {
+                    status_kind,
+                    message,
+                    detail,
+                    sleep,
+                } => {
+                    emit_status(tx, status_kind, message, detail, Some(game.pid), None, None);
+                    if sleep_interruptible(stop, sleep) {
+                        break;
                     }
+                    continue;
                 }
-                emit_status(
-                    tx,
-                    CaptureStatusKind::Recovering,
-                    "连接状态校验失败",
-                    e.to_string(),
-                    Some(game.pid),
-                    None,
-                    None,
-                );
-                if sleep_interruptible(stop, Duration::from_secs(8)) {
-                    break;
-                }
-                continue;
-            }
+            },
         };
 
         if readiness.transport_protocol == TransportProtocol::Kcp {
@@ -1889,6 +1981,54 @@ fn run_capture_service_loop(
         None,
         None,
     );
+}
+
+#[derive(Debug)]
+pub(crate) enum ConnectionCheckOutcome {
+    Ready(yysls_memory::state_reader::ConnectionReadiness),
+    Wait {
+        status_kind: CaptureStatusKind,
+        message: &'static str,
+        detail: String,
+        sleep: Duration,
+    },
+}
+
+pub(crate) fn evaluate_connection_readiness_result(
+    res: std::result::Result<yysls_memory::state_reader::ConnectionReadiness, StateReadFailure>,
+    used_local_adapted: bool,
+    data_dir: &Path,
+    image_sha256: &str,
+    cached_schema: &mut Option<CachedResolvedSchema>,
+    runtime_backoff: &mut RuntimeSchemaBackoff,
+) -> ConnectionCheckOutcome {
+    match res {
+        Ok(r) => ConnectionCheckOutcome::Ready(r),
+        Err(StateReadFailure::ConnectionNotReady(msg)) => ConnectionCheckOutcome::Wait {
+            status_kind: CaptureStatusKind::WaitingCharacter,
+            message: "等待进入角色",
+            detail: msg,
+            sleep: Duration::from_secs(4),
+        },
+        Err(e) => {
+            if used_local_adapted && matches!(e, StateReadFailure::StructureMismatch(_)) {
+                remove_cached_adapted_profile(data_dir, image_sha256);
+                if cached_schema
+                    .as_ref()
+                    .is_some_and(|c| c.dict.source == SchemaSource::LocalRuntime)
+                {
+                    *cached_schema = None;
+                }
+                runtime_backoff.reset();
+            }
+            ConnectionCheckOutcome::Wait {
+                status_kind: CaptureStatusKind::Recovering,
+                message: "连接状态校验失败",
+                detail: e.to_string(),
+                sleep: Duration::from_secs(8),
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2225,7 +2365,7 @@ fn run_single_candidate_session(
                             if seg.conversation != handoff.conversation {
                                 continue;
                             }
-                            let chunks = handoff.kcp_stream.push(
+                            let chunks = handoff.push_live_segment(
                                 seg,
                                 u.observed_at_ms,
                                 u.frame,

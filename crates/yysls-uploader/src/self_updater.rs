@@ -45,22 +45,117 @@ pub struct RustUpdateManifest {
     pub artifacts: Vec<RustUpdateArtifact>,
 }
 
-pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
-    let base = v.trim().split('-').next()?;
-    let mut parts = base.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedSemver<'a> {
+    core: (u64, u64, u64),
+    prerelease: Option<&'a str>,
+}
+
+fn is_valid_semver_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_u64_digits(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_semver_full(v: &str) -> Option<ParsedSemver<'_>> {
+    let trimmed = v.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+
+    let (without_build, build_opt) = match stripped.split_once('+') {
+        Some((head, build)) => (head, Some(build)),
+        None => (stripped, None),
+    };
+    if let Some(build) = build_opt {
+        if build.is_empty() || !build.split('.').all(is_valid_semver_ident) {
+            return None;
+        }
+    }
+
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((c, pre)) => (c, Some(pre)),
+        None => (without_build, None),
+    };
+    if let Some(pre) = pre_opt {
+        if pre.is_empty() || !pre.split('.').all(is_valid_semver_ident) {
+            return None;
+        }
+    }
+
+    let mut parts = core.split('.');
+    let major = parse_u64_digits(parts.next()?)?;
+    let minor = parse_u64_digits(parts.next()?)?;
+    let patch = parse_u64_digits(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+
+    Some(ParsedSemver {
+        core: (major, minor, patch),
+        prerelease: pre_opt,
+    })
+}
+
+fn cmp_prerelease_ident(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_num = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+    let b_num = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
+    match (a_num, b_num) {
+        (true, true) => {
+            let a_nz = a.trim_start_matches('0');
+            let b_nz = b.trim_start_matches('0');
+            a_nz.len().cmp(&b_nz.len()).then_with(|| a_nz.cmp(b_nz))
+        }
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => a.cmp(b),
+    }
+}
+
+fn cmp_prerelease(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(pa), Some(pb)) => {
+            let mut ia = pa.split('.');
+            let mut ib = pb.split('.');
+            loop {
+                match (ia.next(), ib.next()) {
+                    (Some(sa), Some(sb)) => {
+                        let ord = cmp_prerelease_ident(sa, sb);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (None, None) => return Ordering::Equal,
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    parse_semver_full(v).map(|p| p.core)
 }
 
 pub fn is_newer_version(current: &str, candidate: &str) -> Result<bool> {
-    let a = parse_semver(current).context("invalid current semver")?;
-    let b = parse_semver(candidate).context("invalid candidate semver")?;
-    Ok(b > a)
+    let a = parse_semver_full(current).context("invalid current semver")?;
+    let b = parse_semver_full(candidate).context("invalid candidate semver")?;
+    let ord = b
+        .core
+        .cmp(&a.core)
+        .then_with(|| cmp_prerelease(b.prerelease, a.prerelease));
+    Ok(ord == std::cmp::Ordering::Greater)
 }
 
 pub fn is_safe_update_artifact_path(rel: &str) -> bool {

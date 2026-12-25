@@ -13,17 +13,22 @@ mod tests {
         parse_link_layer_packet,
     };
     use crate::session::{
-        CachedResolvedSchema, CaptureServiceEvent, RUNTIME_SCHEMA_RETRY_BACKOFF,
-        RuntimeSchemaBackoff, SchemaCacheKey, UNAVAILABLE_DIAG_COOLDOWN, align_kcp_init_buffer,
-        align_tcp_init_buffer, build_live_session_metadata, emit_diagnostic,
+        CachedResolvedSchema, CaptureServiceEvent, CaptureStatusKind, ConnectionCheckOutcome,
+        MAX_KCP_PREBUFFER_BYTES, RUNTIME_SCHEMA_RETRY_BACKOFF, RuntimeSchemaBackoff,
+        SchemaCacheKey, UNAVAILABLE_DIAG_COOLDOWN, align_kcp_init_buffer, align_tcp_init_buffer,
+        build_live_session_metadata, emit_diagnostic, evaluate_connection_readiness_result,
         format_live_ready_status, format_waiting_schema_detail, gap_clock_now_ms,
         process_live_tcp_packet, replay_init_blocks, sanitize_decoder_proof,
     };
     use std::net::Ipv4Addr;
     use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use yysls_memory::auto_adapt::{load_cached_adapted_profile, save_cached_adapted_profile};
+    use yysls_memory::decoder_profiles::ClientBuildCatalog;
     use yysls_memory::fingerprint::GameDataProfile;
-    use yysls_memory::state_reader::{Rc4SnapshotResult, TransportProtocol};
+    use yysls_memory::state_reader::{
+        ConnectionReadiness, Rc4SnapshotResult, StateReadFailure, TransportProtocol,
+    };
     use yysls_proto::descriptor::GateClientSchema;
     use yysls_proto::framing::FragmentMeta;
     use yysls_proto::kcp::{
@@ -2203,6 +2208,331 @@ mod tests {
             .unwrap()
         );
         assert_eq!(ord_norm, 2);
+    }
+
+    #[test]
+    fn evaluate_connection_readiness_self_heals_stale_adapted_profile_before_tier5_and_preserves_backoff() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let catalog = ClientBuildCatalog::load(&res_dir).unwrap();
+        let mut adapted_prof = catalog
+            .profiles_by_sha256
+            .values()
+            .next()
+            .expect("expected at least one built-in profile")
+            .clone();
+        let sha = "e".repeat(64);
+        adapted_prof.id = "auto-adapted-test".to_string();
+        adapted_prof.image_sha256 = sha.clone();
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "yysls_cap_conn_ready_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        save_cached_adapted_profile(&data_dir, &adapted_prof).unwrap();
+        assert!(load_cached_adapted_profile(&data_dir, &sha).is_some());
+
+        let key = SchemaCacheKey {
+            pid: 9001,
+            process_start_filetime: 123_456,
+            image_sha256: sha.clone(),
+            manifest_sha256: Some("f".repeat(64)),
+        };
+        let mut local_dict = SchemaDictionary::load_for_build(&res_dir, None, None).unwrap();
+        local_dict.source = SchemaSource::LocalRuntime;
+        let mut cached_schema = Some(CachedResolvedSchema {
+            key: key.clone(),
+            dict: local_dict,
+            decoder_proof: None,
+            remote_profile: None,
+        });
+        let mut backoff = RuntimeSchemaBackoff::default();
+        let t0 = Instant::now();
+
+        // 1. Startup splash / shader-compilation screen on a built-in profile (`used_local_adapted = false`):
+        //    `StructureMismatch("连接结构校验未通过：G type")` returns `Recovering` BEFORE Tier 5 runs,
+        //    never tripping `RuntimeSchemaBackoff` and leaving disk cache untouched.
+        match evaluate_connection_readiness_result(
+            Err(StateReadFailure::StructureMismatch(
+                "连接结构校验未通过：G type".to_string(),
+            )),
+            false,
+            &data_dir,
+            &sha,
+            &mut cached_schema,
+            &mut backoff,
+        ) {
+            ConnectionCheckOutcome::Wait {
+                status_kind,
+                message,
+                detail,
+                sleep,
+            } => {
+                assert!(matches!(status_kind, CaptureStatusKind::Recovering));
+                assert_eq!(message, "连接状态校验失败");
+                assert!(detail.contains("G type"));
+                assert_eq!(sleep, Duration::from_secs(8));
+            }
+            other => panic!("expected Wait(Recovering), got {other:?}"),
+        }
+        assert!(!backoff.is_scan_backed_off(&key, t0));
+        assert!(load_cached_adapted_profile(&data_dir, &sha).is_some());
+        assert!(cached_schema.is_some());
+
+        // 2. Character select screen (`ConnectionNotReady`) returns `WaitingCharacter` (4s).
+        match evaluate_connection_readiness_result(
+            Err(StateReadFailure::ConnectionNotReady(
+                "尚未进入角色连接".to_string(),
+            )),
+            true,
+            &data_dir,
+            &sha,
+            &mut cached_schema,
+            &mut backoff,
+        ) {
+            ConnectionCheckOutcome::Wait {
+                status_kind,
+                message,
+                detail,
+                sleep,
+            } => {
+                assert!(matches!(status_kind, CaptureStatusKind::WaitingCharacter));
+                assert_eq!(message, "等待进入角色");
+                assert_eq!(detail, "尚未进入角色连接");
+                assert_eq!(sleep, Duration::from_secs(4));
+            }
+            other => panic!("expected Wait(WaitingCharacter), got {other:?}"),
+        }
+        // `ConnectionNotReady` is normal pre-login state and must NOT delete valid adapted profiles.
+        assert!(load_cached_adapted_profile(&data_dir, &sha).is_some());
+
+        // 3. Stale/corrupt `local-adapted-profiles/<sha>.json` (`used_local_adapted = true` + `StructureMismatch`):
+        //    Purges `local-adapted-profiles/<sha>.json`, clears `LocalRuntime` cached schema, and resets backoff!
+        let _ = backoff.record_unavailable(&key, t0);
+        let _ = backoff.record_unavailable(&key, t0 + Duration::from_secs(20));
+        assert!(backoff.is_scan_backed_off(&key, t0 + Duration::from_secs(30)));
+
+        match evaluate_connection_readiness_result(
+            Err(StateReadFailure::StructureMismatch(
+                "RC4 vtable mismatch".to_string(),
+            )),
+            true,
+            &data_dir,
+            &sha,
+            &mut cached_schema,
+            &mut backoff,
+        ) {
+            ConnectionCheckOutcome::Wait {
+                status_kind,
+                sleep,
+                ..
+            } => {
+                assert!(matches!(status_kind, CaptureStatusKind::Recovering));
+                assert_eq!(sleep, Duration::from_secs(8));
+            }
+            other => panic!("expected Wait(Recovering), got {other:?}"),
+        }
+        assert!(
+            load_cached_adapted_profile(&data_dir, &sha).is_none(),
+            "stale local-adapted profile must be removed on StructureMismatch"
+        );
+        assert!(
+            cached_schema.is_none(),
+            "LocalRuntime cached_schema must be cleared when adapted profile is purged"
+        );
+        assert!(
+            !backoff.is_scan_backed_off(&key, t0 + Duration::from_secs(30)),
+            "runtime_backoff must be reset when purging a mismatched local-adapted profile"
+        );
+
+        // 4. Verified connection readiness passes `ConnectionReadiness` straight through for reuse.
+        let endpoint = RemoteEndpoint {
+            address: Ipv4Addr::new(42, 186, 150, 22),
+            port: 21308,
+        };
+        match evaluate_connection_readiness_result(
+            Ok(ConnectionReadiness {
+                transport_protocol: TransportProtocol::Kcp,
+                remote_endpoint: Some(endpoint),
+            }),
+            false,
+            &data_dir,
+            &sha,
+            &mut cached_schema,
+            &mut backoff,
+        ) {
+            ConnectionCheckOutcome::Ready(r) => {
+                assert_eq!(r.transport_protocol, TransportProtocol::Kcp);
+                assert_eq!(r.remote_endpoint, Some(endpoint));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn kcp_init_handoff_iterates_all_snapshot_covering_runs_and_caps_future_prebuffer() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+        let sample_bodies = build_sample_rpc_bodies(&schema);
+
+        // Build ~10 KiB of framed RPCs for `run 1` (spanning snapshot at t = 6_000 ms)
+        // plus 2 trailing segments after a second gap (`sn_bridge` missing, `run 2` pre-buffered).
+        let mut plain_valid = Vec::with_capacity(12 * 1024);
+        let mut record_count = 0usize;
+        while plain_valid.len() < 10 * 1024 {
+            let body = &sample_bodies[record_count % 2];
+            plain_valid.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_valid.extend_from_slice(body);
+            record_count += 1;
+        }
+        let init_valid_len = plain_valid.len();
+        let bridge_plain = vec![0x5Au8; 200];
+        let future_plain = vec![0xA5u8; 240];
+        plain_valid.extend_from_slice(&bridge_plain);
+        plain_valid.extend_from_slice(&future_plain);
+
+        let snap_cursor = init_valid_len / 2;
+        let mut enc = Rc4State::init_from_key(b"kcp-multi-run-covers-snap-test").unwrap();
+        let mut cipher_valid = Vec::with_capacity(plain_valid.len());
+        let mut snap_state = None;
+        for (i, &b) in plain_valid.iter().enumerate() {
+            if i == snap_cursor {
+                snap_state = Some(enc.clone());
+            }
+            cipher_valid.push(b ^ enc.step());
+        }
+
+        let conv = 0x7788_99AAu32;
+        let src_ip = Ipv4Addr::new(42, 186, 150, 22);
+        let dst_ip = Ipv4Addr::new(192, 168, 31, 222);
+        let remote = RemoteEndpoint {
+            address: src_ip,
+            port: 21308,
+        };
+        let mk_udp = |frame: u64, ts: i64, sn: u32, payload: &[u8]| CapturedUdpPacket {
+            frame,
+            observed_at_ms: ts,
+            src_ip,
+            src_port: 21308,
+            dst_ip,
+            dst_port: 63514,
+            payload: encode_kcp_seg(conv, IKCP_CMD_PUSH, sn, payload),
+        };
+
+        // --- Part A: `run 0` (0..4_500ms, 30 KiB unaligned combat tail) AND `run 1`
+        //     (4_550..10_000ms, 10 KiB containing actual t=6_000ms snapshot) BOTH have
+        //     `covers_snap == true`. `run 0` sorts first by `total_bytes`, fails alignment,
+        //     and `align_kcp_init_buffer` MUST fall through `run_order` to align `run 1`!
+        let mut pkts = Vec::new();
+        let mut frame_no = 1u64;
+        for i in 0..60u32 {
+            let ts = 500 + (i as i64 * 4_000) / 60;
+            pkts.push(mk_udp(frame_no, ts, 10_000 + i, &[0xCCu8; 512]));
+            frame_no += 1;
+        }
+        // Gap at sn = 10_060! `run 1` starts at sn = 10_061.
+        let run1_start_sn = 10_061u32;
+        let run1_chunks: Vec<&[u8]> = cipher_valid[..init_valid_len].chunks(300).collect();
+        for (i, ch) in run1_chunks.iter().enumerate() {
+            let ts = 4_550 + ((i as i64) * 5_450) / (run1_chunks.len() as i64);
+            pkts.push(mk_udp(frame_no, ts, run1_start_sn + i as u32, ch));
+            frame_no += 1;
+        }
+        let bridge_sn = run1_start_sn + run1_chunks.len() as u32;
+        let future_sn = bridge_sn + 1;
+        // Skip `bridge_sn` and include `future_sn` (`run 2`) in init buffer.
+        pkts.push(mk_udp(
+            frame_no,
+            10_500,
+            future_sn,
+            &cipher_valid[init_valid_len + bridge_plain.len()..],
+        ));
+
+        let snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Kcp,
+            remote_endpoint: Some(remote),
+            rc4_state: snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145ea9438,
+            snapshot_at_ms: 6_000,
+            snapshot_at_utc: "2026-12-25T20:00:06.000Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let mut handoff =
+            align_kcp_init_buffer(&pkts, KcpEnvelope::Direct, remote, &snapshot, &schema).unwrap();
+        assert_eq!(handoff.conversation, conv);
+        assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
+        assert_eq!(handoff.init_blocks.len(), record_count);
+        assert!(handoff.remaining_segments.is_empty());
+
+        // Deliver missing `bridge_sn` via `push_live_segment`: drains both `bridge_sn` and `future_sn`.
+        let bridge_seg = parse_segments(&encode_kcp_seg(
+            conv,
+            IKCP_CMD_PUSH,
+            bridge_sn,
+            &cipher_valid[init_valid_len..init_valid_len + bridge_plain.len()],
+        ))
+        .unwrap()
+        .pop()
+        .unwrap();
+        let drained = handoff
+            .push_live_segment(bridge_seg, 10_600, frame_no + 1, gap_clock_now_ms())
+            .unwrap();
+        assert_eq!(drained.len(), 2);
+        let mut tail_plain = Vec::new();
+        for ch in drained {
+            tail_plain.extend_from_slice(&handoff.rc4_state.crypt(&ch.data));
+        }
+        assert_eq!(tail_plain, plain_valid[init_valid_len..]);
+
+        // --- Part B: `future_runs` exceeding KcpStream's 4 MiB pending cap must NEVER corrupt
+        //     `KcpStream::pending_bytes` past 4 MiB; overflow is queued in `remaining_segments`
+        //     and drained seamlessly once the bridging segment arrives!
+        let mut pkts_overflow: Vec<CapturedUdpPacket> = pkts
+            .iter()
+            .filter(|p| p.observed_at_ms <= 10_000 && p.observed_at_ms >= 4_550)
+            .cloned()
+            .collect();
+        let overflow_seg_payload = vec![0x42u8; 1024];
+        let total_future_segs = (MAX_KCP_PREBUFFER_BYTES / overflow_seg_payload.len()) + 200;
+        let mut f_no = 50_000u64;
+        for i in 0..total_future_segs {
+            pkts_overflow.push(mk_udp(
+                f_no,
+                11_000,
+                future_sn + i as u32,
+                &overflow_seg_payload,
+            ));
+            f_no += 1;
+        }
+
+        let mut handoff_ov =
+            align_kcp_init_buffer(&pkts_overflow, KcpEnvelope::Direct, remote, &snapshot, &schema)
+                .unwrap();
+        assert!(!handoff_ov.remaining_segments.is_empty());
+        assert!(handoff_ov.kcp_stream.tick(gap_clock_now_ms()).is_ok());
+
+        let bridge_seg_ov = parse_segments(&encode_kcp_seg(
+            conv,
+            IKCP_CMD_PUSH,
+            bridge_sn,
+            &cipher_valid[init_valid_len..init_valid_len + bridge_plain.len()],
+        ))
+        .unwrap()
+        .pop()
+        .unwrap();
+        let drained_ov = handoff_ov
+            .push_live_segment(bridge_seg_ov, 11_100, f_no + 1, gap_clock_now_ms())
+            .unwrap();
+        assert_eq!(drained_ov.len(), 1 + total_future_segs);
+        assert!(handoff_ov.remaining_segments.is_empty());
     }
 
     #[test]

@@ -14,8 +14,8 @@ mod tests {
         resolve_game_data_identity,
     };
     use crate::session_store::{
-        IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, normalize_windows_path,
-        prune_old_completed_sessions, scan_sessions,
+        IdentityCache, IdentityRecord, LedgerWriter, atomic_remove_dir_via_tombstone,
+        atomic_write_json, normalize_windows_path, prune_old_completed_sessions, scan_sessions,
     };
     use crate::yylogs_pack::{
         PARSED_META_FILE, PARSED_MODE, SourceReader, UploadFormatLimits, YylogsPackageBuilder,
@@ -3139,6 +3139,786 @@ mod tests {
         assert!(
             !intervals.iter().any(|iv| iv["buffNo"] == 1058032 || iv["buffNo"] == 1870156),
             "invalidated buffs must not remain active in Fight 2: {intervals:?}"
+        );
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn atomic_remove_dir_via_tombstone_and_ledger_close_file_dir_release_handles() {
+        let work = temp_test_dir("tombstone_and_ledger_close");
+        let sess_dir = work.join("2026-12-25T20-00-00Z");
+        let cap_dir = sess_dir.join("capture");
+        fs::create_dir_all(&cap_dir).unwrap();
+        fs::write(cap_dir.join("completion.json"), b"{\"completed\":true}").unwrap();
+
+        let dmg_path = cap_dir.join("damage-events.jsonl");
+        let b001_dir = cap_dir.join("battles").join("001");
+        let b002_dir = cap_dir.join("battles").join("002");
+        let b0010_dir = cap_dir.join("battles").join("0010");
+
+        let mut lw = LedgerWriter::new();
+        lw.append_json(&dmg_path, &json!({ "seq": 1 })).unwrap();
+        lw.append_json(&b001_dir.join("statistics.jsonl"), &json!({ "tick": 1 }))
+            .unwrap();
+        lw.append_json(&b001_dir.join("snapshots.jsonl"), &json!({ "snap": 1 }))
+            .unwrap();
+        lw.append_json(&b002_dir.join("statistics.jsonl"), &json!({ "tick": 2 }))
+            .unwrap();
+        lw.append_json(&b0010_dir.join("statistics.jsonl"), &json!({ "tick": 10 }))
+            .unwrap();
+
+        // On Windows, while LedgerWriter holds open file handles inside `sess_dir`,
+        // `atomic_remove_dir_via_tombstone` MUST fail at directory rename without deleting
+        // `capture/completion.json`!
+        #[cfg(windows)]
+        {
+            assert!(atomic_remove_dir_via_tombstone(&sess_dir).is_err());
+            assert!(sess_dir.exists());
+            assert!(cap_dir.join("completion.json").is_file());
+        }
+
+        // `close_dir(&b001_dir)` flushes and drops ONLY `battles/001/*` (NOT `0010` or `002`!).
+        lw.close_dir(&b001_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(b001_dir.join("statistics.jsonl")).unwrap(),
+            "{\"tick\":1}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(b001_dir.join("snapshots.jsonl")).unwrap(),
+            "{\"snap\":1}\n"
+        );
+        // `b001_dir` handles are now closed so `atomic_remove_dir_via_tombstone(&b001_dir)` succeeds!
+        atomic_remove_dir_via_tombstone(&b001_dir).unwrap();
+        assert!(!b001_dir.exists());
+        assert!(b002_dir.exists());
+        assert!(b0010_dir.exists());
+
+        // `close_file` flushes & releases a single ledger file (and is a no-op if called twice).
+        lw.close_file(&dmg_path).unwrap();
+        lw.close_file(&dmg_path).unwrap();
+        assert_eq!(fs::read_to_string(&dmg_path).unwrap(), "{\"seq\":1}\n");
+
+        // Close remaining battle dirs (`002` and `0010`) and verify full session tombstone removal.
+        lw.close_dir(&cap_dir.join("battles")).unwrap();
+        atomic_remove_dir_via_tombstone(&sess_dir).unwrap();
+        assert!(!sess_dir.exists());
+        let leftover: Vec<_> = fs::read_dir(&work)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "expected no leftover .pruning-* tombstones, found {leftover:?}"
+        );
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn preparser_historical_replay_and_activity_tracker_backfill_targets_and_handle_unknown_op() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let act_cfg = ActivityLeadInsConfig::load(&res_dir).unwrap();
+        let rule = &act_cfg.rules[0];
+
+        let work = temp_test_dir("hist_replay_and_activity_backfill");
+        let capture = work.join("capture");
+        build_synthetic_capture(&capture);
+
+        let sid = "sess-test-001";
+        let dps = "aaaa000000000001";
+        let healer = "bbbb000000000002";
+
+        // Rewrite `buff-events.jsonl` so:
+        // 1. Fight 1 (08:00:00..08:00:10, hit at 08:00:05):
+        //    - Applies shared buff 霖 (1058032, 300s) on `dps` from `healer` at 08:00:01 (ord 2)
+        //    - Removes `inst-lin-early` at 08:00:02 (ord 3) WITHOUT `targetActorHash`!
+        //      -> Step 2 historical replay MUST backfill `targetActorHash` and close 霖 BEFORE
+        //         the 08:00:05 hit (`ord 10`), yielding `externalGiven == 0.0` for `healer`!
+        //    - Applies activity buff (`rule.buff_no` / `rule.source_skill_id`, `completeFields: true`)
+        //      at 08:00:02.500Z (ord 4) and removes it at 08:00:06.500Z (ord 12) WITHOUT `targetActorHash`!
+        //      -> Step 7 MUST backfill `targetActorHash` BEFORE `activity_tracker.observe` and record 1 pair!
+        //    - Applies a 2nd activity buff (`inst-act-invalidated`) at 08:00:07.000Z (ord 13),
+        //      followed by actor-level `unknown_operation` (`targetActorHash: dps`, no `buffInstanceHash`)
+        //      at 08:00:08.000Z (ord 14), then a stale `remove_candidate` at 08:00:09.000Z (ord 15)
+        //      -> `unknown_operation` MUST invalidate the open activity so NO 2nd pair leaks!
+        // 2. Fight 2 (08:02:00..08:02:12):
+        //    - Applies activity buff (`inst-act-f2`) at 08:02:01.000Z (ord 31), followed by global
+        //      `aoi_clear` with empty-string `"targetActorHash": ""` at 08:02:02.000Z (ord 32),
+        //      followed by `remove_candidate` at 08:02:05.000Z (ord 41)
+        //      -> `.filter(|s| !s.is_empty())` MUST treat `""` as global clear and drop the open activity!
+        fs::remove_file(capture.join("buff-events.jsonl")).unwrap();
+        let mut lw = LedgerWriter::new();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:00:01.000Z",
+                "transportRecordOrdinal": 2,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": healer,
+                "buffInstanceHash": "inst-lin-early",
+                "buffNo": 1058032,
+                "level": 1,
+                "durationSeconds": 300.0,
+                "startTimestampSeconds": 100.0
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:00:02.000Z",
+                "transportRecordOrdinal": 3,
+                "kind": "remove_candidate",
+                "bag": "ac_buffs",
+                "buffInstanceHash": "inst-lin-early"
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:00:02.500Z",
+                "transportRecordOrdinal": 4,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": dps,
+                "buffInstanceHash": "inst-act-ok",
+                "buffNo": rule.buff_no,
+                "skill_id": rule.source_skill_id,
+                "completeFields": true,
+                "initial": false,
+                "durationSeconds": 4.0,
+                "startTimestampSeconds": 102.5
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:00:06.500Z",
+                "transportRecordOrdinal": 12,
+                "kind": "remove_candidate",
+                "bag": "ac_buffs",
+                "sourceActorHash": dps,
+                "buffInstanceHash": "inst-act-ok",
+                "buffNo": rule.buff_no,
+                "skill_id": rule.source_skill_id
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:00:07.000Z",
+                "transportRecordOrdinal": 13,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": dps,
+                "buffInstanceHash": "inst-act-invalidated",
+                "buffNo": rule.buff_no,
+                "skill_id": rule.source_skill_id,
+                "completeFields": true,
+                "initial": false,
+                "durationSeconds": 4.0,
+                "startTimestampSeconds": 107.0
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:00:08.000Z",
+                "transportRecordOrdinal": 14,
+                "kind": "unknown_operation",
+                "targetActorHash": dps
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:00:09.000Z",
+                "transportRecordOrdinal": 15,
+                "kind": "remove_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": dps,
+                "buffInstanceHash": "inst-act-invalidated",
+                "buffNo": rule.buff_no,
+                "skill_id": rule.source_skill_id
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:02:01.000Z",
+                "transportRecordOrdinal": 31,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": dps,
+                "buffInstanceHash": "inst-act-f2",
+                "buffNo": rule.buff_no,
+                "skill_id": rule.source_skill_id,
+                "completeFields": true,
+                "initial": false,
+                "durationSeconds": 5.0,
+                "startTimestampSeconds": 221.0
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:02:02.000Z",
+                "transportRecordOrdinal": 32,
+                "kind": "aoi_clear",
+                "targetActorHash": ""
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:02:05.000Z",
+                "transportRecordOrdinal": 41,
+                "kind": "remove_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": dps,
+                "buffInstanceHash": "inst-act-f2",
+                "buffNo": rule.buff_no,
+                "skill_id": rule.source_skill_id
+            }),
+        )
+        .unwrap();
+        lw.close().unwrap();
+
+        let reader = SourceReader::open(&capture, true, limits.clone()).unwrap();
+        let parsed_pkg = work.join("hist_activity.parsed.yylogs");
+        build_parsed_package_from_reader(
+            &reader,
+            &parsed_pkg,
+            &domain,
+            &act_cfg,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        let pidx = open_package_index(&parsed_pkg, &limits).unwrap();
+        let meta: Value = serde_json::from_slice(
+            &pidx
+                .read_member_bytes(PARSED_META_FILE, true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["historicalAttribution"]["status"], "recovered");
+
+        let f1_text = String::from_utf8(
+            pidx.read_member_bytes("parsed/fights/1.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let f1_lines: Vec<Value> = f1_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let f1_head = &f1_lines[0]["fight"];
+        assert_eq!(f1_head["finalAttribution"]["status"], "estimated");
+        let healer_attr = f1_head["finalAttribution"]["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"].as_str() == Some(healer))
+            .unwrap();
+        assert_eq!(
+            healer_attr["externalGiven"].as_f64(),
+            Some(0.0),
+            "targetless remove_candidate must close 霖 during Step 2 historical replay"
+        );
+
+        let act_states = f1_head["activityStates"].as_array().unwrap();
+        assert_eq!(act_states.len(), 1, "expected only 1 valid activity pair, got {act_states:?}");
+        assert_eq!(act_states[0]["actor"], dps);
+        assert_eq!(act_states[0]["ruleId"], rule.id);
+        assert_eq!(act_states[0]["start"], 2500);
+        assert_eq!(act_states[0]["end"], 6500);
+
+        let f2_text = String::from_utf8(
+            pidx.read_member_bytes("parsed/fights/2.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let f2_head: Value = serde_json::from_str(f2_text.lines().next().unwrap()).unwrap();
+        assert!(
+            f2_head["fight"]["activityStates"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "empty-string targetActorHash on aoi_clear must perform global invalidation"
+        );
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn create_upload_package_discards_nul_crash_tail_and_rejects_mid_file_nul_corruption() {
+        use std::io::Write;
+
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+
+        let work = temp_test_dir("nul_tail_and_mid_corrupt");
+        let cap_tail = work.join("cap_nul_tail");
+        build_synthetic_capture(&cap_tail);
+
+        // Replace truncated tail in `damage-events.jsonl` with two valid lines + NTFS crash-zeroed NUL tail.
+        let valid_lines = concat!(
+            "{\"source\":{\"sessionId\":\"sess-test-001\"},\"observedAt\":\"2026-12-23T08:00:05.000Z\",\"transportRecordOrdinal\":10,\"sourceActorHash\":\"aaaa000000000001\",\"targetActorHash\":\"cccc000000000009\",\"amount\":10000.0,\"hurt\":10000.0,\"damageFlags\":67108864,\"rawSkillId\":20201001,\"sequence\":1}\n",
+            "{\"source\":{\"sessionId\":\"sess-test-001\"},\"observedAt\":\"2026-12-23T08:02:04.000Z\",\"transportRecordOrdinal\":40,\"sourceActorHash\":\"aaaa000000000001\",\"targetActorHash\":\"cccc000000000009\",\"amount\":10000.0,\"hurt\":10000.0,\"damageFlags\":67108864,\"rawSkillId\":20201001,\"sequence\":2}\n",
+        );
+        {
+            let mut f = fs::File::create(cap_tail.join("damage-events.jsonl")).unwrap();
+            f.write_all(valid_lines.as_bytes()).unwrap();
+            f.write_all(&[0u8; 7]).unwrap();
+        }
+
+        let out_tail = work.join("nul_tail.yylogs");
+        let built =
+            create_upload_package(&cap_tail, &out_tail, true, limits.clone(), |_, _, _| {})
+                .unwrap();
+        assert_eq!(built.warnings.len(), 1);
+        assert_eq!(built.warnings[0].file, "damage-events.jsonl");
+        assert_eq!(built.warnings[0].discarded_incomplete_tail_bytes, 7);
+
+        let idx = open_package_index(&out_tail, &limits).unwrap();
+        let dmg_bytes = idx
+            .read_member_bytes("damage-events.jsonl", true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !dmg_bytes.contains(&0u8),
+            "packed .yylogs member must never contain raw NUL bytes"
+        );
+        for line in std::str::from_utf8(&dmg_bytes).unwrap().lines() {
+            if !line.trim().is_empty() {
+                serde_json::from_str::<Value>(line).unwrap();
+            }
+        }
+
+        // Mid-file NUL corruption (`\0\0{...}\n`) MUST bail with `"记录中段损坏，未生成压缩包"`.
+        let cap_mid = work.join("cap_nul_mid");
+        build_synthetic_capture(&cap_mid);
+        {
+            let mut f = fs::File::create(cap_mid.join("damage-events.jsonl")).unwrap();
+            f.write_all(b"\0\0{\"corrupt\":1}\n").unwrap();
+            f.write_all(valid_lines.as_bytes()).unwrap();
+        }
+        let out_mid = work.join("nul_mid.yylogs");
+        let err = create_upload_package(&cap_mid, &out_mid, true, limits, |_, _, _| {})
+            .expect_err("mid-file NUL corruption must abort packing");
+        assert!(
+            err.to_string().contains("记录中段损坏，未生成压缩包"),
+            "unexpected error message: {err}"
+        );
+        assert!(!out_mid.exists());
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn filtered_export_retains_initial_boss_battle_state_for_prepull_hits_and_cross_space_reset() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let act_cfg = ActivityLeadInsConfig::load(&res_dir).unwrap();
+
+        let hd_20261225 = "fd03a960ec1d04795e420cb9f11eb40c6d3bd5d673409edac2821660de43c78d";
+        let sid = "sess-cross-space-prepull";
+        let space_s1 = "dddd000000000101";
+        let space_s2 = "dddd000000000102";
+        let boss1 = "cccc000000000101";
+        let boss2 = "cccc000000000102";
+        let dps = "aaaa000000000101";
+        let healer = "bbbb000000000102";
+
+        let f1_start = "2026-12-25T14:00:00.000Z";
+        let f1_end = "2026-12-25T14:00:10.000Z";
+        let f2_start = "2026-12-25T14:02:00.000Z";
+        let f2_end = "2026-12-25T14:02:12.000Z";
+
+        let source_v49 = json!({
+            "sessionId": sid,
+            "mode": "live",
+            "gameData": { "manifestSha256": hd_20261225 }
+        });
+        let ctx_s1 = json!({
+            "spaceHash": space_s1,
+            "dungeonSid": 250,
+            "dungeonGameId": 572,
+            "preset": 10487,
+            "npcs": [{
+                "actorHash": boss1,
+                "entityClass": "Npc",
+                "npcTemplateNo": 22800004,
+                "serialId": 2,
+                "dungeonSerialId": 2
+            }]
+        });
+        let ctx_s2 = json!({
+            "spaceHash": space_s2,
+            "dungeonSid": 278,
+            "dungeonGameId": 620,
+            "preset": 10487,
+            "npcs": [{
+                "actorHash": boss2,
+                "entityClass": "Npc",
+                "npcTemplateNo": 24800015,
+                "serialId": 6,
+                "dungeonSerialId": 6
+            }]
+        });
+
+        let work = temp_test_dir("filtered_initial_boss_state");
+        let capture = work.join("capture");
+        fs::create_dir_all(capture.join("battles/001")).unwrap();
+        fs::create_dir_all(capture.join("battles/002")).unwrap();
+
+        atomic_write_json(
+            &capture.join("battles/001/battle.json"),
+            &json!({
+                "schemaVersion": 1,
+                "id": "b1-s1",
+                "status": "interrupted",
+                "source": source_v49,
+                "clock": {
+                    "startObservedAt": f1_start,
+                    "endObservedAt": f1_end,
+                    "spaceHash": space_s1,
+                    "npcNo": 120,
+                    "timingBasis": "server-boss-battle-state",
+                    "identityContext": ctx_s1
+                },
+                "statistics": {
+                    "observedAt": f1_end,
+                    "npcNo": 120,
+                    "timeCostSeconds": 10.0,
+                    "actors": [
+                        { "idHash": dps, "damage": 5000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                        { "idHash": healer, "damage": 0.0, "heal": 2000.0, "absorbDmg": 0.0, "dead": 0 }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        atomic_write_json(
+            &capture.join("battles/002/battle.json"),
+            &json!({
+                "schemaVersion": 1,
+                "id": "b2-s2",
+                "status": "completed",
+                "source": source_v49,
+                "clock": {
+                    "startObservedAt": f2_start,
+                    "endObservedAt": f2_end,
+                    "spaceHash": space_s2,
+                    "npcNo": 155,
+                    "timingBasis": "server-boss-battle-state",
+                    "identityContext": ctx_s2
+                },
+                "statistics": {
+                    "observedAt": f2_end,
+                    "npcNo": 155,
+                    "timeCostSeconds": 12.0,
+                    "actors": [
+                        { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                        { "idHash": healer, "damage": 0.0, "heal": 4000.0, "absorbDmg": 0.0, "dead": 0 }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+
+        let mut lw = LedgerWriter::new();
+        lw.append_json(
+            &capture.join("battles/index.jsonl"),
+            &json!({ "id": "b1-s1", "path": "001", "startObservedAt": f1_start }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("battles/index.jsonl"),
+            &json!({ "id": "b2-s2", "path": "002", "startObservedAt": f2_start }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("battles/001/statistics.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": f1_end,
+                "transportRecordOrdinal": 20,
+                "npcNo": 120,
+                "timeCostSeconds": 10.0,
+                "actors": [
+                    { "idHash": dps, "damage": 5000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                    { "idHash": healer, "damage": 0.0, "heal": 2000.0, "absorbDmg": 0.0, "dead": 0 }
+                ]
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("battles/002/statistics.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": f2_end,
+                "transportRecordOrdinal": 60,
+                "npcNo": 155,
+                "timeCostSeconds": 12.0,
+                "actors": [
+                    { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                    { "idHash": healer, "damage": 0.0, "heal": 4000.0, "absorbDmg": 0.0, "dead": 0 }
+                ]
+            }),
+        )
+        .unwrap();
+
+        // Space S1 entry (`initial: true`) + Fight 1 start (no explicit `active: false` before S2 transition!)
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": "2026-12-25T13:59:50.000Z",
+                "transportRecordOrdinal": 1,
+                "kind": "boss-battle-state",
+                "active": false, "initial": true, "previousActive": Value::Null, "stateChanged": false,
+                "spaceHash": space_s1,
+                "identityContext": ctx_s1
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": f1_start,
+                "transportRecordOrdinal": 2,
+                "kind": "boss-battle-state",
+                "active": true, "initial": false, "previousActive": false, "stateChanged": true,
+                "spaceHash": space_s1,
+                "identityContext": ctx_s1
+            }),
+        )
+        .unwrap();
+        // Space S2 transition (`initial: true`) carrying Boss 2 `npcs` & `preset: 10487` BEFORE pre-pull hit!
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": "2026-12-25T14:01:50.000Z",
+                "transportRecordOrdinal": 30,
+                "kind": "boss-battle-state",
+                "active": false, "initial": true, "previousActive": Value::Null, "stateChanged": false,
+                "spaceHash": space_s2,
+                "identityContext": ctx_s2
+            }),
+        )
+        .unwrap();
+        // Fight 2 start (note `identityContext.npcs` empty on delta `AoiProp`, relying on `initial: true` S2 entry!)
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": f2_start,
+                "transportRecordOrdinal": 40,
+                "kind": "boss-battle-state",
+                "active": true, "initial": false, "previousActive": false, "stateChanged": true,
+                "spaceHash": space_s2,
+                "identityContext": { "spaceHash": space_s2, "dungeonSid": 278, "dungeonGameId": 620, "preset": 10487, "npcs": [] }
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("encounter-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": f2_end,
+                "transportRecordOrdinal": 61,
+                "kind": "boss-battle-state",
+                "active": false, "initial": false, "previousActive": true, "stateChanged": true,
+                "spaceHash": space_s2
+            }),
+        )
+        .unwrap();
+
+        // Long-duration 霖 (300s) applied in S1 at 14:00:01 (must be cleared by S2 `initial: true` transition!),
+        // plus pre-pull 迷津 (21000281) applied on Boss 2 at 14:01:59.200Z (`t_start - 800ms`).
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": "2026-12-25T14:00:01.000Z",
+                "transportRecordOrdinal": 5,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": dps,
+                "sourceActorHash": healer,
+                "buffInstanceHash": "inst-s1-lin",
+                "buffNo": 1058032,
+                "level": 1,
+                "duration": 3000.0,
+                "durationSeconds": 300.0,
+                "rawStartTimestamp": 500.0,
+                "startTimestampSeconds": 1576080050.0,
+                "changes": { "start_ts": 500.0, "duration": 3000.0 }
+            }),
+        )
+        .unwrap();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": "2026-12-25T14:01:59.200Z",
+                "transportRecordOrdinal": 35,
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": boss2,
+                "sourceActorHash": healer,
+                "buffInstanceHash": "inst-s2-mijin",
+                "buffNo": 21000281,
+                "level": 1,
+                "charge_level": 1,
+                "duration": 150.0,
+                "durationSeconds": 15.0,
+                "rawStartTimestamp": 1692.0,
+                "startTimestampSeconds": 1576080169.2,
+                "changes": { "start_ts": 1692.0, "duration": 150.0 }
+            }),
+        )
+        .unwrap();
+
+        // Pre-pull opening hit on Boss 2 at `t_start - 500ms` (14:01:59.500Z, ord 36) carrying all 10,000 damage!
+        lw.append_json(
+            &capture.join("damage-events.jsonl"),
+            &json!({
+                "source": source_v49,
+                "observedAt": "2026-12-25T14:01:59.500Z",
+                "transportRecordOrdinal": 36,
+                "sourceActorHash": dps,
+                "targetActorHash": boss2,
+                "amount": 10000.0,
+                "hurt": 10000.0,
+                "damageFlags": 0,
+                "rawSkillId": 20101001,
+                "rawCalcpointId": 2037101,
+                "sequence": 1
+            }),
+        )
+        .unwrap();
+        lw.close().unwrap();
+
+        // Export ONLY Fight 2 ("002") into a filtered `.yylogs` archive.
+        let reader = SourceReader::open(&capture, true, limits.clone()).unwrap();
+        let filtered_pkg = work.join("only_s2.yylogs");
+        let filt = export_filtered_reader_to_package(
+            &reader,
+            &filtered_pkg,
+            &domain,
+            Some(&["002".to_string()]),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(filt.selected_fights, 1);
+
+        let fidx = open_package_index(&filtered_pkg, &limits).unwrap();
+        let enc_text = String::from_utf8(
+            fidx.read_member_bytes("encounter-events.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let enc_rows: Vec<Value> = enc_text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert!(
+            enc_rows.iter().any(|r| {
+                r["kind"] == "boss-battle-state"
+                    && r["initial"] == true
+                    && r["spaceHash"] == space_s2
+            }),
+            "filtered export must retain initial:true boss-battle-state rows, got {enc_rows:?}"
+        );
+
+        // Preparse the filtered `.yylogs`: historical replay must see S2's `initial: true` row so:
+        // 1. S1's unclosed 300s 霖 (`1058032`) is wiped on the S1 -> S2 space transition;
+        // 2. Boss 2 (`boss2`) and `preset: 10487` are registered BEFORE the pre-pull opening hit at -500ms,
+        //    so `observedDamage == 10000.0` and `迷津` (`21000281`) credits `healer` cleanly!
+        let filt_reader = SourceReader::open(&filtered_pkg, false, limits.clone()).unwrap();
+        let parsed_pkg = work.join("only_s2.parsed.yylogs");
+        build_parsed_package_from_reader(
+            &filt_reader,
+            &parsed_pkg,
+            &domain,
+            &act_cfg,
+            None,
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        let pidx = open_package_index(&parsed_pkg, &limits).unwrap();
+        let fight_text = String::from_utf8(
+            pidx.read_member_bytes("parsed/fights/1.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let head: Value = serde_json::from_str(fight_text.lines().next().unwrap()).unwrap();
+        let final_attr = &head["fight"]["finalAttribution"];
+        assert_eq!(final_attr["status"], "estimated");
+        let dps_row = final_attr["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"].as_str() == Some(dps))
+            .unwrap();
+        assert_eq!(
+            dps_row["observedDamage"].as_f64(),
+            Some(10000.0),
+            "pre-pull opening hit on Boss 2 must be retained via initial:true identityContext, got {dps_row:?}"
+        );
+        let healer_row = final_attr["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"].as_str() == Some(healer))
+            .unwrap();
+        assert!(healer_row["externalGiven"].as_f64().unwrap() > 0.0);
+        let transfers = final_attr["transfers"].as_array().unwrap();
+        assert!(
+            transfers.iter().all(|t| t["ruleId"] != 1058032 && t["ruleId"] != "1058032"),
+            "S1 霖 (1058032) must be cleared by S2 initial:true space reset, got {transfers:?}"
         );
 
         let _ = fs::remove_dir_all(&work);

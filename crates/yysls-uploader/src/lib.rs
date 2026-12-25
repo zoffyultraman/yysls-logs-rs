@@ -14,7 +14,7 @@ mod tests {
     use crate::npcap_setup::parse_npcap_installer_url;
     use crate::self_updater::{
         RUST_UPDATE_DOMAIN, RustUpdateEnvelope, apply_verified_binary_swap, is_newer_version,
-        is_safe_update_artifact_path, verify_rust_update_envelope,
+        is_safe_update_artifact_path, parse_semver, verify_rust_update_envelope,
     };
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -295,5 +295,175 @@ mod tests {
             percent_encode_uri_component("id/1&x=2#3"),
             "id%2F1%26x%3D2%233"
         );
+    }
+
+    #[test]
+    fn self_updater_semver_supports_v_prefix_build_metadata_and_prerelease_precedence() {
+        assert_eq!(parse_semver("1.1.2"), Some((1, 1, 2)));
+        assert_eq!(parse_semver("v1.2.0"), Some((1, 2, 0)));
+        assert_eq!(parse_semver("V1.2.0"), Some((1, 2, 0)));
+        assert_eq!(parse_semver("1.2.0+20261226"), Some((1, 2, 0)));
+        assert_eq!(parse_semver("1.2.0+2026-12-26.sha.abc"), Some((1, 2, 0)));
+        assert_eq!(parse_semver("v1.1.2-rc.1+build.7"), Some((1, 1, 2)));
+
+        for bad in [
+            "",
+            "v",
+            "vv1.2.0",
+            "1.2",
+            "1.2.3.4",
+            "+1.2.3",
+            "1.+2.3",
+            "1.2.3-",
+            "1.2.3+",
+            "1.2.3-alpha..1",
+            "1.2.3+build..1",
+        ] {
+            assert_eq!(parse_semver(bad), None, "expected None for {bad:?}");
+            assert!(is_newer_version(bad, "1.2.3").is_err());
+            assert!(is_newer_version("1.2.3", bad).is_err());
+        }
+
+        // Pre-release < stable for identical (major, minor, patch)
+        assert!(is_newer_version("1.1.2-rc.1", "1.1.2").unwrap());
+        assert!(is_newer_version("0.1.0-alpha.0", "v0.1.0").unwrap());
+        assert!(!is_newer_version("1.2.0", "1.2.0-alpha.1").unwrap());
+
+        // Higher core version beats lower core even when candidate is pre-release
+        assert!(is_newer_version("1.1.2", "1.2.0-alpha.1").unwrap());
+        assert!(!is_newer_version("1.2.0-alpha.1", "1.1.2").unwrap());
+
+        // Pre-release identifier precedence (SemVer 2.0 §11.4)
+        assert!(is_newer_version("1.2.0-alpha.1", "1.2.0-alpha.2").unwrap());
+        assert!(!is_newer_version("1.2.0-alpha.2", "1.2.0-alpha.1").unwrap());
+        assert!(is_newer_version("1.2.0-alpha.2", "1.2.0-alpha.10").unwrap());
+        assert!(is_newer_version("1.2.0-alpha", "1.2.0-alpha.1").unwrap());
+        assert!(is_newer_version("1.2.0-alpha.1", "1.2.0-alpha.beta").unwrap());
+        assert!(is_newer_version("1.2.0-beta.11", "1.2.0-rc.1").unwrap());
+
+        // Build metadata does not affect version precedence
+        assert!(!is_newer_version("1.2.0+20261225", "v1.2.0+20261226").unwrap());
+
+        // verify_rust_update_envelope accepts v-prefix / +build / -prerelease manifests
+        let signing = SigningKey::from_bytes(&[19u8; 32]);
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend_from_slice(&signing.verifying_key().to_bytes());
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            BASE64_STD.encode(&spki)
+        );
+        for valid_ver in ["v1.2.0", "1.2.0+20261226", "1.2.0-rc.1+build.5"] {
+            let payload = json!({
+                "schemaVersion": 1,
+                "version": valid_ver,
+                "publishedAt": "2026-12-26T00:00:00Z",
+                "title": "SemVer Envelope Test",
+                "notes": [],
+                "artifacts": []
+            })
+            .to_string();
+            let sig = signing.sign(format!("{RUST_UPDATE_DOMAIN}\n{payload}").as_bytes());
+            let env = RustUpdateEnvelope {
+                schema_version: 1,
+                domain: RUST_UPDATE_DOMAIN.to_string(),
+                payload,
+                signature: BASE64_STD.encode(sig.to_bytes()),
+            };
+            let man = verify_rust_update_envelope(&env, &pem).unwrap();
+            assert_eq!(man.version, valid_ver);
+        }
+    }
+
+    #[test]
+    fn cache_cleanup_ignores_pruning_tombstones_and_preserves_locked_session_atomically() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("yysls_clean_tomb_{nanos}"));
+        let data = tmp.join("data");
+        let root = data.join("sessions");
+        fs::create_dir_all(&root).unwrap();
+
+        let settings = UploaderSettings {
+            schema_version: 1,
+            local_preparse: true,
+            upload_preparse: true,
+            auto_clean_packages: true,
+            auto_clean_sessions: true,
+        };
+
+        // 1. `.pruning-*` tombstone directories are ignored by cache_cleanup
+        let tomb_dir = root.join(".pruning-sess_old");
+        let tomb_cap = tomb_dir.join("capture");
+        fs::create_dir_all(&tomb_cap).unwrap();
+        fs::write(tomb_cap.join("completion.json"), b"{\"status\":\"ok\"}").unwrap();
+        let pkg_tomb = tmp.join("tomb.yylogs");
+        fs::write(&pkg_tomb, b"pkg-tomb").unwrap();
+        record_package_lineage(&data, &pkg_tomb, "s_tomb", &tomb_dir, &tomb_cap, true);
+        assert!(lookup_package_lineage(&data, &pkg_tomb).is_some());
+
+        let out_tomb =
+            cleanup_after_completed_upload(&pkg_tomb, false, &data, &[root.clone()], &settings);
+        assert!(out_tomb.package_deleted);
+        assert!(!out_tomb.session_deleted);
+        assert!(tomb_dir.is_dir());
+
+        // 2. Windows locked-handle test: open file inside capture/ aborts tombstone rename
+        //    BEFORE capture/completion.json or any sibling file is deleted!
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let sdir = root.join("sess_locked");
+            let cap = sdir.join("capture");
+            fs::create_dir_all(&cap).unwrap();
+            let comp_path = cap.join("completion.json");
+            let locked_path = cap.join("z-damage-events.jsonl");
+            fs::write(&comp_path, b"{\"status\":\"ok\"}").unwrap();
+            fs::write(&locked_path, b"{\"damage\":1}\n").unwrap();
+
+            // Hold an open handle without FILE_SHARE_DELETE (FILE_SHARE_READ | FILE_SHARE_WRITE = 3)
+            let locked_handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 2)
+                .open(&locked_path)
+                .unwrap();
+
+            let pkg_locked = tmp.join("locked.yylogs");
+            fs::write(&pkg_locked, b"pkg-locked").unwrap();
+            record_package_lineage(&data, &pkg_locked, "s_locked", &sdir, &cap, true);
+
+            let out_locked = cleanup_after_completed_upload(
+                &pkg_locked,
+                false,
+                &data,
+                &[root.clone()],
+                &settings,
+            );
+            assert!(out_locked.package_deleted);
+            assert!(!out_locked.session_deleted);
+            assert!(sdir.is_dir(), "locked session dir must remain intact");
+            assert!(
+                comp_path.is_file(),
+                "completion.json must NOT be deleted when sibling file handle is open"
+            );
+
+            drop(locked_handle);
+
+            // Once handle is closed, retry cleanup removes session cleanly via tombstone
+            let pkg_retry = tmp.join("retry.yylogs");
+            fs::write(&pkg_retry, b"pkg-retry").unwrap();
+            record_package_lineage(&data, &pkg_retry, "s_locked", &sdir, &cap, true);
+            let out_retry =
+                cleanup_after_completed_upload(&pkg_retry, false, &data, &[root], &settings);
+            assert!(out_retry.package_deleted);
+            assert!(out_retry.session_deleted);
+            assert!(!sdir.exists());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

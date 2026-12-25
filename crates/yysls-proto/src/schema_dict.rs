@@ -44,7 +44,7 @@ pub const REQUIRED_CORE_SCHEMA_KEYS: &[&str] = &[
     "HP_MAX",
     "FINAL_EFFECTIVE_CRI_PROB",
     "FINAL_EFFECTIVE_BASH_PROB",
-    // Non-attribute property path keys decoded by `streams.rs` (36 keys)
+    // Non-attribute property path keys decoded by `streams.rs` (37 keys)
     "salt",
     "attr",
     "dynamic_attr",
@@ -63,6 +63,7 @@ pub const REQUIRED_CORE_SCHEMA_KEYS: &[&str] = &[
     "duration",
     "start_ts",
     "fromid",
+    "skill_id",
     "dungeon",
     "dungeon_sid",
     "dungeon_game_id",

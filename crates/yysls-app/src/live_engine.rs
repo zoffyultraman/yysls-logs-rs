@@ -108,6 +108,7 @@ pub struct ActiveBuffCard {
     pub title: String,
     pub detail: String,
     pub remaining_secs: f32,
+    pub remaining_known: bool,
     pub duration_secs: f32,
     pub stacks: Option<u32>,
     pub accent_rgb: u32,
@@ -126,6 +127,7 @@ pub struct BuffUiSnapshot {
     pub cards: Vec<ActiveBuffCard>,
     pub selection: Vec<MonitorTargetItem>,
     pub active_self_actor: Option<ActorId>,
+    pub pinned_self_actor: Option<ActorId>,
     pub identity_candidates: Vec<IdentityCandidate>,
     pub identity_conflict: bool,
 }
@@ -185,7 +187,7 @@ struct TrackedBuffInstance {
     duration_secs: f64,
     raw_start_ts: Option<f64>,
     raw_duration: Option<f64>,
-    expires_ms: i64,
+    expires_ms: Option<i64>,
     resource_change_success: Option<bool>,
 }
 
@@ -308,6 +310,7 @@ pub struct LiveOverlayEngine {
     current_clock: Option<EncounterClock>,
     current_context: Option<EncounterIdentityContext>,
     battle_active: bool,
+    dungeon_completed: bool,
     last_boss_battle_end: Option<(ActorId, i64)>,
     battle_counter: u64,
     active_battle_ledger: Option<ActiveBattleLedger>,
@@ -335,6 +338,7 @@ pub struct LiveOverlayEngine {
     // Buff monitor
     monitor_selection: Vec<MonitorTargetItem>,
     live_buffs: FxHashMap<(ActorId, String, String), TrackedBuffInstance>,
+    monitor_snapshot_priors: FxHashMap<(ActorId, String, String), (i64, TrackedBuffInstance)>,
     cooldown_estimates: FxHashMap<(ActorId, u32), CooldownEstimateState>,
     seen_cooldown_triggers: FxHashMap<(ActorId, u32), (f64, i64)>,
     self_actor_candidates: Vec<ActorId>,
@@ -385,6 +389,7 @@ impl LiveOverlayEngine {
             current_clock: None,
             current_context: None,
             battle_active: false,
+            dungeon_completed: false,
             last_boss_battle_end: None,
             battle_counter: 0,
             active_battle_ledger: None,
@@ -406,6 +411,7 @@ impl LiveOverlayEngine {
             last_stat_npc_no: None,
             monitor_selection,
             live_buffs: FxHashMap::default(),
+            monitor_snapshot_priors: FxHashMap::default(),
             cooldown_estimates: FxHashMap::default(),
             seen_cooldown_triggers: FxHashMap::default(),
             self_actor_candidates: Vec::new(),
@@ -470,7 +476,10 @@ impl LiveOverlayEngine {
             .and_then(|q| q.remaining_weak_secs(now_ms))
             .is_some();
         boss_qi_active
-            || self.live_buffs.values().any(|b| b.expires_ms > now_ms)
+            || self
+                .live_buffs
+                .values()
+                .any(|b| b.expires_ms.is_some_and(|exp| exp > now_ms))
             || self.cooldown_estimates.values().any(|e| e.expires_ms > now_ms)
     }
 
@@ -638,6 +647,16 @@ impl LiveOverlayEngine {
         );
     }
 
+    fn active_self_actor(&self) -> Option<ActorId> {
+        self.pinned_self_actor.or_else(|| {
+            (self.self_actor_candidates.len() == 1).then(|| self.self_actor_candidates[0])
+        })
+    }
+
+    pub fn set_pinned_self_actor(&mut self, actor: Option<ActorId>) {
+        self.pinned_self_actor = actor;
+    }
+
     pub fn pin_self_actor(&mut self, actor: ActorId) {
         self.pinned_self_actor = Some(actor);
     }
@@ -727,10 +746,15 @@ impl LiveOverlayEngine {
                         bl.transport_gaps = bl.transport_gaps.saturating_add(1);
                     }
                 }
+                self.dungeon_completed = false;
                 self.boss_qi.clear();
                 self.live_buffs.clear();
+                self.monitor_snapshot_priors.clear();
                 self.cooldown_estimates.clear();
                 self.seen_cooldown_triggers.clear();
+                self.actor_hp.clear();
+                self.dynamic_npcs.clear();
+                self.actor_dmg_received.clear();
                 self.actor_mechanic_flags.clear();
                 self.last_persisted_qi.clear();
                 self.actor_qi_peak.clear();
@@ -747,11 +771,16 @@ impl LiveOverlayEngine {
                 self.capture_live = false;
                 self.archive_current_fight_snapshot(Utc::now().timestamp_millis());
                 self.finalize_active_battle_ledger();
+                self.clear_last_finalized_battle();
                 if let Some(ref cache) = self.identity_cache {
                     let _ = cache.publish();
                 }
                 let _ = self.ledger.close();
                 self.write_session_completion("stopped", Some(&reason));
+                self.dungeon_completed = false;
+                self.monitor_snapshot_priors.clear();
+                self.self_actor_candidates.clear();
+                self.pinned_self_actor = None;
             }
             CaptureServiceEvent::Diagnostic { .. } => {}
         }
@@ -760,6 +789,7 @@ impl LiveOverlayEngine {
     fn start_new_session(&mut self, meta: LiveSessionMetadata) {
         self.archive_current_fight_snapshot(Utc::now().timestamp_millis());
         self.finalize_active_battle_ledger();
+        self.clear_last_finalized_battle();
         if let Some(ref cache) = self.identity_cache {
             let _ = cache.publish();
         }
@@ -789,6 +819,7 @@ impl LiveOverlayEngine {
         );
         self.rdps.set_initial_schema_preset(Some(meta.schema_preset));
         self.live_buffs.clear();
+        self.monitor_snapshot_priors.clear();
         self.cooldown_estimates.clear();
         self.seen_cooldown_triggers.clear();
         self.actor_school_totals.clear();
@@ -803,10 +834,12 @@ impl LiveOverlayEngine {
         self.actor_qi_peak.clear();
         self.current_context = None;
         self.battle_active = false;
+        self.dungeon_completed = false;
         self.last_boss_battle_end = None;
         self.last_finalized_battle = None;
         self.current_fight_has_xueji = false;
         self.self_actor_candidates.clear();
+        self.pinned_self_actor = None;
 
         // Initialize versioned IdentityCache and recover cached nicknames
         let mut cache = IdentityCache::new(
@@ -1017,6 +1050,8 @@ impl LiveOverlayEngine {
         // `live_buffs` must all be driven here so same-`AoiProp` clears/snapshots never resurrect
         // pre-invalidation buffs.
         let mut saw_monitor_buff = false;
+        self.monitor_snapshot_priors
+            .retain(|_, (st_ms, _)| *st_ms == obs_ms);
         for mev in &out.monitor_events {
             match mev {
                 MonitorControlEvent::Identity {
@@ -1032,6 +1067,7 @@ impl LiveOverlayEngine {
                     reason,
                 } => {
                     let target_actor = *target_actor_hash;
+                    let is_bag_snapshot = reason == "bag_snapshot";
                     self.rdps.observe_monitor_invalidate_with_reason(
                         target_actor,
                         bag.as_deref(),
@@ -1060,11 +1096,46 @@ impl LiveOverlayEngine {
                         self.cooldown_estimates.clear();
                         self.seen_cooldown_triggers.clear();
                     }
+                    if !is_bag_snapshot {
+                        match (target_actor, bag.as_deref()) {
+                            (Some(a), Some(bag_name)) => {
+                                self.monitor_snapshot_priors
+                                    .retain(|(actor, existing_bag, _), _| {
+                                        *actor != a || existing_bag != bag_name
+                                    });
+                            }
+                            (Some(a), None) => {
+                                self.monitor_snapshot_priors
+                                    .retain(|(actor, _, _), _| *actor != a);
+                            }
+                            (None, Some(bag_name)) => {
+                                self.monitor_snapshot_priors
+                                    .retain(|(_, existing_bag, _), _| existing_bag != bag_name);
+                            }
+                            (None, None) => {
+                                self.monitor_snapshot_priors.clear();
+                            }
+                        }
+                    }
                     match (target_actor, bag.as_deref()) {
                         (Some(a), Some(bag_name)) => {
-                            self.live_buffs.retain(|(actor, existing_bag, _), _| {
-                                *actor != a || existing_bag != bag_name
-                            });
+                            let keys: Vec<(ActorId, String, String)> = self
+                                .live_buffs
+                                .keys()
+                                .filter(|(actor, existing_bag, _)| {
+                                    *actor == a && existing_bag == bag_name
+                                })
+                                .cloned()
+                                .collect();
+                            for k in keys {
+                                if let Some(lb) = self.live_buffs.remove(&k) {
+                                    if is_bag_snapshot {
+                                        self.monitor_snapshot_priors
+                                            .entry(k)
+                                            .or_insert((obs_ms, lb));
+                                    }
+                                }
+                            }
                             if let Some(flags) = self.actor_mechanic_flags.get_mut(&a) {
                                 flags.retain(|(_, b)| b != bag_name);
                                 if flags.is_empty() {
@@ -1073,7 +1144,21 @@ impl LiveOverlayEngine {
                             }
                         }
                         (Some(a), None) => {
-                            self.live_buffs.retain(|(actor, _, _), _| *actor != a);
+                            let keys: Vec<(ActorId, String, String)> = self
+                                .live_buffs
+                                .keys()
+                                .filter(|(actor, _, _)| *actor == a)
+                                .cloned()
+                                .collect();
+                            for k in keys {
+                                if let Some(lb) = self.live_buffs.remove(&k) {
+                                    if is_bag_snapshot {
+                                        self.monitor_snapshot_priors
+                                            .entry(k)
+                                            .or_insert((obs_ms, lb));
+                                    }
+                                }
+                            }
                             self.actor_mechanic_flags.remove(&a);
                             if reason == "observed_aoi_leave"
                                 || reason.starts_with("observed_aoi_")
@@ -1088,15 +1173,34 @@ impl LiveOverlayEngine {
                             }
                         }
                         (None, Some(bag_name)) => {
-                            self.live_buffs
-                                .retain(|(_, existing_bag, _), _| existing_bag != bag_name);
+                            let keys: Vec<(ActorId, String, String)> = self
+                                .live_buffs
+                                .keys()
+                                .filter(|(_, existing_bag, _)| existing_bag == bag_name)
+                                .cloned()
+                                .collect();
+                            for k in keys {
+                                if let Some(lb) = self.live_buffs.remove(&k) {
+                                    if is_bag_snapshot {
+                                        self.monitor_snapshot_priors
+                                            .entry(k)
+                                            .or_insert((obs_ms, lb));
+                                    }
+                                }
+                            }
                             self.actor_mechanic_flags.retain(|_, flags| {
                                 flags.retain(|(_, b)| b != bag_name);
                                 !flags.is_empty()
                             });
                         }
                         (None, None) => {
-                            self.live_buffs.clear();
+                            for (k, lb) in self.live_buffs.drain() {
+                                if is_bag_snapshot {
+                                    self.monitor_snapshot_priors
+                                        .entry(k)
+                                        .or_insert((obs_ms, lb));
+                                }
+                            }
                             self.actor_mechanic_flags.clear();
                         }
                     }
@@ -1134,6 +1238,7 @@ impl LiveOverlayEngine {
                             "targetClass": b.target_class,
                             "buffInstanceHash": b.buff_instance_hash,
                             "buffNo": b.buff_no,
+                            "skill_id": b.skill_id,
                             "level": b.level,
                             "charge_level": b.charge_level,
                             "sourceActorHash": b.source_actor_hash,
@@ -1143,6 +1248,7 @@ impl LiveOverlayEngine {
                             "startTimestampSeconds": b.start_timestamp_seconds,
                             "changes": changes,
                             "initial": b.initial,
+                            "completeFields": b.complete_fields,
                             "sourceChanged": b.source_changed,
                             "resourceChangeSuccess": b.resource_change_success,
                         }),
@@ -1165,9 +1271,12 @@ impl LiveOverlayEngine {
                         // Freeze & archive any open fight against the OLD space context
                         // BEFORE overwriting `self.current_context` with the new space!
                         self.freeze_open_fight(obs_ms, obs_iso, false);
+                        self.rdps.clear_active_encounter();
+                        self.last_rdps_snapshot = None;
                         self.current_clock = None;
-                        self.last_finalized_battle = None;
+                        self.clear_last_finalized_battle();
                         self.last_stat_npc_no = None;
+                        self.dungeon_completed = false;
                         self.boss_qi.clear();
                         self.last_persisted_qi.clear();
                         self.actor_qi_peak.clear();
@@ -1193,6 +1302,47 @@ impl LiveOverlayEngine {
                         self.actor_dmg_received.clear();
                     }
                     self.update_current_context(ctx.clone());
+                    if !space_changed {
+                        if let Some(bl) = self.active_battle_ledger.as_mut() {
+                            if bl.space_hash == ctx.space_hash {
+                                bl.identity_ctx = self.current_context.clone();
+                            } else if ctx.space_hash == ActorId(0) {
+                                if let Some(ref mut id_ctx) = bl.identity_ctx {
+                                    if id_ctx.npcs.is_empty() && !ctx.npcs.is_empty() {
+                                        id_ctx.npcs = ctx.npcs.clone();
+                                    }
+                                } else {
+                                    let mut merged = ctx.clone();
+                                    merged.space_hash = bl.space_hash;
+                                    bl.identity_ctx = Some(merged);
+                                }
+                            }
+                        }
+                    }
+                    if ctx.space_hash != ActorId(0) {
+                        if let Some(ref dir) = cap_dir {
+                            let mut ev_json = json!({
+                                "source": src_json,
+                                "observedAt": obs_iso,
+                                "transportRecordOrdinal": ordinal,
+                                "kind": "encounter-identity",
+                                "spaceHash": ctx.space_hash,
+                                "dungeonSid": ctx.dungeon_sid,
+                                "dungeonGameId": ctx.dungeon_game_id,
+                                "npcs": ctx.npcs,
+                                "preset": ctx.preset,
+                                "nameSource": Value::Null,
+                            });
+                            if let Some(ref proof) = ctx.decoder_proof {
+                                if let Some(obj) = ev_json.as_object_mut() {
+                                    obj.insert("decoderProof".to_string(), json!(proof));
+                                }
+                            }
+                            let _ = self
+                                .ledger
+                                .append_json(&dir.join("encounter-events.jsonl"), &ev_json);
+                        }
+                    }
                 }
                 EncounterEvent::BossBattleState {
                     active,
@@ -1258,8 +1408,9 @@ impl LiveOverlayEngine {
                                 self.finalize_active_battle_ledger();
                                 self.update_current_context(context.clone());
                                 self.battle_active = true;
+                                self.dungeon_completed = false;
                                 self.last_boss_battle_end = None;
-                                self.last_finalized_battle = None;
+                                self.clear_last_finalized_battle();
                                 let cur_npc = self
                                     .combat
                                     .current
@@ -1284,8 +1435,9 @@ impl LiveOverlayEngine {
                                 self.finalize_active_battle_ledger();
                                 self.update_current_context(context.clone());
                                 self.battle_active = true;
+                                self.dungeon_completed = false;
                                 self.last_boss_battle_end = None;
-                                self.last_finalized_battle = None;
+                                self.clear_last_finalized_battle();
                                 self.actor_school_totals.clear();
                                 self.actor_heal_school_totals.clear();
                                 self.actor_dmg_received.clear();
@@ -1352,25 +1504,40 @@ impl LiveOverlayEngine {
                     } else if (!*active && !*initial) || *initial || space_changed {
                         self.rdps.observe_encounter(ev, obs_iso, obs_ms);
                         let was_battle_active = self.battle_active;
-                        // Fight ended (`!active && !initial`) OR we transitioned into a new map/space
-                        // (e.g., entering Boss 2's map sends `active=false, initial=true, space=S2`).
-                        // Freeze & archive Boss 1 BEFORE switching `current_context` to the new map!
+                        // On same-space BossBattleState(false), refresh current_context &
+                        // active_battle_ledger.identity_ctx BEFORE freeze_open_fight writes battle.json!
+                        // On map transition (initial || space_changed), freeze Boss 1 BEFORE switching context!
+                        if !*active && !*initial && !space_changed {
+                            self.update_current_context(context.clone());
+                            if let Some(bl) = self.active_battle_ledger.as_mut() {
+                                if bl.space_hash == ActorId(0) && *space_hash != ActorId(0) {
+                                    bl.space_hash = *space_hash;
+                                }
+                                if *space_hash == ActorId(0) || bl.space_hash == *space_hash {
+                                    bl.identity_ctx = self.current_context.clone();
+                                }
+                            }
+                        }
                         self.freeze_open_fight(obs_ms, obs_iso, !*initial);
                         self.update_current_context(context.clone());
                         self.battle_active = *active;
+                        if *active {
+                            self.dungeon_completed = false;
+                        }
                         if !*active || *initial || space_changed {
                             self.actor_dmg_received.clear();
+                            self.boss_qi.clear();
+                            self.last_persisted_qi.clear();
+                            self.actor_qi_peak.clear();
                         }
                         if *initial || space_changed {
                             // Detach previous space's clock & ledger so stale Boss 1 heartbeats on
                             // Boss 2's map never mutate Boss 1's battle or Boss 2's HP bar label!
+                            self.dungeon_completed = false;
                             self.current_clock = None;
-                            self.last_finalized_battle = None;
+                            self.clear_last_finalized_battle();
                             self.last_boss_battle_end = None;
                             self.last_stat_npc_no = None;
-                            self.boss_qi.clear();
-                            self.last_persisted_qi.clear();
-                            self.actor_qi_peak.clear();
                             for st in self.actor_hp.values_mut() {
                                 st.clear_shield();
                             }
@@ -1400,6 +1567,16 @@ impl LiveOverlayEngine {
                         self.rdps.observe_encounter(ev, obs_iso, obs_ms);
                         self.update_current_context(context.clone());
                         self.battle_active = *active;
+                        if *active {
+                            self.dungeon_completed = false;
+                        }
+                        if !space_changed {
+                            if let Some(bl) = self.active_battle_ledger.as_mut() {
+                                if bl.space_hash == *space_hash {
+                                    bl.identity_ctx = self.current_context.clone();
+                                }
+                            }
+                        }
                     }
                     if let Some(ref dir) = cap_dir {
                         let _ = self.ledger.append_json(
@@ -1425,6 +1602,11 @@ impl LiveOverlayEngine {
                 } => {
                     self.rdps.observe_encounter(ev, obs_iso, obs_ms);
                     self.freeze_open_fight(obs_ms, obs_iso, true);
+                    self.update_current_context(context.clone());
+                    self.battle_active = false;
+                    self.dungeon_completed = true;
+                    self.boss_qi.clear();
+                    self.actor_dmg_received.clear();
                     if let Some(ref dir) = cap_dir {
                         let ev_json = json!({
                             "source": src_json,
@@ -1637,12 +1819,22 @@ impl LiveOverlayEngine {
                                 && !self.battle_active
                                 && !supplies_missing_tc
                                 && yysls_domain::is_stale_carryover(&c.actors, &live.actors);
-                            let stale = stale_carryover
-                                || (!reset
-                                    && ended
-                                    && !self.battle_active
-                                    && (diff_space || (past_grace && !supplies_missing_tc)));
-                            (reset, stale)
+                            if stale_carryover {
+                                (false, true)
+                            } else if !reset
+                                && ended
+                                && !self.battle_active
+                                && !supplies_missing_tc
+                                && (diff_space || past_grace)
+                            {
+                                if total_dmg.is_finite() && total_dmg > 0.0 {
+                                    (true, false)
+                                } else {
+                                    (false, true)
+                                }
+                            } else {
+                                (reset, false)
+                            }
                         }
                         None => {
                             let stale = live.time_cost_seconds <= 0.0
@@ -1660,8 +1852,9 @@ impl LiveOverlayEngine {
                     if will_reset {
                         // Archive the completed/wiped pull BEFORE `combat.ingest` resets it!
                         self.archive_current_fight_snapshot(obs_ms);
+                        self.combat.archive();
                         self.finalize_active_battle_ledger();
-                        self.last_finalized_battle = None;
+                        self.clear_last_finalized_battle();
                         self.actor_school_totals.clear();
                         self.actor_heal_school_totals.clear();
                         self.actor_dmg_received.clear();
@@ -1909,20 +2102,39 @@ impl LiveOverlayEngine {
                             }
                         }
                     }
-                } else if let Some(target) = b.target_actor_hash {
-                    let inst_key = if inst.is_empty() {
-                        no.to_string()
-                    } else {
-                        inst.to_string()
-                    };
-                    let stacks = match b.charge_level {
-                        Some(v) if v >= 0 => v.min(u32::MAX as i64) as u32,
-                        _ => 0,
-                    };
-                    self.boss_qi
-                        .entry(target)
-                        .or_default()
-                        .observe_extension_buff_instance_at(&inst_key, no, stacks, obs_ms);
+                } else if matches!(
+                    b.kind.as_str(),
+                    "apply_candidate" | "snapshot" | "update" | "field_patch"
+                ) {
+                    if let Some(target) = b.target_actor_hash {
+                        let inst_key = if inst.is_empty() {
+                            no.to_string()
+                        } else {
+                            inst.to_string()
+                        };
+                        match b.charge_level {
+                            Some(0) => {
+                                if let Some(q) = self.boss_qi.get_mut(&target) {
+                                    q.remove_extension_buff_instance(&inst_key);
+                                }
+                            }
+                            Some(v) if v > 0 => {
+                                let stacks = v.min(u32::MAX as i64) as u32;
+                                self.boss_qi
+                                    .entry(target)
+                                    .or_default()
+                                    .observe_extension_buff_instance_at(
+                                        &inst_key, no, stacks, obs_ms,
+                                    );
+                            }
+                            _ => {
+                                self.boss_qi
+                                    .entry(target)
+                                    .or_default()
+                                    .observe_extension_buff_instance_at(&inst_key, no, 0, obs_ms);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1941,8 +2153,12 @@ impl LiveOverlayEngine {
         let bag = b.bag.as_deref().unwrap_or("").to_string();
         let key = (target, bag.clone(), inst.clone());
 
+        self.monitor_snapshot_priors
+            .retain(|_, (st_ms, _)| *st_ms == obs_ms);
+
         if b.kind == "remove_candidate" || b.kind.contains("clear") {
             self.live_buffs.remove(&key);
+            self.monitor_snapshot_priors.remove(&key);
             if let Some(no) = b.buff_no {
                 for rule in &self.overlay_buffs.cooldown_estimates {
                     if no == rule.id || rule.parent_buff_ids.contains(&no) {
@@ -1955,8 +2171,19 @@ impl LiveOverlayEngine {
 
         let Some(buff_no) = b.buff_no else { return };
 
+        let unchanged_trigger_prior = self
+            .monitor_snapshot_priors
+            .get(&key)
+            .is_some_and(|(st_ms, lb)| {
+                *st_ms == obs_ms
+                    && lb.expires_ms.is_none_or(|exp| exp > obs_ms)
+                    && lb.buff_no == buff_no
+                    && lb.raw_start_ts == b.raw_start_timestamp
+                    && lb.raw_duration == b.duration
+            });
+
         // Check cooldown estimate triggers (e.g., 四时无常调息 10208233 -> 30s)
-        if matches!(bag.as_str(), "ac_buffs" | "oc_buffs") {
+        if matches!(bag.as_str(), "ac_buffs" | "oc_buffs") && !unchanged_trigger_prior {
             let is_trigger_event = b.kind == "apply_candidate"
                 || (b.kind == "update" && b.start_ts_changed == Some(true));
             for rule in &self.overlay_buffs.cooldown_estimates {
@@ -2005,39 +2232,73 @@ impl LiveOverlayEngine {
             return;
         }
         let is_current_hd = self.is_current_hd();
-        let mut prior = self.live_buffs.get(&key).cloned();
+        let (mut prior, mut restored_from_snapshot) =
+            if let Some(existing) = self.live_buffs.get(&key).cloned() {
+                (Some(existing), false)
+            } else {
+                let restored = self
+                    .monitor_snapshot_priors
+                    .remove(&key)
+                    .filter(|(st_ms, lb)| {
+                        *st_ms == obs_ms && lb.expires_ms.is_none_or(|exp| exp > obs_ms)
+                    })
+                    .map(|(_, lb)| lb);
+                let was_restored = restored.is_some();
+                (restored, was_restored)
+            };
         if prior.as_ref().is_some_and(|p| p.buff_no != buff_no) {
             self.live_buffs.remove(&key);
             prior = None;
+            restored_from_snapshot = false;
         }
 
+        let unchanged_snapshot_prior = restored_from_snapshot
+            && prior.as_ref().is_some_and(|p| {
+                p.buff_no == buff_no
+                    && p.raw_start_ts == b.raw_start_timestamp
+                    && p.raw_duration == b.duration
+            });
         let same_clock = is_current_hd
             && prior.as_ref().is_some_and(|p| {
                 b.raw_start_timestamp.is_some_and(|s| s.is_finite())
                     && p.raw_start_ts == b.raw_start_timestamp
             });
-        let duration_patch = same_clock
-            && matches!(b.kind.as_str(), "field_patch" | "update")
+        let duration_patch = !unchanged_snapshot_prior
+            && same_clock
+            && matches!(b.kind.as_str(), "field_patch" | "update" | "snapshot")
             && prior.as_ref().is_some_and(|p| p.duration_secs > 0.0)
             && dur > 0.0;
-        if duration_patch && prior.as_ref().is_some_and(|p| obs_ms >= p.expires_ms) {
+        if duration_patch
+            && prior
+                .as_ref()
+                .and_then(|p| p.expires_ms)
+                .is_some_and(|exp| obs_ms >= exp)
+        {
             self.live_buffs.remove(&key);
             return;
         }
 
-        let refresh = if is_current_hd {
+        let refresh = if unchanged_snapshot_prior {
+            false
+        } else if is_current_hd {
             !duration_patch
                 && !b.initial
-                && b.kind != "snapshot"
                 && (b.kind == "apply_candidate"
                     || (b.kind == "update" && b.start_ts_changed == Some(true))
                     || (prior.is_some()
                         && b.raw_start_timestamp.is_some_and(|s| s.is_finite())
                         && prior.as_ref().and_then(|p| p.raw_start_ts) != b.raw_start_timestamp))
         } else {
-            prior.is_none()
-                || prior.as_ref().and_then(|p| p.raw_start_ts) != b.raw_start_timestamp
-                || prior.as_ref().and_then(|p| p.raw_duration) != b.duration
+            !b.initial
+                && (if b.kind == "snapshot" {
+                    prior.is_some()
+                        && (prior.as_ref().and_then(|p| p.raw_start_ts) != b.raw_start_timestamp
+                            || prior.as_ref().and_then(|p| p.raw_duration) != b.duration)
+                } else {
+                    prior.is_none()
+                        || prior.as_ref().and_then(|p| p.raw_start_ts) != b.raw_start_timestamp
+                        || prior.as_ref().and_then(|p| p.raw_duration) != b.duration
+                })
         };
 
         // A patch cannot create a new lifetime after expiry, removal or loss.
@@ -2051,23 +2312,37 @@ impl LiveOverlayEngine {
         }
 
         let expires_ms = if duration_patch {
-            let p = prior.as_ref().expect("duration_patch requires prior");
-            p.expires_ms
-                .saturating_add(((dur - p.duration_secs) * 1000.0).round() as i64)
-                .min(i64::MAX / 2)
-        } else if refresh || prior.is_none() {
-            obs_ms
-                .saturating_add((dur * 1000.0).round() as i64)
-                .min(i64::MAX / 2)
+            prior.as_ref().and_then(|p| {
+                p.expires_ms.map(|exp| {
+                    exp.saturating_add(((dur - p.duration_secs) * 1000.0).round() as i64)
+                        .min(i64::MAX / 2)
+                })
+            })
+        } else if refresh {
+            Some(
+                obs_ms
+                    .saturating_add((dur * 1000.0).round() as i64)
+                    .min(i64::MAX / 2),
+            )
+        } else if prior.is_some() {
+            prior.as_ref().and_then(|p| p.expires_ms)
         } else {
-            prior.as_ref().map(|p| p.expires_ms).unwrap_or(obs_ms)
+            None
         };
         // Real timed cooldown supersedes synthetic estimate
-        if let Some(est) = self.cooldown_estimates.get(&(target, buff_no)) {
-            if est.started_ms <= expires_ms {
-                self.cooldown_estimates.remove(&(target, buff_no));
+        if let Some(exp) = expires_ms {
+            if let Some(est) = self.cooldown_estimates.get(&(target, buff_no)) {
+                if est.started_ms <= exp {
+                    self.cooldown_estimates.remove(&(target, buff_no));
+                }
             }
         }
+
+        let resource_change_success = b.resource_change_success.or_else(|| {
+            (!refresh)
+                .then(|| prior.as_ref().and_then(|p| p.resource_change_success))
+                .flatten()
+        });
 
         self.live_buffs.insert(
             key,
@@ -2081,7 +2356,7 @@ impl LiveOverlayEngine {
                 raw_start_ts: b.raw_start_timestamp,
                 raw_duration: b.duration,
                 expires_ms,
-                resource_change_success: b.resource_change_success,
+                resource_change_success,
             },
         );
     }
@@ -2196,13 +2471,29 @@ impl LiveOverlayEngine {
         let _ = self.ledger.flush();
     }
 
+    fn close_battle_ledger_files(&mut self, path_key: &str) {
+        if let Some(ref dir) = self.session_capture_dir {
+            let _ = self.ledger.close_dir(&dir.join("battles").join(path_key));
+        }
+    }
+
+    fn clear_last_finalized_battle(&mut self) {
+        if let Some(old_bl) = self.last_finalized_battle.take() {
+            self.close_battle_ledger_files(&old_bl.path_key);
+        }
+    }
+
     fn finalize_active_battle_ledger(&mut self) {
         let Some(bl) = self.active_battle_ledger.take() else {
             return;
         };
         self.write_battle_json(&bl);
         if bl.end_iso.is_some() {
-            self.last_finalized_battle = Some(bl);
+            if let Some(old_bl) = self.last_finalized_battle.replace(bl) {
+                self.close_battle_ledger_files(&old_bl.path_key);
+            }
+        } else {
+            self.close_battle_ledger_files(&bl.path_key);
         }
     }
 
@@ -2562,9 +2853,7 @@ impl LiveOverlayEngine {
             .or_else(|| self.domain.display_name_by_npc_no(fight.npc_no))
             .unwrap_or_else(|| format!("首领 · npcNo {}", fight.npc_no));
         let title = format_difficulty_label(&base_boss_name, diff_mode, diff_variant);
-        let active_self = self
-            .pinned_self_actor
-            .or_else(|| self.self_actor_candidates.first().copied());
+        let active_self = self.active_self_actor();
 
         let rdps_by_actor: FxHashMap<ActorId, (f64, f64)> = rdps_snap
             .map(|s| {
@@ -2678,9 +2967,7 @@ impl LiveOverlayEngine {
     }
 
     pub fn snapshot_dps(&self, now_ms: i64) -> DpsUiSnapshot {
-        let active_self = self
-            .pinned_self_actor
-            .or_else(|| self.self_actor_candidates.first().copied());
+        let active_self = self.active_self_actor();
         let mut history = self.archived_fights.clone();
         for fight in &mut history {
             for row in &mut fight.rows {
@@ -2703,12 +2990,11 @@ impl LiveOverlayEngine {
 
     pub fn snapshot_buffs(&mut self, now_ms: i64) -> BuffUiSnapshot {
         // Prune expired buffs & estimates
-        self.live_buffs.retain(|_, b| b.expires_ms > now_ms);
+        self.live_buffs
+            .retain(|_, b| b.expires_ms.is_none_or(|exp| exp > now_ms));
         self.cooldown_estimates.retain(|_, e| e.expires_ms > now_ms);
 
-        let active_self = self
-            .pinned_self_actor
-            .or_else(|| self.self_actor_candidates.first().copied());
+        let active_self = self.active_self_actor();
         let boss_actor = self.resolve_current_boss().map(|(_, main, _, _)| main);
         let overlay_buffs = self.active_overlay_buffs();
 
@@ -2802,11 +3088,15 @@ impl LiveOverlayEngine {
                 if inst.buff_no == 1870156 && inst.resource_change_success != Some(true) {
                     continue;
                 }
-                let rem = ((inst.expires_ms - now_ms).max(0) as f32) / 1000.0;
+                let (rem, remaining_known) = match inst.expires_ms {
+                    Some(exp) => (((exp - now_ms).max(0) as f32) / 1000.0, true),
+                    None => (0.0, false),
+                };
                 for (card_key, title, detail, accent) in entries {
-                    let replace = by_card_key
-                        .get(card_key)
-                        .is_none_or(|old| rem > old.remaining_secs);
+                    let replace = by_card_key.get(card_key).is_none_or(|old| {
+                        (remaining_known && !old.remaining_known)
+                            || (remaining_known == old.remaining_known && rem > old.remaining_secs)
+                    });
                     if replace {
                         by_card_key.insert(
                             card_key.clone(),
@@ -2815,6 +3105,7 @@ impl LiveOverlayEngine {
                                 title: title.clone(),
                                 detail: detail.clone(),
                                 remaining_secs: rem,
+                                remaining_known,
                                 duration_secs: inst.duration_secs.max(0.1) as f32,
                                 stacks: inst.stacks,
                                 accent_rgb: *accent,
@@ -2836,17 +3127,26 @@ impl LiveOverlayEngine {
                 if let Some(entries) = watched.get(&(false, est.rule_id)) {
                     let rem = ((est.expires_ms - now_ms).max(0) as f32) / 1000.0;
                     for (card_key, title, _, _) in entries {
-                        by_card_key.entry(card_key.clone()).or_insert_with(|| ActiveBuffCard {
-                            key: card_key.clone(),
-                            title: title.clone(),
-                            detail: est.label.clone(),
-                            remaining_secs: rem,
-                            duration_secs: est.duration_secs.max(1.0) as f32,
-                            stacks: None,
-                            accent_rgb: 0xf5cf83,
-                            is_boss: false,
-                            estimated: true,
-                        });
+                        let should_insert = by_card_key
+                            .get(card_key)
+                            .is_none_or(|existing| !existing.remaining_known);
+                        if should_insert {
+                            by_card_key.insert(
+                                card_key.clone(),
+                                ActiveBuffCard {
+                                    key: card_key.clone(),
+                                    title: title.clone(),
+                                    detail: est.label.clone(),
+                                    remaining_secs: rem,
+                                    remaining_known: true,
+                                    duration_secs: est.duration_secs.max(1.0) as f32,
+                                    stacks: None,
+                                    accent_rgb: 0xf5cf83,
+                                    is_boss: false,
+                                    estimated: true,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -2865,8 +3165,9 @@ impl LiveOverlayEngine {
             cards: by_card_key.into_values().collect(),
             selection: self.monitor_selection.clone(),
             active_self_actor: active_self,
-            identity_conflict: self.self_actor_candidates.len() > 1,
+            pinned_self_actor: self.pinned_self_actor,
             identity_candidates,
+            identity_conflict: self.self_actor_candidates.len() > 1,
         }
     }
 
@@ -3082,13 +3383,18 @@ impl LiveOverlayEngine {
         };
         let real_pct_opt = calc_pct(&real_state);
         let fake_pct_opt = fake_state.as_ref().and_then(calc_pct);
-        let has_live_boss = real_pct_opt.is_some();
+        let real_alive = real_state.hp.is_some_and(|h| h.is_finite() && h > 0.0);
+        let has_live_boss =
+            real_pct_opt.is_some() && !self.dungeon_completed && (self.battle_active || real_alive);
 
         let main_qi = main_boss.and_then(|m| self.boss_qi.get(&m));
-        let (qi_weak, qi_rem, qi_extra) = match main_qi.and_then(|q| q.remaining_weak_secs(now_ms))
-        {
-            Some((rem, extra)) => (true, rem as f32, extra as f32),
-            None => (false, 0.0, 0.0),
+        let (qi_weak, qi_rem, qi_extra) = if self.battle_active && real_alive {
+            match main_qi.and_then(|q| q.remaining_weak_secs(now_ms)) {
+                Some((rem, extra)) => (true, rem as f32, extra as f32),
+                None => (false, 0.0, 0.0),
+            }
+        } else {
+            (false, 0.0, 0.0)
         };
 
         let (real_shield, real_shield_max) = real_state.active_shield();
@@ -3550,6 +3856,7 @@ mod tests {
             bag: Some("ac_buffs".to_string()),
             buff_instance_hash: Some(inst.to_string()),
             buff_no: Some(buff_no),
+            skill_id: None,
             level: Some(1),
             charge_level: Some(1),
             duration: raw_duration,
@@ -3559,6 +3866,7 @@ mod tests {
             start_ts_changed: None,
             source_actor_hash: Some(target),
             source_changed: false,
+            complete_fields: raw_duration.is_some() && raw_start_ts.is_some(),
             resource_change_remaining: None,
             resource_change_success,
         }
@@ -8651,6 +8959,1050 @@ mod tests {
         );
         assert_eq!(p1_school.get("kungfuIds"), Some(&json!([20802])));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_1_persists_encounter_identity_and_refreshes_active_battle_ledger_identity_context() {
+        use yysls_proto::msgpack_rpc::{ActorStatisticRow, LiveStatisticPayload};
+        use yysls_proto::schema_dict::DecoderProof;
+        use yysls_proto::streams::NpcIdentityRow;
+
+        let (mut engine, tmp) = new_test_engine("app1_identity_persist_refresh");
+        let cap_dir = tmp.join("session_app1").join("capture");
+        fs::create_dir_all(cap_dir.join("battles")).unwrap();
+        engine.session_capture_dir = Some(cap_dir.clone());
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+
+        let space = ActorId(0xA100);
+        let boss1 = ActorId(0xA101);
+        let boss2 = ActorId(0xA102);
+        let p1 = ActorId(0xA103);
+        let proof = DecoderProof {
+            payload: "{\"format\":1,\"preset\":10487}".to_string(),
+            signature: "sig-ed25519".to_string(),
+        };
+
+        // 1. Pull starts before NPCs have spawned into SpaceData (`npcs = []`)
+        let empty_ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(284),
+            dungeon_game_id: Some(623),
+            npcs: Vec::new(),
+            preset: 10487,
+            decoder_proof: None,
+        };
+        let mut pull = DecodedRpcOutput::default();
+        pull.encounter_events.push(EncounterEvent::BossBattleState {
+            active: true,
+            initial: false,
+            previous_active: Some(false),
+            state_changed: true,
+            space_hash: space,
+            context: empty_ctx,
+        });
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", pull);
+        assert!(
+            engine
+                .active_battle_ledger
+                .as_ref()
+                .unwrap()
+                .identity_ctx
+                .as_ref()
+                .unwrap()
+                .npcs
+                .is_empty()
+        );
+
+        // 2. Sentinel space_hash == ActorId(0) must NOT write a sentinel encounter-identity row
+        let npc1 = NpcIdentityRow {
+            actor_hash: boss1,
+            entity_class: "Npc".to_string(),
+            npc_template_no: Some(22800014),
+            custom_value_id: None,
+            serial_id: Some(1),
+            dungeon_serial_id: 1,
+        };
+        let mut sentinel_id = DecodedRpcOutput::default();
+        sentinel_id
+            .encounter_events
+            .push(EncounterEvent::Identity(EncounterIdentityContext {
+                space_hash: ActorId(0),
+                dungeon_sid: None,
+                dungeon_game_id: None,
+                npcs: vec![npc1.clone()],
+                preset: 10487,
+                decoder_proof: None,
+            }));
+        engine.ingest_decoded(2, 10_500, "2026-12-25T10:00:10.500Z", sentinel_id);
+
+        // 3. Same-space EncounterEvent::Identity arrives mid-fight with non-zero space_hash + proof
+        let mid_ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(284),
+            dungeon_game_id: Some(623),
+            npcs: vec![npc1.clone()],
+            preset: 10487,
+            decoder_proof: Some(proof),
+        };
+        let mut mid_out = DecodedRpcOutput::default();
+        mid_out
+            .encounter_events
+            .push(EncounterEvent::Identity(mid_ctx));
+        mid_out
+            .statistics
+            .push(StatisticRpc::Live(LiveStatisticPayload {
+                npc_no: 157,
+                stat_type: 1,
+                time_cost_seconds: 12.0,
+                actors: vec![ActorStatisticRow {
+                    id_hash: p1,
+                    damage: 4_200_000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                }],
+            }));
+        engine.ingest_decoded(3, 12_000, "2026-12-25T10:00:12.000Z", mid_out);
+
+        assert_eq!(
+            engine
+                .active_battle_ledger
+                .as_ref()
+                .unwrap()
+                .identity_ctx
+                .as_ref()
+                .unwrap()
+                .npcs
+                .len(),
+            1
+        );
+
+        // 4. Phase-2 / peer NPC arrives in same-space BossBattleState(false) right at fight end
+        let npc2 = NpcIdentityRow {
+            actor_hash: boss2,
+            entity_class: "Npc".to_string(),
+            npc_template_no: Some(22800015),
+            custom_value_id: None,
+            serial_id: Some(2),
+            dungeon_serial_id: 2,
+        };
+        let end_ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(284),
+            dungeon_game_id: Some(623),
+            npcs: vec![npc1, npc2],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        let mut end_out = DecodedRpcOutput::default();
+        end_out
+            .encounter_events
+            .push(EncounterEvent::BossBattleState {
+                active: false,
+                initial: false,
+                previous_active: Some(true),
+                state_changed: true,
+                space_hash: space,
+                context: end_ctx,
+            });
+        engine.ingest_decoded(4, 22_000, "2026-12-25T10:00:22.000Z", end_out);
+        let _ = engine.ledger.close();
+
+        // Verify encounter-events.jsonl has the exact non-zero encounter-identity row (and no sentinel row)
+        let enc_rows: Vec<Value> = fs::read_to_string(cap_dir.join("encounter-events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let id_rows: Vec<&Value> = enc_rows
+            .iter()
+            .filter(|r| r.get("kind").and_then(Value::as_str) == Some("encounter-identity"))
+            .collect();
+        assert_eq!(id_rows.len(), 1);
+        assert_eq!(
+            id_rows[0].get("spaceHash").and_then(Value::as_str),
+            Some(space.to_hex_16().as_str())
+        );
+        assert_eq!(
+            id_rows[0]
+                .get("transportRecordOrdinal")
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(id_rows[0].get("dungeonSid").and_then(Value::as_i64), Some(284));
+        assert_eq!(
+            id_rows[0].get("dungeonGameId").and_then(Value::as_i64),
+            Some(623)
+        );
+        assert_eq!(id_rows[0].get("preset").and_then(Value::as_u64), Some(10487));
+        assert_eq!(id_rows[0].get("nameSource"), Some(&Value::Null));
+        assert_eq!(
+            id_rows[0]
+                .pointer("/decoderProof/signature")
+                .and_then(Value::as_str),
+            Some("sig-ed25519")
+        );
+
+        // Verify battle.json received the refreshed identityContext (both NPCs) before freeze_open_fight
+        let battle_doc: Value = serde_json::from_slice(
+            &fs::read(cap_dir.join("battles/sess-hd-20261225-001/battle.json")).unwrap(),
+        )
+        .unwrap();
+        let persisted_npcs = battle_doc
+            .pointer("/clock/identityContext/npcs")
+            .and_then(Value::as_array)
+            .expect("battle.json identityContext.npcs");
+        assert_eq!(persisted_npcs.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_2_monitor_bag_snapshot_preserves_remaining_timers_and_initial_snapshot_never_fabricates_expiry() {
+        let (mut engine, tmp) = new_test_engine("app2_bag_snapshot_priors");
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+        let self_actor = ActorId(0xA201);
+        engine.pin_self_actor(self_actor);
+        engine.set_monitor_selection(vec![
+            MonitorTargetItem {
+                key: "group:shuogu".to_string(),
+                target: "self".to_string(),
+            },
+            MonitorTargetItem {
+                key: "1870156".to_string(),
+                target: "self".to_string(),
+            },
+        ]);
+
+        // 1. Apply 烁鼓 (200228, 15.0s) and 血祭 (1870156, 18.0s, resource_change_success=true) at t=10_000
+        let ev_shuogu = mk_buff_ev(
+            "apply_candidate",
+            self_actor,
+            "inst_sg",
+            200228,
+            Some(150.0),
+            Some(500.0),
+            None,
+        );
+        let ev_xueji = mk_buff_ev(
+            "apply_candidate",
+            self_actor,
+            "inst_xj",
+            1870156,
+            Some(180.0),
+            Some(500.0),
+            Some(true),
+        );
+        let mut apply_out = DecodedRpcOutput::default();
+        apply_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(ev_shuogu));
+        apply_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(ev_xueji));
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", apply_out);
+
+        // 2. At t=22_500 (2.5s left on 烁鼓, 5.5s left on 血祭): nested buffs_data + ac_buffs/oc_buffs
+        // bag_snapshot invalidations followed by oper=11 apply_candidate AND oper=49 snapshot with unchanged clocks!
+        let snap_shuogu_op11 = mk_buff_ev(
+            "apply_candidate",
+            self_actor,
+            "inst_sg",
+            200228,
+            Some(150.0),
+            Some(500.0),
+            None,
+        );
+        let mut snap_xueji_op49 = mk_buff_ev(
+            "snapshot",
+            self_actor,
+            "inst_xj",
+            1870156,
+            Some(180.0),
+            Some(500.0),
+            None,
+        );
+        snap_xueji_op49.start_ts_changed = Some(true);
+
+        let mut bag_snap_out = DecodedRpcOutput::default();
+        bag_snap_out
+            .monitor_events
+            .push(MonitorControlEvent::Invalidate {
+                target_actor_hash: Some(self_actor),
+                bag: None,
+                reason: "bag_snapshot".to_string(),
+            });
+        bag_snap_out
+            .monitor_events
+            .push(MonitorControlEvent::Invalidate {
+                target_actor_hash: Some(self_actor),
+                bag: Some("ac_buffs".to_string()),
+                reason: "bag_snapshot".to_string(),
+            });
+        bag_snap_out
+            .monitor_events
+            .push(MonitorControlEvent::Invalidate {
+                target_actor_hash: Some(self_actor),
+                bag: Some("oc_buffs".to_string()),
+                reason: "bag_snapshot".to_string(),
+            });
+        bag_snap_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(snap_shuogu_op11));
+        bag_snap_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(snap_xueji_op49));
+        engine.ingest_decoded(2, 22_500, "2026-12-25T10:00:22.500Z", bag_snap_out);
+
+        let hud = engine.snapshot_buffs(22_500);
+        assert_eq!(hud.cards.len(), 2);
+        let sg_card = hud.cards.iter().find(|c| c.title == "烁鼓").unwrap();
+        assert!(sg_card.remaining_known);
+        assert!((sg_card.remaining_secs - 2.5).abs() < 0.05);
+        let xj_card = hud.cards.iter().find(|c| c.title == "血祭").unwrap();
+        assert!(xj_card.remaining_known);
+        assert!((xj_card.remaining_secs - 5.5).abs() < 0.05);
+
+        // 3. Initial AOI snapshot buff (`prior.is_none()`, `kind == "snapshot"`) must NOT fabricate full timer!
+        engine.live_buffs.clear();
+        engine.monitor_snapshot_priors.clear();
+        let mut init_snap = mk_buff_ev(
+            "snapshot",
+            self_actor,
+            "inst_unseen_snap",
+            200228,
+            Some(150.0),
+            Some(900.0),
+            None,
+        );
+        init_snap.start_ts_changed = Some(true);
+        let mut init_out = DecodedRpcOutput::default();
+        init_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(init_snap));
+        engine.ingest_decoded(3, 30_000, "2026-12-25T10:00:30.000Z", init_out);
+
+        assert!(!engine.has_active_countdowns(30_000));
+        let untimed_hud = engine.snapshot_buffs(30_000);
+        assert_eq!(untimed_hud.cards.len(), 1);
+        assert!(!untimed_hud.cards[0].remaining_known);
+
+        // 4. Non-bag_snapshot invalidation clears stashed priors
+        engine.observe_monitor_buff(
+            &mk_buff_ev(
+                "apply_candidate",
+                self_actor,
+                "inst_clear_test",
+                200228,
+                Some(150.0),
+                Some(950.0),
+                None,
+            ),
+            40_000,
+        );
+        let mut clear_out = DecodedRpcOutput::default();
+        clear_out
+            .monitor_events
+            .push(MonitorControlEvent::Invalidate {
+                target_actor_hash: Some(self_actor),
+                bag: Some("ac_buffs".to_string()),
+                reason: "bag_snapshot".to_string(),
+            });
+        clear_out
+            .monitor_events
+            .push(MonitorControlEvent::Invalidate {
+                target_actor_hash: Some(self_actor),
+                bag: Some("ac_buffs".to_string()),
+                reason: "bag_clear".to_string(),
+            });
+        clear_out.monitor_events.push(MonitorControlEvent::Buff(mk_buff_ev(
+            "snapshot",
+            self_actor,
+            "inst_clear_test",
+            200228,
+            Some(150.0),
+            Some(950.0),
+            None,
+        )));
+        engine.ingest_decoded(4, 45_000, "2026-12-25T10:00:45.000Z", clear_out);
+        let after_clear_hud = engine.snapshot_buffs(45_000);
+        assert_eq!(after_clear_hud.cards.len(), 1);
+        assert!(!after_clear_hud.cards[0].remaining_known);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_3_new_pull_exceeding_ended_pull_damage_resets_cleanly_without_dropping_packets() {
+        use yysls_proto::msgpack_rpc::{ActorStatisticRow, LiveStatisticPayload};
+        use yysls_proto::streams::NpcIdentityRow;
+
+        let (mut engine, tmp) = new_test_engine("app3_non_regressing_new_pull");
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+        engine.capture_live = true;
+
+        let s1 = ActorId(0xA301);
+        let boss = ActorId(0xA302);
+        let p1 = ActorId(0xA303);
+        let ctx = EncounterIdentityContext {
+            space_hash: s1,
+            dungeon_sid: Some(286),
+            dungeon_game_id: Some(623),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(18500041),
+                custom_value_id: None,
+                serial_id: Some(1),
+                dungeon_serial_id: 1,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        let mk_row = |dmg: f64| ActorStatisticRow {
+            id_hash: p1,
+            damage: dmg,
+            heal: 0.0,
+            absorb_dmg: 0.0,
+        };
+
+        // 1. Pull 1 starts and wipes early at 80k damage
+        let mut pull1 = DecodedRpcOutput::default();
+        pull1.encounter_events.push(EncounterEvent::BossBattleState {
+            active: true,
+            initial: false,
+            previous_active: Some(false),
+            state_changed: true,
+            space_hash: s1,
+            context: ctx.clone(),
+        });
+        pull1.statistics.push(StatisticRpc::Live(LiveStatisticPayload {
+            npc_no: 158,
+            stat_type: 1,
+            time_cost_seconds: 0.0,
+            actors: vec![mk_row(80_000.0)],
+        }));
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", pull1);
+
+        let mut wipe1 = DecodedRpcOutput::default();
+        wipe1.encounter_events.push(EncounterEvent::BossBattleState {
+            active: false,
+            initial: false,
+            previous_active: Some(true),
+            state_changed: true,
+            space_hash: s1,
+            context: ctx.clone(),
+        });
+        engine.ingest_decoded(2, 15_000, "2026-12-25T10:00:15.000Z", wipe1);
+        assert!(!engine.battle_active);
+        assert_eq!(engine.archived_fights.len(), 1);
+
+        // 2. Stale carry-over heartbeat (80k unchanged) past grace IS dropped
+        let mut stale_tick = DecodedRpcOutput::default();
+        stale_tick
+            .statistics
+            .push(StatisticRpc::Live(LiveStatisticPayload {
+                npc_no: 158,
+                stat_type: 1,
+                time_cost_seconds: 0.0,
+                actors: vec![mk_row(80_000.0)],
+            }));
+        engine.ingest_decoded(3, 20_000, "2026-12-25T10:00:20.000Z", stale_tick);
+        assert!(engine.combat.current.as_ref().unwrap().finalized);
+        assert!(engine.combat.history.is_empty());
+
+        // 3. Pull 2 early-pull opener arrives 50ms BEFORE BossBattleState(true) with 150k > 80k!
+        let mut pull2_early = DecodedRpcOutput::default();
+        pull2_early
+            .statistics
+            .push(StatisticRpc::Live(LiveStatisticPayload {
+                npc_no: 158,
+                stat_type: 1,
+                time_cost_seconds: 0.0,
+                actors: vec![mk_row(150_000.0)],
+            }));
+        engine.ingest_decoded(4, 25_000, "2026-12-25T10:00:25.000Z", pull2_early);
+
+        assert_eq!(engine.combat.history.len(), 1);
+        let cur2 = engine.combat.current.as_ref().expect("clean Pull 2 started");
+        assert!(!cur2.finalized);
+        assert_eq!(cur2.first_observed_ms, 25_000);
+        assert!((cur2.actors[&p1].damage - 150_000.0).abs() < 1e-6);
+
+        let mut pull2_bbs = DecodedRpcOutput::default();
+        pull2_bbs
+            .encounter_events
+            .push(EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: s1,
+                context: ctx.clone(),
+            });
+        engine.ingest_decoded(5, 25_050, "2026-12-25T10:00:25.050Z", pull2_bbs);
+        assert_eq!(
+            engine
+                .combat
+                .current
+                .as_ref()
+                .unwrap()
+                .clock
+                .as_ref()
+                .unwrap()
+                .start_ms,
+            25_050
+        );
+
+        // 4. Pull 2 ends at 150k, then Pull 3 runs WITHOUT BossBattleState(true) at 300k -> 500k
+        let mut wipe2 = DecodedRpcOutput::default();
+        wipe2.encounter_events.push(EncounterEvent::BossBattleState {
+            active: false,
+            initial: false,
+            previous_active: Some(true),
+            state_changed: true,
+            space_hash: s1,
+            context: ctx,
+        });
+        engine.ingest_decoded(6, 30_050, "2026-12-25T10:00:30.050Z", wipe2);
+
+        let mut pull3_t1 = DecodedRpcOutput::default();
+        pull3_t1
+            .statistics
+            .push(StatisticRpc::Live(LiveStatisticPayload {
+                npc_no: 158,
+                stat_type: 1,
+                time_cost_seconds: 0.0,
+                actors: vec![mk_row(300_000.0)],
+            }));
+        engine.ingest_decoded(7, 40_000, "2026-12-25T10:00:40.000Z", pull3_t1);
+
+        let mut pull3_t2 = DecodedRpcOutput::default();
+        pull3_t2
+            .statistics
+            .push(StatisticRpc::Live(LiveStatisticPayload {
+                npc_no: 158,
+                stat_type: 1,
+                time_cost_seconds: 0.0,
+                actors: vec![mk_row(500_000.0)],
+            }));
+        engine.ingest_decoded(8, 45_000, "2026-12-25T10:00:45.000Z", pull3_t2);
+
+        assert_eq!(engine.combat.history.len(), 2);
+        let dps_snap = engine.snapshot_dps(45_000);
+        let cur3 = dps_snap.current.expect("Pull 3 live snapshot");
+        assert!((cur3.rows[0].total_damage - 500_000.0).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_4_buff_events_ledger_persists_skill_id_and_complete_fields() {
+        let (mut engine, tmp) = new_test_engine("app4_buff_skill_complete");
+        let cap_dir = tmp.join("session_app4").join("capture");
+        fs::create_dir_all(&cap_dir).unwrap();
+        engine.session_capture_dir = Some(cap_dir.clone());
+
+        let actor = ActorId(0xA401);
+        let mut full_ev = mk_buff_ev(
+            "apply_candidate",
+            actor,
+            "inst_full",
+            1058032,
+            Some(150.0),
+            Some(1000.0),
+            None,
+        );
+        full_ev.skill_id = Some(20802001);
+        full_ev.complete_fields = true;
+
+        let mut partial_ev = mk_buff_ev(
+            "field_patch",
+            actor,
+            "inst_partial",
+            1058032,
+            None,
+            None,
+            None,
+        );
+        partial_ev.skill_id = None;
+        partial_ev.complete_fields = false;
+
+        let mut out = DecodedRpcOutput::default();
+        out.buff_events.push(full_ev);
+        out.buff_events.push(partial_ev);
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", out);
+        let _ = engine.ledger.close();
+
+        let rows: Vec<Value> = fs::read_to_string(cap_dir.join("buff-events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("skill_id").and_then(Value::as_i64), Some(20802001));
+        assert_eq!(
+            rows[0].get("completeFields").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(rows[1].get("skill_id"), Some(&Value::Null));
+        assert_eq!(
+            rows[1].get("completeFields").and_then(Value::as_bool),
+            Some(false)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_5_pinned_self_actor_clears_across_sessions_and_conflict_never_guesses_unpinned_candidate() {
+        let (mut engine, tmp) = new_test_engine("app5_identity_conflict_pin");
+        let char_a = ActorId(0xA501);
+        let char_b = ActorId(0xA502);
+        let char_c = ActorId(0xA503);
+        engine.set_monitor_selection(vec![MonitorTargetItem {
+            key: "group:shuogu".to_string(),
+            target: "self".to_string(),
+        }]);
+
+        // 1. Two candidates in Session 1 -> identity_conflict == true; unpinned active_self_actor MUST be None!
+        let mut out1 = DecodedRpcOutput::default();
+        out1.monitor_events.push(MonitorControlEvent::Identity {
+            target_actor_hash: char_a,
+            identity_basis: "buffs_data.oc_buffs".to_string(),
+        });
+        out1.monitor_events.push(MonitorControlEvent::Identity {
+            target_actor_hash: char_b,
+            identity_basis: "buffs_data.oc_buffs".to_string(),
+        });
+        out1.monitor_events.push(MonitorControlEvent::Buff(mk_buff_ev(
+            "apply_candidate",
+            char_a,
+            "inst_a",
+            200228,
+            Some(150.0),
+            Some(100.0),
+            None,
+        )));
+        out1.monitor_events.push(MonitorControlEvent::Buff(mk_buff_ev(
+            "apply_candidate",
+            char_b,
+            "inst_b",
+            200228,
+            Some(120.0),
+            Some(100.0),
+            None,
+        )));
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", out1);
+
+        let unpinned = engine.snapshot_buffs(10_000);
+        assert!(unpinned.identity_conflict);
+        assert_eq!(unpinned.active_self_actor, None);
+        assert_eq!(unpinned.pinned_self_actor, None);
+        assert!(unpinned.cards.is_empty());
+
+        // 2. User pins char_b -> char_b's buff appears; user unpins -> back to None
+        engine.set_pinned_self_actor(Some(char_b));
+        let pinned_b = engine.snapshot_buffs(10_000);
+        assert_eq!(pinned_b.active_self_actor, Some(char_b));
+        assert_eq!(pinned_b.pinned_self_actor, Some(char_b));
+        assert_eq!(pinned_b.cards.len(), 1);
+        assert!((pinned_b.cards[0].remaining_secs - 12.0).abs() < 0.05);
+
+        engine.set_pinned_self_actor(None);
+        assert_eq!(engine.snapshot_buffs(10_000).active_self_actor, None);
+
+        // 3. Re-pin char_a, then rotate into Session 2 where char_c is sole candidate -> pin cleared!
+        engine.pin_self_actor(char_a);
+        engine.handle_capture_event(CaptureServiceEvent::SessionStarted(
+            mk_hd_20261225_session_meta(),
+        ));
+        let rotated_dir = engine
+            .session_capture_dir
+            .as_ref()
+            .and_then(|d| d.parent().map(Path::to_path_buf));
+        assert_eq!(engine.pinned_self_actor, None);
+
+        let mut out2 = DecodedRpcOutput::default();
+        out2.monitor_events.push(MonitorControlEvent::Identity {
+            target_actor_hash: char_c,
+            identity_basis: "buffs_data.oc_buffs".to_string(),
+        });
+        engine.ingest_decoded(1, 20_000, "2026-12-25T10:00:20.000Z", out2);
+        let sess2 = engine.snapshot_buffs(20_000);
+        assert!(!sess2.identity_conflict);
+        assert_eq!(sess2.pinned_self_actor, None);
+        assert_eq!(sess2.active_self_actor, Some(char_c));
+
+        // 4. SessionEnded also clears pinned_self_actor and candidates
+        engine.pin_self_actor(char_c);
+        engine.handle_capture_event(CaptureServiceEvent::SessionEnded {
+            reason: "logout".to_string(),
+        });
+        assert_eq!(engine.pinned_self_actor, None);
+        assert!(engine.self_actor_candidates.is_empty());
+
+        if let Some(d) = rotated_dir {
+            let _ = fs::remove_dir_all(d);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_6_boss_hp_hides_defeated_boss_and_qi_countdown_handles_zero_stack_ext_and_clears_on_gap() {
+        use yysls_proto::msgpack_rpc::DamageHitEvent;
+        use yysls_proto::streams::{AttributeEvent, NpcIdentityRow};
+
+        let (mut engine, tmp) = new_test_engine("app6_boss_hp_qi_lifecycle");
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+
+        let space = ActorId(0xA600);
+        let boss = ActorId(0xA601);
+        let add = ActorId(0xA602);
+        let p1 = ActorId(0xA603);
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(284),
+            dungeon_game_id: Some(623),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800014),
+                custom_value_id: None,
+                serial_id: Some(1),
+                dungeon_serial_id: 1,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        let mk_attr = |actor: ActorId, name: &str, val: f64| AttributeEvent {
+            target_actor_hash: Some(actor),
+            target_class: Some("Npc".to_string()),
+            attribute: Some(name.to_string()),
+            initial: false,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(val),
+            reason: None,
+        };
+
+        // 1. Start fight with Boss alive, Qi exhausted, secondary add, and yellow shield
+        let mut pull = DecodedRpcOutput::default();
+        pull.encounter_events.push(EncounterEvent::BossBattleState {
+            active: true,
+            initial: false,
+            previous_active: Some(false),
+            state_changed: true,
+            space_hash: space,
+            context: ctx.clone(),
+        });
+        pull.attribute_events
+            .push(mk_attr(boss, "HP_MAX", 50_000_000.0));
+        pull.attribute_events
+            .push(mk_attr(boss, "HP", 30_000_000.0));
+        pull.attribute_events
+            .push(mk_attr(boss, "SELF_HP_SHIELD", 2_000_000.0));
+        pull.dynamic_npc_spawns.push(NpcIdentityRow {
+            actor_hash: add,
+            entity_class: "Npc".to_string(),
+            npc_template_no: Some(8880001),
+            custom_value_id: None,
+            serial_id: Some(9),
+            dungeon_serial_id: -1,
+        });
+        pull.attribute_events
+            .push(mk_attr(add, "HP_MAX", 1_000_000.0));
+        pull.attribute_events.push(mk_attr(add, "HP", 800_000.0));
+        pull.damage_events.push(DamageHitEvent {
+            source_actor_hash: p1,
+            target_actor_hash: add,
+            amount: 200_000.0,
+            hurt: 200_000.0,
+            raw_skill_id: None,
+            raw_calcpoint_id: None,
+            strength: None,
+            absorbed_heal: None,
+            damage_flags: 0,
+            behit_param: String::new(),
+            sync_sub_index: None,
+            envelope_method: 0,
+        });
+        pull.encounter_events.push(EncounterEvent::TargetQiState {
+            target_actor_hash: boss,
+            current_qi: Some(0.0),
+            weak: Some(true),
+            initial: false,
+        });
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", pull);
+
+        // 2. 0-stack 200172 (charge_level = Some(0)) must keep 10.0s base countdown alive (0 extra),
+        // while negative or > max_stacks marks unknown!
+        let mut ext_zero = mk_buff_ev(
+            "apply_candidate",
+            boss,
+            "inst_qi_ext",
+            200172,
+            Some(100.0),
+            Some(100.0),
+            None,
+        );
+        ext_zero.charge_level = Some(0);
+        let mut zero_out = DecodedRpcOutput::default();
+        zero_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(ext_zero));
+        engine.ingest_decoded(2, 11_000, "2026-12-25T10:00:11.000Z", zero_out);
+
+        let snap_zero = engine.snapshot_boss_hp(11_000);
+        assert!(snap_zero.has_live_boss);
+        assert!(snap_zero.qi_weak);
+        assert!((snap_zero.qi_extra_secs - 0.0).abs() < 1e-4);
+        assert!((snap_zero.qi_remaining_secs - 9.0).abs() < 0.15);
+        assert_eq!(snap_zero.secondary_bars.len(), 1);
+
+        let mut ext_neg = mk_buff_ev(
+            "update",
+            boss,
+            "inst_qi_ext",
+            200172,
+            Some(100.0),
+            Some(100.0),
+            None,
+        );
+        ext_neg.charge_level = Some(-1);
+        let mut neg_out = DecodedRpcOutput::default();
+        neg_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(ext_neg));
+        engine.ingest_decoded(3, 11_500, "2026-12-25T10:00:11.500Z", neg_out);
+        assert!(!engine.snapshot_boss_hp(11_500).qi_weak);
+
+        // 3. TransportGap clears actor_hp, dynamic_npcs, actor_dmg_received, and boss_qi
+        engine.handle_capture_event(CaptureServiceEvent::TransportGap {
+            bytes: 256,
+            observed_at_ms: 12_000,
+        });
+        assert!(engine.actor_hp.is_empty());
+        assert!(engine.dynamic_npcs.is_empty());
+        assert!(engine.actor_dmg_received.is_empty());
+        assert!(engine.boss_qi.is_empty());
+        assert!(!engine.snapshot_boss_hp(12_000).has_live_boss);
+
+        // 4. Boss reaches 0.0 HP mid-气竭: while battle_active == true, 0% HP bar shows without qi_weak;
+        // once BossBattleState(false) or DungeonCompleted arrives, dead boss bar disappears completely!
+        let mut post_gap = DecodedRpcOutput::default();
+        post_gap
+            .attribute_events
+            .push(mk_attr(boss, "HP_MAX", 50_000_000.0));
+        post_gap.attribute_events.push(mk_attr(boss, "HP", 0.0));
+        post_gap.encounter_events.push(EncounterEvent::TargetQiState {
+            target_actor_hash: boss,
+            current_qi: Some(0.0),
+            weak: Some(true),
+            initial: false,
+        });
+        engine.ingest_decoded(4, 13_000, "2026-12-25T10:00:13.000Z", post_gap);
+        let kill_moment = engine.snapshot_boss_hp(13_000);
+        assert!(kill_moment.has_live_boss);
+        assert!(!kill_moment.qi_weak);
+
+        let mut bbs_end = DecodedRpcOutput::default();
+        bbs_end
+            .encounter_events
+            .push(EncounterEvent::BossBattleState {
+                active: false,
+                initial: false,
+                previous_active: Some(true),
+                state_changed: true,
+                space_hash: space,
+                context: ctx.clone(),
+            });
+        engine.ingest_decoded(5, 13_200, "2026-12-25T10:00:13.200Z", bbs_end);
+        assert!(engine.boss_qi.is_empty());
+        assert!(!engine.snapshot_boss_hp(13_200).has_live_boss);
+
+        // 5. DungeonCompleted hides Boss HP even if last observed HP was > 0, and resets on next pull
+        let mut revive = DecodedRpcOutput::default();
+        revive
+            .attribute_events
+            .push(mk_attr(boss, "HP", 10_000_000.0));
+        revive
+            .encounter_events
+            .push(EncounterEvent::DungeonCompleted {
+                space_hash: space,
+                context: ctx.clone(),
+            });
+        engine.ingest_decoded(6, 14_000, "2026-12-25T10:00:14.000Z", revive);
+        assert!(engine.dungeon_completed);
+        assert!(!engine.battle_active);
+        assert!(!engine.snapshot_boss_hp(14_000).has_live_boss);
+
+        let mut next_pull = DecodedRpcOutput::default();
+        next_pull
+            .encounter_events
+            .push(EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            });
+        engine.ingest_decoded(7, 20_000, "2026-12-25T10:00:20.000Z", next_pull);
+        assert!(!engine.dungeon_completed);
+        assert!(engine.snapshot_boss_hp(20_000).has_live_boss);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_7_closes_per_battle_ledger_handles_on_rollover_and_clears_rdps_on_identity_space_change() {
+        use yysls_proto::msgpack_rpc::{ActorStatisticRow, DamageHitEvent, LiveStatisticPayload};
+        use yysls_proto::streams::NpcIdentityRow;
+
+        let (mut engine, tmp) = new_test_engine("app7_handle_close_and_rdps_clear");
+        let cap_dir = tmp.join("session_app7").join("capture");
+        fs::create_dir_all(cap_dir.join("battles")).unwrap();
+        engine.session_capture_dir = Some(cap_dir.clone());
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+
+        let s1 = ActorId(0xA701);
+        let s2 = ActorId(0xA702);
+        let boss = ActorId(0xA703);
+        let p1 = ActorId(0xA704);
+        let ctx_s1 = EncounterIdentityContext {
+            space_hash: s1,
+            dungeon_sid: Some(284),
+            dungeon_game_id: Some(623),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800014),
+                custom_value_id: None,
+                serial_id: Some(1),
+                dungeon_serial_id: 1,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+
+        // 1. Pull 1 opens, writes statistics/snapshots, and completes into last_finalized_battle
+        let mut pull1 = DecodedRpcOutput::default();
+        pull1.encounter_events.push(EncounterEvent::BossBattleState {
+            active: true,
+            initial: false,
+            previous_active: Some(false),
+            state_changed: true,
+            space_hash: s1,
+            context: ctx_s1.clone(),
+        });
+        pull1.statistics.push(StatisticRpc::Live(LiveStatisticPayload {
+            npc_no: 157,
+            stat_type: 1,
+            time_cost_seconds: 0.0,
+            actors: vec![ActorStatisticRow {
+                id_hash: p1,
+                damage: 2_000_000.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+        }));
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", pull1);
+
+        let mut end1 = DecodedRpcOutput::default();
+        end1.encounter_events.push(EncounterEvent::BossBattleState {
+            active: false,
+            initial: false,
+            previous_active: Some(true),
+            state_changed: true,
+            space_hash: s1,
+            context: ctx_s1.clone(),
+        });
+        engine.ingest_decoded(2, 15_000, "2026-12-25T10:00:15.000Z", end1);
+
+        // 2. Pull 2 starts (>3s later so not post-wipe bounce), rolling over last_finalized_battle -> closes Pull 1 handles!
+        let mut pull2 = DecodedRpcOutput::default();
+        pull2.encounter_events.push(EncounterEvent::BossBattleState {
+            active: true,
+            initial: false,
+            previous_active: Some(false),
+            state_changed: true,
+            space_hash: s1,
+            context: ctx_s1,
+        });
+        pull2.damage_events.push(DamageHitEvent {
+            source_actor_hash: p1,
+            target_actor_hash: boss,
+            amount: 500_000.0,
+            hurt: 500_000.0,
+            raw_skill_id: Some(20802001),
+            raw_calcpoint_id: Some(2080200101),
+            strength: None,
+            absorbed_heal: None,
+            damage_flags: 0,
+            behit_param: String::new(),
+            sync_sub_index: None,
+            envelope_method: 0,
+        });
+        pull2.statistics.push(StatisticRpc::Live(LiveStatisticPayload {
+            npc_no: 157,
+            stat_type: 1,
+            time_cost_seconds: 0.0,
+            actors: vec![ActorStatisticRow {
+                id_hash: p1,
+                damage: 500_000.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+        }));
+        engine.ingest_decoded(3, 20_000, "2026-12-25T10:00:20.000Z", pull2);
+        assert!(engine.rdps.has_active_encounter());
+        assert!(engine.last_rdps_snapshot.is_some());
+
+        // 3. Teleport out via EncounterEvent::Identity(S2) (interrupted fight: bl.end_iso.is_none()):
+        // MUST close Pull 2 handles immediately AND clear active rDPS encounter + last_rdps_snapshot!
+        let mut to_s2 = DecodedRpcOutput::default();
+        to_s2
+            .encounter_events
+            .push(EncounterEvent::Identity(EncounterIdentityContext {
+                space_hash: s2,
+                dungeon_sid: None,
+                dungeon_game_id: None,
+                npcs: Vec::new(),
+                preset: 10487,
+                decoder_proof: None,
+            }));
+        engine.ingest_decoded(4, 25_000, "2026-12-25T10:00:25.000Z", to_s2);
+
+        assert!(!engine.rdps.has_active_encounter());
+        assert!(engine.last_rdps_snapshot.is_none());
+
+        // Without calling `engine.ledger.close()`, all 4 per-battle files for Pull 1 & Pull 2 must
+        // already be flushed & closed (verifiable on Windows via exclusive share_mode(0) open)!
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            for bkey in ["sess-hd-20261225-001", "sess-hd-20261225-002"] {
+                for fname in ["statistics.jsonl", "snapshots.jsonl"] {
+                    let p = cap_dir.join("battles").join(bkey).join(fname);
+                    let exclusive = fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&p);
+                    assert!(
+                        exclusive.is_ok(),
+                        "expected closed handle for {}, got {:?}",
+                        p.display(),
+                        exclusive.err()
+                    );
+                }
+            }
+        }
+
+        let _ = engine.ledger.close();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

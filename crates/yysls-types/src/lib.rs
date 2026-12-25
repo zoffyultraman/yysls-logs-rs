@@ -8,7 +8,7 @@ pub struct ActorId(pub u64);
 
 impl ActorId {
     pub fn from_hex_16(s: &str) -> Option<Self> {
-        if s.len() != 16 {
+        if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         u64::from_str_radix(s, 16).ok().map(Self)
@@ -201,6 +201,29 @@ mod tests {
     fn actor_id_rejects_bad_length() {
         assert!(ActorId::from_hex_16("abcd").is_none());
         assert!(ActorId::from_hex_16("zzzzzzzzzzzzzzzz").is_none());
+    }
+
+    #[test]
+    fn actor_id_rejects_leading_sign_and_non_hex_16_byte_inputs() {
+        for bad in [
+            "+123456789abcdef",
+            "-123456789abcdef",
+            " 123456789abcdef",
+            "123456789abcdef ",
+            "0123456789abcde+",
+            "0123456789abc红",
+        ] {
+            assert_eq!(ActorId::from_hex_16(bad), None, "from_hex_16({bad:?})");
+            let quoted = format!("\"{bad}\"");
+            assert!(
+                serde_json::from_str::<ActorId>(&quoted).is_err(),
+                "Deserialize ActorId({quoted})"
+            );
+        }
+        assert_eq!(
+            ActorId::from_hex_16("0123456789ABCDEF"),
+            Some(ActorId(0x0123_4567_89ab_cdef))
+        );
     }
 
     #[test]

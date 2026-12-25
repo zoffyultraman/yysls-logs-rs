@@ -9,7 +9,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use yysls_storage::session_store::{atomic_write_json, normalize_windows_path};
+use yysls_storage::session_store::{
+    atomic_remove_dir_via_tombstone, atomic_write_json, normalize_windows_path,
+};
+
+const PRUNING_TOMBSTONE_PREFIX: &str = ".pruning-";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploaderSettings {
@@ -100,6 +104,15 @@ fn normalize_key(file: &Path) -> String {
 
 fn has_parent_dir_component(p: &Path) -> bool {
     p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_pruning_tombstone_path(p: &Path) -> bool {
+    p.components().any(|c| {
+        matches!(
+            c,
+            Component::Normal(seg) if seg.to_string_lossy().starts_with(PRUNING_TOMBSTONE_PREFIX)
+        )
+    })
 }
 
 fn normalized_path_components(p: &Path) -> Vec<String> {
@@ -363,6 +376,12 @@ pub fn cleanup_after_completed_upload(
                 out.note = Some("已清理上传包；会话路径包含非法上级目录引用，已跳过清理".to_string());
                 return out;
             }
+            if is_pruning_tombstone_path(&sdir) || is_pruning_tombstone_path(&ocap) {
+                if out.package_deleted {
+                    out.note = Some("已自动清理本地上传包缓存".to_string());
+                }
+                return out;
+            }
             if is_session_active(data_dir, &sdir, &ocap) {
                 out.note =
                     Some("已清理上传包；原始会话仍在采集或未结束，已自动保护".to_string());
@@ -378,7 +397,7 @@ pub fn cleanup_after_completed_upload(
                     .unwrap_or(false)
                 && !has_symlink_inside(&sdir)
             {
-                if fs::remove_dir_all(&sdir).is_ok() {
+                if atomic_remove_dir_via_tombstone(&sdir).is_ok() {
                     out.session_deleted = true;
                     out.note = Some("已自动清理本地上传包与对应原始会话".to_string());
                     return out;

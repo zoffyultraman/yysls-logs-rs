@@ -167,12 +167,18 @@ impl UploaderWindowView {
         })
         .detach();
 
+        let default_notice = if settings.local_preparse {
+            "选择左侧战斗会话 → 勾选场次 → 本地预解析并上传至 yylogs.dreemurr.net"
+        } else {
+            "选择左侧战斗会话 → 勾选场次 → 生成原始包并上传至 yylogs.dreemurr.net"
+        };
+
         Self {
             resources_dir,
             data_dir,
             digest_summary,
             npcap_summary,
-            notice: "选择左侧战斗会话 → 勾选场次 → 本地预解析并上传至 yylogs.dreemurr.net".to_string(),
+            notice: default_notice.to_string(),
             client,
             user: None,
             remote_tasks: Vec::new(),
@@ -516,7 +522,6 @@ impl UploaderWindowView {
         }
 
         let selected: Vec<String> = self.selected_fight_paths.iter().cloned().collect();
-        let full_session = selected.len() == self.battles.len();
         let out_dir = portable_logs_dir().join("packages");
         let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
         let ext = if preparse { "parsed.yylogs" } else { "yylogs" };
@@ -538,23 +543,39 @@ impl UploaderWindowView {
                 let limits = UploadFormatLimits::load(&res_dir)?;
                 let tx_p = tx.clone();
 
-                let built = if preparse {
+                let session_completed = sess.capture_dir.join("completion.json").is_file();
+                let reader = SourceReader::open(&sess.capture_dir, true, limits.clone())?;
+                for verified in
+                    yysls_memory::collect_verified_presets_from_reader(&reader, &res_dir)
+                {
+                    domain.admit_verified_remote_preset(
+                        verified.schema_preset,
+                        verified.game_data_sha256.as_deref(),
+                    );
+                }
+                let mut inspect_warnings = Vec::new();
+                let inspected = inspect_reader_battles(&reader, &domain, &mut inspect_warnings)?;
+                let disk_paths: BTreeSet<&str> =
+                    inspected.battles.iter().map(|b| b.path.as_str()).collect();
+                let total_fights = inspected.battles.len();
+                let all_disk_fights_selected = total_fights > 0
+                    && selected.len() == total_fights
+                    && selected.iter().all(|p| disk_paths.contains(p.as_str()));
+                let pre_full_session = session_completed && all_disk_fights_selected;
+                let selected_arg = if pre_full_session {
+                    None
+                } else {
+                    Some(selected.as_slice())
+                };
+
+                let (built, actual_selected_fights, actual_total_fights) = if preparse {
                     let act = ActivityLeadInsConfig::load(&res_dir)?;
-                    let reader = SourceReader::open(&sess.capture_dir, true, limits)?;
-                    for verified in
-                        yysls_memory::collect_verified_presets_from_reader(&reader, &res_dir)
-                    {
-                        domain.admit_verified_remote_preset(
-                            verified.schema_preset,
-                            verified.game_data_sha256.as_deref(),
-                        );
-                    }
-                    build_parsed_package_from_reader(
+                    let out = build_parsed_package_from_reader(
                         &reader,
                         &out_file,
                         &domain,
                         &act,
-                        Some(selected.as_slice()),
+                        selected_arg,
                         |done, total, label| {
                             let _ = tx_p.send_blocking(UploaderEvent::PackProgress {
                                 done,
@@ -562,31 +583,15 @@ impl UploaderWindowView {
                                 label: label.to_string(),
                             });
                         },
-                    )?
-                    .package
-                } else if full_session {
-                    create_upload_package(&sess.capture_dir, &out_file, true, limits, |d, t, f| {
-                        let _ = tx_p.send_blocking(UploaderEvent::PackProgress {
-                            done: d,
-                            total: t,
-                            label: f.to_string(),
-                        });
-                    })?
-                } else {
-                    let reader = SourceReader::open(&sess.capture_dir, true, limits)?;
-                    for verified in
-                        yysls_memory::collect_verified_presets_from_reader(&reader, &res_dir)
-                    {
-                        domain.admit_verified_remote_preset(
-                            verified.schema_preset,
-                            verified.game_data_sha256.as_deref(),
-                        );
-                    }
-                    export_filtered_reader_to_package(
-                        &reader,
+                    )?;
+                    (out.package, out.selected_fights, out.total_fights)
+                } else if pre_full_session {
+                    drop(reader);
+                    let pkg = create_upload_package(
+                        &sess.capture_dir,
                         &out_file,
-                        &domain,
-                        Some(selected.as_slice()),
+                        true,
+                        limits,
                         |d, t, f| {
                             let _ = tx_p.send_blocking(UploaderEvent::PackProgress {
                                 done: d,
@@ -594,9 +599,29 @@ impl UploaderWindowView {
                                 label: f.to_string(),
                             });
                         },
-                    )?
-                    .package
+                    )?;
+                    (pkg, total_fights, total_fights)
+                } else {
+                    let out = export_filtered_reader_to_package(
+                        &reader,
+                        &out_file,
+                        &domain,
+                        selected_arg,
+                        |d, t, f| {
+                            let _ = tx_p.send_blocking(UploaderEvent::PackProgress {
+                                done: d,
+                                total: t,
+                                label: f.to_string(),
+                            });
+                        },
+                    )?;
+                    (out.package, out.selected_fights, out.total_fights)
                 };
+
+                let actual_full_session = session_completed
+                    && actual_total_fights > 0
+                    && actual_selected_fights == actual_total_fights
+                    && selected.len() == actual_total_fights;
 
                 record_package_lineage(
                     &data_dir,
@@ -604,7 +629,7 @@ impl UploaderWindowView {
                     &sess.name,
                     &sess.session_dir,
                     &sess.capture_dir,
-                    full_session,
+                    actual_full_session,
                 );
 
                 Ok(QueueEntry {
@@ -622,7 +647,7 @@ impl UploaderWindowView {
                     progress_pct: 0.0,
                     speed_bps: 0.0,
                     report_url: None,
-                    note: Some(format!("{} 场战斗", selected.len())),
+                    note: Some(format!("{} 场战斗", actual_selected_fights)),
                 })
             })();
             match res {
@@ -754,6 +779,11 @@ impl UploaderWindowView {
             "preparse" => {
                 self.settings.local_preparse = !self.settings.local_preparse;
                 self.settings.upload_preparse = self.settings.local_preparse;
+                self.notice = if self.settings.local_preparse {
+                    "已切换默认打包策略：生成轻量预解析包 (.parsed.yylogs)".to_string()
+                } else {
+                    "已切换默认打包策略：生成原始包 (.yylogs)".to_string()
+                };
             }
             "clean_pkg" => {
                 self.settings.auto_clean_packages = !self.settings.auto_clean_packages;
@@ -1318,36 +1348,61 @@ impl Render for UploaderWindowView {
                                                             .text_color(rgb(0x8fa1b5))
                                                             .child(self.pack_progress_text.clone()),
                                                     )
-                                                    .child(
+                                                    .child({
+                                                        let default_preparse =
+                                                            self.settings.local_preparse;
+                                                        let (sec_label, sec_preparse, pri_label, pri_preparse) =
+                                                            if default_preparse {
+                                                                (
+                                                                    "生成原始包",
+                                                                    false,
+                                                                    "本地预解析并加入队列",
+                                                                    true,
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    "生成预解析包",
+                                                                    true,
+                                                                    "生成原始包并加入队列",
+                                                                    false,
+                                                                )
+                                                            };
                                                         div()
                                                             .flex()
                                                             .gap(px(6.0))
                                                             .child(if self.pack_busy {
-                                                                action_btn_disabled("生成原始包")
+                                                                action_btn_disabled(sec_label)
                                                             } else {
-                                                                action_btn("生成原始包", false)
+                                                                action_btn(sec_label, false)
                                                                     .on_mouse_down(
                                                                         MouseButton::Left,
-                                                                        cx.listener(|this, _, _, cx| {
-                                                                            this.start_pack(false, cx);
-                                                                        }),
+                                                                        cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.start_pack(
+                                                                                    sec_preparse,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ),
                                                                     )
                                                             })
                                                             .child(if self.pack_busy {
                                                                 action_btn_disabled("打包中…")
                                                             } else {
-                                                                action_btn(
-                                                                    "本地预解析并加入队列",
-                                                                    true,
-                                                                )
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(|this, _, _, cx| {
-                                                                        this.start_pack(true, cx);
-                                                                    }),
-                                                                )
-                                                            }),
-                                                    ),
+                                                                action_btn(pri_label, true)
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.start_pack(
+                                                                                    pri_preparse,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                            })
+                                                    }),
                                             ),
                                     ),
                             )

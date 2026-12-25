@@ -25,22 +25,42 @@ fn usage() -> &'static str {
   yysls-cli diff-parsed <a.parsed.yylogs> <b.parsed.yylogs>"
 }
 
-fn parse_fights_flag(args: &[String]) -> Option<Vec<String>> {
-    for i in 0..args.len() {
-        if args[i] == "--fights" {
-            if let Some(val) = args.get(i + 1) {
-                let list: Vec<String> = val
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !list.is_empty() {
-                    return Some(list);
-                }
+fn parse_fights_csv(raw: &str) -> Result<Vec<String>> {
+    let list: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if list.is_empty() {
+        bail!("--fights requires at least one non-empty fight key\n{}", usage());
+    }
+    Ok(list)
+}
+
+fn parse_fights_flag(args: &[String]) -> Result<Option<Vec<String>>> {
+    let mut selected: Option<Vec<String>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--fights" {
+            let Some(val) = args.get(i + 1) else {
+                bail!("missing value for --fights\n{}", usage());
+            };
+            if val.trim_start().starts_with("--") {
+                bail!("missing value for --fights (got flag '{val}')\n{}", usage());
             }
+            let list = parse_fights_csv(val)?;
+            selected.get_or_insert_with(Vec::new).extend(list);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--fights=") {
+            let list = parse_fights_csv(val)?;
+            selected.get_or_insert_with(Vec::new).extend(list);
+            i += 1;
+        } else {
+            bail!("unrecognized argument '{arg}'\n{}", usage());
         }
     }
-    None
+    Ok(selected)
 }
 
 fn ensure_core_digests_verified(report: &yysls_config::DigestVerificationReport) -> Result<()> {
@@ -403,13 +423,13 @@ fn main() -> Result<()> {
         "pack" => {
             let input = args.get(1).map(PathBuf::from).context(usage())?;
             let output = args.get(2).map(PathBuf::from).context(usage())?;
-            let fights = parse_fights_flag(&args[3..]);
+            let fights = parse_fights_flag(&args[3..])?;
             cmd_pack(&input, &output, fights)
         }
         "preparse" => {
             let input = args.get(1).map(PathBuf::from).context(usage())?;
             let output = args.get(2).map(PathBuf::from).context(usage())?;
-            let fights = parse_fights_flag(&args[3..]);
+            let fights = parse_fights_flag(&args[3..])?;
             cmd_preparse(&input, &output, fights)
         }
         "diff-parsed" => {
@@ -572,5 +592,42 @@ mod tests {
             current_line.contains(&format!("personal_rules={}", v49.personal_buff_ids.len())),
             "missing 20261225 personal_rules in: {current_line}"
         );
+    }
+
+    #[test]
+    fn parse_fights_flag_accepts_space_and_equals_and_rejects_empty_or_unknown_args() {
+        let to_args = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|s| (*s).to_string()).collect()
+        };
+
+        assert_eq!(parse_fights_flag(&to_args(&[])).unwrap(), None);
+        assert_eq!(
+            parse_fights_flag(&to_args(&["--fights", "001, 002"])).unwrap(),
+            Some(vec!["001".to_string(), "002".to_string()])
+        );
+        assert_eq!(
+            parse_fights_flag(&to_args(&["--fights=001,003"])).unwrap(),
+            Some(vec!["001".to_string(), "003".to_string()])
+        );
+        assert_eq!(
+            parse_fights_flag(&to_args(&["--fights= battles/002 , , battles/004 "])).unwrap(),
+            Some(vec!["battles/002".to_string(), "battles/004".to_string()])
+        );
+
+        // Missing value or empty fight list must bail instead of returning None
+        assert!(parse_fights_flag(&to_args(&["--fights"])).is_err());
+        assert!(parse_fights_flag(&to_args(&["--fights", ""])).is_err());
+        assert!(parse_fights_flag(&to_args(&["--fights", " , , "])).is_err());
+        assert!(parse_fights_flag(&to_args(&["--fights="])).is_err());
+        assert!(parse_fights_flag(&to_args(&["--fights= , "])).is_err());
+        assert!(parse_fights_flag(&to_args(&["--fights", "--other"])).is_err());
+
+        // Unknown / misspelled trailing flags or positional args must bail
+        assert!(parse_fights_flag(&to_args(&["--fight", "002"])).is_err());
+        assert!(parse_fights_flag(&to_args(&["--fight=002"])).is_err());
+        assert!(parse_fights_flag(&to_args(&["--unknown"])).is_err());
+        assert!(parse_fights_flag(&to_args(&["extra_positional"])).is_err());
+        assert!(parse_fights_flag(&to_args(&["--fights=001", "--unknown"])).is_err());
+        assert!(parse_fights_flag(&to_args(&["--fights", "001", "extra"])).is_err());
     }
 }

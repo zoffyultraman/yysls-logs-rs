@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-const PRUNING_TOMBSTONE_PREFIX: &str = ".pruning-";
+pub const PRUNING_TOMBSTONE_PREFIX: &str = ".pruning-";
 
 /// Strip Windows extended-length verbatim path prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``).
 pub fn normalize_windows_path(path: &Path) -> PathBuf {
@@ -346,6 +346,28 @@ fn next_pruning_tombstone_path(logs_root: &Path, raw_name: &OsStr) -> PathBuf {
     logs_root.join(fallback_name)
 }
 
+/// Atomically rename `dir` to a unique sibling `.pruning-<name>` tombstone directory
+/// and then delete the tombstone recursively.
+///
+/// On Windows, open handles inside `dir` lacking `FILE_SHARE_DELETE` fail the initial
+/// `fs::rename` atomically before any child files (such as `capture/completion.json`)
+/// are unlinked, preventing corrupted half-deleted zombie session directories.
+pub fn atomic_remove_dir_via_tombstone(dir: &Path) -> std::io::Result<()> {
+    let Some(raw_name) = dir.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot remove directory without file name",
+        ));
+    };
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tombstone = next_pruning_tombstone_path(parent, raw_name);
+    fs::rename(dir, &tombstone)?;
+    fs::remove_dir_all(&tombstone)
+}
+
 /// Prune the oldest completed session directories under `logs_root` when total disk usage
 /// exceeds `max_total_bytes`.
 ///
@@ -375,7 +397,6 @@ pub fn prune_old_completed_sessions(
     struct SessionEntry {
         path: PathBuf,
         name: String,
-        raw_name: OsString,
         size: u64,
         mtime: SystemTime,
     }
@@ -391,8 +412,7 @@ pub fn prune_old_completed_sessions(
             continue;
         }
         let path = entry.path();
-        let raw_name = entry.file_name();
-        let name = raw_name.to_string_lossy().to_string();
+        let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(PRUNING_TOMBSTONE_PREFIX) {
             let _ = fs::remove_dir_all(&path);
             continue;
@@ -406,7 +426,6 @@ pub fn prune_old_completed_sessions(
         sessions.push(SessionEntry {
             path,
             name,
-            raw_name,
             size,
             mtime,
         });
@@ -431,11 +450,7 @@ pub fn prune_old_completed_sessions(
         if !entry.path.join("capture").join("completion.json").is_file() {
             continue;
         }
-        let tombstone = next_pruning_tombstone_path(logs_root, &entry.raw_name);
-        if fs::rename(&entry.path, &tombstone).is_err() {
-            continue;
-        }
-        if fs::remove_dir_all(&tombstone).is_ok() {
+        if atomic_remove_dir_via_tombstone(&entry.path).is_ok() {
             total_bytes = total_bytes.saturating_sub(entry.size);
             deleted_count += 1;
             freed_bytes = freed_bytes.saturating_add(entry.size);
@@ -807,6 +822,36 @@ impl LedgerWriter {
             if let Err(e) = w.flush() {
                 if first_err.is_none() {
                     first_err = Some(e.into());
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    pub fn close_file(&mut self, path: &Path) -> Result<()> {
+        if let Some(mut w) = self.files.remove(path) {
+            w.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn close_dir(&mut self, dir: &Path) -> Result<()> {
+        let keys: Vec<PathBuf> = self
+            .files
+            .keys()
+            .filter(|path| path.starts_with(dir))
+            .cloned()
+            .collect();
+        let mut first_err: Option<anyhow::Error> = None;
+        for key in keys {
+            if let Some(mut w) = self.files.remove(&key) {
+                if let Err(e) = w.flush() {
+                    if first_err.is_none() {
+                        first_err = Some(e.into());
+                    }
                 }
             }
         }

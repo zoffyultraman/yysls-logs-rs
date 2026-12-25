@@ -7,7 +7,7 @@
 //!   and full Chinese IME input support (zero synchronous Win32 drag re-entrancy!).
 
 use gpui::Window;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use yysls_types::ClickThroughMode;
 
@@ -51,6 +51,7 @@ struct SubclassState {
     click_through: AtomicBool,
     no_activate: AtomicBool,
     quitting: AtomicBool,
+    prev_foreground_hwnd: AtomicIsize,
 }
 
 #[derive(Clone)]
@@ -61,11 +62,58 @@ pub struct Win32OverlayHandle {
 
 impl Win32OverlayHandle {
     pub fn set_click_through(&self, locked: bool, _mode: ClickThroughMode) {
-        self.state.click_through.store(locked, Ordering::Relaxed);
-        self.state.no_activate.store(locked, Ordering::Relaxed);
         #[cfg(windows)]
         unsafe {
-            apply_window_ex_style(self.hwnd(), locked, locked, true);
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, IsWindow, IsWindowVisible, SetForegroundWindow,
+            };
+
+            let overlay_hwnd = self.hwnd();
+            if !locked {
+                let fg = GetForegroundWindow();
+                let snap = if !fg.is_null()
+                    && fg != overlay_hwnd
+                    && IsWindow(fg) != 0
+                    && IsWindowVisible(fg) != 0
+                {
+                    fg
+                } else {
+                    find_visible_game_window(overlay_hwnd)
+                };
+                self.state
+                    .prev_foreground_hwnd
+                    .store(snap as isize, Ordering::Relaxed);
+            }
+
+            self.state.click_through.store(locked, Ordering::Relaxed);
+            self.state.no_activate.store(locked, Ordering::Relaxed);
+            apply_window_ex_style(overlay_hwnd, locked, locked, true);
+
+            if locked && GetForegroundWindow() == overlay_hwnd {
+                let saved = self.state.prev_foreground_hwnd.swap(0, Ordering::Relaxed)
+                    as windows_sys::Win32::Foundation::HWND;
+                let target_hwnd = if !saved.is_null()
+                    && saved != overlay_hwnd
+                    && IsWindow(saved) != 0
+                    && IsWindowVisible(saved) != 0
+                {
+                    saved
+                } else {
+                    find_visible_game_window(overlay_hwnd)
+                };
+                if !target_hwnd.is_null()
+                    && target_hwnd != overlay_hwnd
+                    && IsWindow(target_hwnd) != 0
+                    && IsWindowVisible(target_hwnd) != 0
+                {
+                    let _ = SetForegroundWindow(target_hwnd);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.state.click_through.store(locked, Ordering::Relaxed);
+            self.state.no_activate.store(locked, Ordering::Relaxed);
         }
     }
 
@@ -240,6 +288,7 @@ pub fn attach_fullscreen_overlay(
             click_through: AtomicBool::new(initial_locked),
             no_activate: AtomicBool::new(initial_locked),
             quitting: AtomicBool::new(false),
+            prev_foreground_hwnd: AtomicIsize::new(0),
         });
 
         unsafe {
@@ -283,33 +332,19 @@ pub fn attach_fullscreen_overlay(
 const SUBCLASS_ID: usize = 0x5959_4C53; // "YYLS"
 
 #[cfg(windows)]
-unsafe fn is_game_or_overlay_foreground(
-    overlay_hwnd: windows_sys::Win32::Foundation::HWND,
-    cache: &mut ForegroundGameCache,
-) -> bool {
+unsafe fn is_yysls_game_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() {
+        if hwnd.is_null() {
             return false;
         }
-        if fg == overlay_hwnd {
-            return true;
-        }
-        let fg_raw = fg as isize;
-        if fg_raw == cache.last_hwnd {
-            return cache.last_is_game;
-        }
-
         let mut pid: u32 = 0;
-        GetWindowThreadProcessId(fg, &mut pid);
+        GetWindowThreadProcessId(hwnd, &mut pid);
         let mut is_game = false;
         if pid != 0 {
             let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -325,6 +360,68 @@ unsafe fn is_game_or_overlay_foreground(
                 CloseHandle(proc);
             }
         }
+        is_game
+    }
+}
+
+#[cfg(windows)]
+unsafe fn find_visible_game_window(
+    overlay_hwnd: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, IsIconic, IsWindow, IsWindowVisible,
+    };
+
+    unsafe {
+        let mut cur: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
+        let mut fallback_iconic: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
+        for _ in 0..4096 {
+            cur = FindWindowExW(
+                std::ptr::null_mut(),
+                cur,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if cur.is_null() {
+                break;
+            }
+            if cur == overlay_hwnd || IsWindow(cur) == 0 || IsWindowVisible(cur) == 0 {
+                continue;
+            }
+            if is_yysls_game_window(cur) {
+                if IsIconic(cur) == 0 {
+                    return cur;
+                }
+                if fallback_iconic.is_null() {
+                    fallback_iconic = cur;
+                }
+            }
+        }
+        fallback_iconic
+    }
+}
+
+#[cfg(windows)]
+unsafe fn is_game_or_overlay_foreground(
+    overlay_hwnd: windows_sys::Win32::Foundation::HWND,
+    cache: &mut ForegroundGameCache,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        if fg == overlay_hwnd {
+            return true;
+        }
+        let fg_raw = fg as isize;
+        if fg_raw == cache.last_hwnd {
+            return cache.last_is_game;
+        }
+
+        let is_game = is_yysls_game_window(fg);
         cache.last_hwnd = fg_raw;
         cache.last_is_game = is_game;
         is_game
@@ -398,14 +495,29 @@ unsafe extern "system" fn overlay_subclass_proc(
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HTTRANSPARENT, MA_NOACTIVATE, SW_HIDE, ShowWindow, WM_CLOSE, WM_LBUTTONDOWN,
-        WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONDOWN,
+        HTTRANSPARENT, IsWindow, IsWindowVisible, MA_NOACTIVATE, SW_HIDE, ShowWindow, WM_ACTIVATE,
+        WM_CLOSE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
+        WM_RBUTTONDOWN,
     };
 
     unsafe {
         if dw_ref_data != 0 {
             let state = &*(dw_ref_data as *const SubclassState);
             match u_msg {
+                WM_ACTIVATE => {
+                    if (w_param & 0xffff) != 0 {
+                        let prev = l_param as windows_sys::Win32::Foundation::HWND;
+                        if !prev.is_null()
+                            && prev != hwnd
+                            && IsWindow(prev) != 0
+                            && IsWindowVisible(prev) != 0
+                        {
+                            state
+                                .prev_foreground_hwnd
+                                .store(prev as isize, Ordering::Relaxed);
+                        }
+                    }
+                }
                 WM_NCHITTEST => {
                     if state.click_through.load(Ordering::Relaxed) {
                         return HTTRANSPARENT as isize;

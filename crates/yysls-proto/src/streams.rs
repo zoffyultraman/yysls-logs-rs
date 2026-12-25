@@ -78,7 +78,7 @@ pub struct AttributeEvent {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BuffEvent {
     pub kind: String,
     #[serde(rename = "rawOperation")]
@@ -108,6 +108,10 @@ pub struct BuffEvent {
         skip_serializing_if = "Option::is_none"
     )]
     pub start_ts_changed: Option<bool>,
+    #[serde(rename = "skill_id", default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<i64>,
+    #[serde(rename = "completeFields", default)]
+    pub complete_fields: bool,
     #[serde(rename = "sourceActorHash")]
     pub source_actor_hash: Option<ActorId>,
     #[serde(rename = "sourceChanged")]
@@ -311,8 +315,19 @@ struct BuffInstanceState {
     charge_level: Option<i64>,
     duration: Option<f64>,
     raw_start_ts: Option<f64>,
+    skill_id: Option<i64>,
     source: Option<ActorId>,
+    has_fromid: bool,
     resource_change_remaining: Option<f64>,
+}
+
+impl BuffInstanceState {
+    fn complete_fields(&self) -> bool {
+        self.buff_no.is_some()
+            && self.has_fromid
+            && self.duration.is_some()
+            && self.raw_start_ts.is_some()
+    }
 }
 
 struct SpaceState {
@@ -1561,6 +1576,8 @@ impl ProtoDecoderWorker {
 
         let mut pending_group: Option<(RawBuffRow, Vec<RawBuffRow>)> = None;
         let mut pending_res: BTreeMap<(ActorId, i64), Option<f64>> = BTreeMap::new();
+        let mut bag_snapshot_priors: FxHashMap<(ActorId, String, String), BuffInstanceState> =
+            FxHashMap::default();
 
         for item in items {
             match item {
@@ -1570,7 +1587,13 @@ impl ProtoDecoderWorker {
                 } => {
                     if self.monitor_identity != Some(actor) {
                         if let Some((root, children)) = pending_group.take() {
-                            self.process_buff_group(root, children, &mut pending_res, out);
+                            self.process_buff_group(
+                                root,
+                                children,
+                                &mut pending_res,
+                                &mut bag_snapshot_priors,
+                                out,
+                            );
                         }
                         self.monitor_identity = Some(actor);
                         out.monitor_events.push(MonitorControlEvent::Identity {
@@ -1581,10 +1604,36 @@ impl ProtoDecoderWorker {
                 }
                 BuffWalkItem::InvalidateBag { actor, bag, reason } => {
                     if let Some((root, children)) = pending_group.take() {
-                        self.process_buff_group(root, children, &mut pending_res, out);
+                        self.process_buff_group(
+                            root,
+                            children,
+                            &mut pending_res,
+                            &mut bag_snapshot_priors,
+                            out,
+                        );
                     }
-                    self.buff_states
-                        .retain(|(act, b, _), _| !(*act == actor && b == &bag));
+                    if reason == "bag_snapshot" {
+                        let removed_keys: Vec<(ActorId, String, String)> = self
+                            .buff_states
+                            .keys()
+                            .filter(|(act, b, _)| *act == actor && b == &bag)
+                            .cloned()
+                            .collect();
+                        if !removed_keys.is_empty() {
+                            bag_snapshot_priors
+                                .retain(|(act, b, _), _| !(*act == actor && b == &bag));
+                            for k in removed_keys {
+                                if let Some(st) = self.buff_states.remove(&k) {
+                                    bag_snapshot_priors.insert(k, st);
+                                }
+                            }
+                        }
+                    } else {
+                        self.buff_states
+                            .retain(|(act, b, _), _| !(*act == actor && b == &bag));
+                        bag_snapshot_priors
+                            .retain(|(act, b, _), _| !(*act == actor && b == &bag));
+                    }
                     out.monitor_events.push(MonitorControlEvent::Invalidate {
                         target_actor_hash: Some(actor),
                         bag: Some(bag),
@@ -1593,10 +1642,17 @@ impl ProtoDecoderWorker {
                 }
                 BuffWalkItem::InvalidateBuffsData { actor, reason } => {
                     if let Some((root, children)) = pending_group.take() {
-                        self.process_buff_group(root, children, &mut pending_res, out);
+                        self.process_buff_group(
+                            root,
+                            children,
+                            &mut pending_res,
+                            &mut bag_snapshot_priors,
+                            out,
+                        );
                     }
                     pending_res.retain(|(act, _), _| *act != actor);
                     self.buff_states.retain(|(act, _, _), _| *act != actor);
+                    bag_snapshot_priors.retain(|(act, _, _), _| *act != actor);
                     for bag_name in ["ac_buffs", "oc_buffs"] {
                         out.monitor_events.push(MonitorControlEvent::Invalidate {
                             target_actor_hash: Some(actor),
@@ -1611,7 +1667,13 @@ impl ProtoDecoderWorker {
                     }
                     if r.path_len == 3 {
                         if let Some((root, children)) = pending_group.take() {
-                            self.process_buff_group(root, children, &mut pending_res, out);
+                            self.process_buff_group(
+                                root,
+                                children,
+                                &mut pending_res,
+                                &mut bag_snapshot_priors,
+                                out,
+                            );
                         }
                         pending_group = Some((r, Vec::new()));
                     } else {
@@ -1630,6 +1692,7 @@ impl ProtoDecoderWorker {
                                     old_root,
                                     old_children,
                                     &mut pending_res,
+                                    &mut bag_snapshot_priors,
                                     out,
                                 );
                             }
@@ -1642,7 +1705,13 @@ impl ProtoDecoderWorker {
                 }
                 BuffWalkItem::ResourceRow(rr) => {
                     if let Some((root, children)) = pending_group.take() {
-                        self.process_buff_group(root, children, &mut pending_res, out);
+                        self.process_buff_group(
+                            root,
+                            children,
+                            &mut pending_res,
+                            &mut bag_snapshot_priors,
+                            out,
+                        );
                     }
                     if let Some(actor) = rr.actor {
                         pending_res.insert((actor, rr.resource_code), rr.remaining);
@@ -1652,7 +1721,37 @@ impl ProtoDecoderWorker {
         }
 
         if let Some((root, children)) = pending_group.take() {
-            self.process_buff_group(root, children, &mut pending_res, out);
+            self.process_buff_group(
+                root,
+                children,
+                &mut pending_res,
+                &mut bag_snapshot_priors,
+                out,
+            );
+        }
+
+        // If >1 distinct active buff instances on the same actor share a `resource_code`,
+        // `res_changed_record` is ambiguous and any preserved `resource_change_remaining` must clear.
+        let mut active_res_instances: BTreeMap<(ActorId, i64), (FxHashSet<String>, bool)> =
+            BTreeMap::new();
+        for ((act, _, inst), st) in &self.buff_states {
+            if let Some(res_code) = st
+                .buff_no
+                .and_then(|no| self.resource_rules.get(&no).copied())
+            {
+                let entry = active_res_instances
+                    .entry((*act, res_code))
+                    .or_insert_with(|| (FxHashSet::default(), false));
+                entry.0.insert(inst.clone());
+                if st.resource_change_remaining.is_some() {
+                    entry.1 = true;
+                }
+            }
+        }
+        for ((act, res_code), (insts, any_has_rem)) in active_res_instances {
+            if insts.len() > 1 && any_has_rem {
+                pending_res.entry((act, res_code)).or_insert(None);
+            }
         }
 
         // Apply coalesced `res_changed_record` updates (e.g. resource -2 for Blood Sacrifice 1870156)
@@ -1701,6 +1800,8 @@ impl ProtoDecoderWorker {
                             .raw_start_ts
                             .map(|s| s * 0.1 + 1_576_080_000.0),
                         start_ts_changed: Some(false),
+                        skill_id: st.skill_id,
+                        complete_fields: st.complete_fields(),
                         source_actor_hash: st.source,
                         source_changed: false,
                         resource_change_remaining: effective_rem,
@@ -1718,12 +1819,22 @@ impl ProtoDecoderWorker {
         root: RawBuffRow,
         children: Vec<RawBuffRow>,
         pending_res: &mut BTreeMap<(ActorId, i64), Option<f64>>,
+        bag_snapshot_priors: &mut FxHashMap<(ActorId, String, String), BuffInstanceState>,
         out: &mut DecodedRpcOutput,
     ) {
         let Some(actor) = root.actor else { return };
         let key = (actor, root.bag.clone(), root.instance_key.clone());
-        let before = self.buff_states.get(&key).cloned().unwrap_or_default();
         let op = root.oper;
+        let before = self
+            .buff_states
+            .get(&key)
+            .cloned()
+            .or_else(|| {
+                matches!(op, Some(11) | Some(49) | Some(4))
+                    .then(|| bag_snapshot_priors.get(&key).cloned())
+                    .flatten()
+            })
+            .unwrap_or_default();
         let mut next = if matches!(op, Some(11) | Some(49)) {
             BuffInstanceState::default()
         } else {
@@ -1769,8 +1880,13 @@ impl ProtoDecoderWorker {
                         }
                         next.raw_start_ts = v;
                     }
+                    "skill_id" => {
+                        tracked_field_touched = true;
+                        next.skill_id = val.as_i64();
+                    }
                     "fromid" => {
                         tracked_field_touched = true;
+                        next.has_fromid = true;
                         let v = match val {
                             PropScalar::Bytes(b) if !b.is_empty() => Some(hash_actor_id(&b)),
                             _ => None,
@@ -1791,8 +1907,31 @@ impl ProtoDecoderWorker {
         if op.is_none() && !tracked_field_touched {
             return;
         }
+        let same_core_as_before = before.buff_no.is_some()
+            && next.buff_no == before.buff_no
+            && next.duration == before.duration
+            && next.raw_start_ts == before.raw_start_ts
+            && next.source == before.source;
         if core_changed {
             next.resource_change_remaining = None;
+        } else if matches!(op, Some(11) | Some(49)) && same_core_as_before {
+            let res_code = next
+                .buff_no
+                .and_then(|no| self.resource_rules.get(&no).copied());
+            let other_active_shares_res = res_code.is_some_and(|rc| {
+                self.buff_states.iter().any(|((a, _, inst), st)| {
+                    *a == actor
+                        && inst != &root.instance_key
+                        && st.buff_no.and_then(|no| self.resource_rules.get(&no).copied())
+                            == Some(rc)
+                })
+            });
+            if !other_active_shares_res {
+                next.resource_change_remaining = before.resource_change_remaining;
+            }
+            if next.skill_id.is_none() {
+                next.skill_id = before.skill_id;
+            }
         }
 
         let kind = match op {
@@ -1835,6 +1974,8 @@ impl ProtoDecoderWorker {
             raw_start_timestamp: view.raw_start_ts,
             start_timestamp_seconds,
             start_ts_changed: Some(start_ts_changed),
+            skill_id: view.skill_id,
+            complete_fields: next.complete_fields(),
             source_actor_hash: view.source,
             source_changed: before.source.is_some() && before.source != view.source,
             resource_change_remaining: rem,
@@ -1846,8 +1987,10 @@ impl ProtoDecoderWorker {
 
         if op == Some(4) {
             self.buff_states.remove(&key);
+            bag_snapshot_priors.remove(&key);
         } else if kind == "unknown_operation" {
             self.buff_states.retain(|(a, _, _), _| *a != actor);
+            bag_snapshot_priors.retain(|(a, _, _), _| *a != actor);
             pending_res.retain(|(a, _), _| *a != actor);
             if self.monitor_identity == Some(actor) {
                 self.monitor_identity = None;
@@ -1861,6 +2004,7 @@ impl ProtoDecoderWorker {
                 });
             }
         } else {
+            bag_snapshot_priors.remove(&key);
             self.buff_states.insert(key, next);
         }
     }

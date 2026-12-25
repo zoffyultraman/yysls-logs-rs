@@ -585,6 +585,7 @@ pub struct OverlayCanvasView {
     active_marker_drag: Option<ActiveMarkerDrag>,
 
     locked: bool,
+    pending_blur: bool,
     npcap_missing: bool,
     update_state: UpdateUiState,
     hud: HudTheme,
@@ -656,6 +657,7 @@ impl OverlayCanvasView {
             active_drag: None,
             active_marker_drag: None,
             locked: initial_locked,
+            pending_blur: false,
             npcap_missing,
             update_state: UpdateUiState::Idle,
             hud: HudTheme::default(),
@@ -692,6 +694,7 @@ impl OverlayCanvasView {
         self.locked = locked;
         self.fight_menu_open = false;
         if locked {
+            self.pending_blur = true;
             self.active_drag = None;
             self.active_marker_drag = None;
             self.buff_editing = false;
@@ -1122,10 +1125,12 @@ impl OverlayCanvasView {
                         // Fire ToggleLock on mouse_up so GPUI releases Win32 mouse capture cleanly
                         // before switching into WS_EX_LAYERED | WS_EX_TRANSPARENT Combat Mode!
                         hud_pill_scaled("进入战斗态 (Alt+L)", true, hud, s)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.blur();
                                 cx.stop_propagation();
                             })
-                            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                                window.blur();
                                 cx.stop_propagation();
                                 let _ = tx_lock.send_blocking(AppCommand::ToggleLock);
                             }),
@@ -2164,39 +2169,62 @@ impl OverlayCanvasView {
                             ),
                     )
                 })
-                // Identity conflict selector (config mode only)
-                .when(!locked && self.buff_live.identity_conflict, |el| {
-                    let active_id = self.buff_live.active_self_actor;
-                    el.child(
-                        div()
-                            .px(sp(6.0))
-                            .py(sp(4.0))
-                            .rounded(sp(4.0))
-                            .bg(rgba(0x3D26_08CC))
-                            .border_1()
-                            .border_color(hud.alert_amber)
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(sp(4.0))
-                            .child(
-                                div()
-                                    .text_size(sp(10.5))
-                                    .text_color(hud.alert_amber)
-                                    .child("锁定本人:"),
-                            )
-                            .children(self.buff_live.identity_candidates.iter().map(|cand| {
-                                let is_sel = active_id == Some(cand.actor_id);
-                                let tx = tx_root.clone();
-                                let aid = cand.actor_id;
-                                hud_pill_scaled(cand.label.clone(), is_sel, hud, ctl_s)
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = tx.send_blocking(AppCommand::PinSelfActor(aid));
-                                    })
-                            })),
-                    )
-                })
+                // Identity conflict selector & pin switcher/reset (config mode only)
+                .when(
+                    !locked
+                        && (self.buff_live.identity_conflict
+                            || self.buff_live.pinned_self_actor.is_some()),
+                    |el| {
+                        let pinned_id = self.buff_live.pinned_self_actor;
+                        let active_id = self.buff_live.active_self_actor;
+                        let tx_clear = tx_root.clone();
+                        el.child(
+                            div()
+                                .px(sp(6.0))
+                                .py(sp(4.0))
+                                .rounded(sp(4.0))
+                                .bg(rgba(0x3D26_08CC))
+                                .border_1()
+                                .border_color(hud.alert_amber)
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(sp(4.0))
+                                .child(
+                                    div()
+                                        .text_size(sp(10.5))
+                                        .text_color(hud.alert_amber)
+                                        .child(if pinned_id.is_some() {
+                                            "本人已锁:"
+                                        } else {
+                                            "锁定本人:"
+                                        }),
+                                )
+                                .children(self.buff_live.identity_candidates.iter().map(|cand| {
+                                    let is_sel = active_id == Some(cand.actor_id);
+                                    let is_pinned = pinned_id == Some(cand.actor_id);
+                                    let tx = tx_root.clone();
+                                    let aid = cand.actor_id;
+                                    hud_pill_scaled(cand.label.clone(), is_sel, hud, ctl_s)
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let next = if is_pinned { None } else { Some(aid) };
+                                            let _ = tx.send_blocking(AppCommand::PinSelfActor(next));
+                                        })
+                                }))
+                                .when(pinned_id.is_some(), |bar| {
+                                    bar.child(
+                                        hud_pill_scaled("重置自动", false, hud, ctl_s)
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let _ = tx_clear
+                                                    .send_blocking(AppCommand::PinSelfActor(None));
+                                            }),
+                                    )
+                                }),
+                        )
+                    },
+                )
                 // Live Active Buff Cards (partitioned: upper Jade Self-Buffs / lower Cinnabar Boss-Debuffs)
                 .when(!editing, |el| {
                     let (self_cards, boss_cards) = partition_buff_cards(&self.buff_live.cards);
@@ -3347,7 +3375,11 @@ impl OverlayCanvasView {
 }
 
 impl Render for OverlayCanvasView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_blur {
+            self.pending_blur = false;
+            window.blur();
+        }
         let locked = self.locked;
         let font = self.theme.font_family.clone();
 
@@ -3713,9 +3745,13 @@ fn render_buff_section_header(is_boss: bool, count: usize, scale: f32) -> gpui::
 
 fn render_buff_card(card: &ActiveBuffCard, hud: HudTheme, scale: f32) -> gpui::Div {
     let sp = |v: f32| px(v * scale);
-    let progress = (card.remaining_secs / card.duration_secs).clamp(0.0, 1.0);
-    let urgent_red = card.remaining_secs < 3.0;
-    let warn_amber = !urgent_red && card.remaining_secs < 6.0;
+    let progress = if card.remaining_known {
+        (card.remaining_secs / card.duration_secs).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let urgent_red = card.remaining_known && card.remaining_secs < 3.0;
+    let warn_amber = card.remaining_known && !urgent_red && card.remaining_secs < 6.0;
 
     let (card_bg, bar_color, border_col, time_color, track_bg, badge_bg, badge_border, badge_fg, badge_label, detail_fg) =
         if card.is_boss {
@@ -3869,8 +3905,16 @@ fn render_buff_card(card: &ActiveBuffCard, hud: HudTheme, scale: f32) -> gpui::D
                         .font_family(MONO_FONT)
                         .text_size(sp(13.5))
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(time_color)
-                        .child(format!("{:.1}s", card.remaining_secs)),
+                        .text_color(if card.remaining_known {
+                            time_color
+                        } else {
+                            hud.text_secondary
+                        })
+                        .child(if card.remaining_known {
+                            format!("{:.1}s", card.remaining_secs)
+                        } else {
+                            "--".to_string()
+                        }),
                 ),
         )
         .child(
@@ -4199,6 +4243,7 @@ mod tests {
             title: key.to_string(),
             detail: String::new(),
             remaining_secs: 10.0,
+            remaining_known: true,
             duration_secs: 15.0,
             stacks: None,
             accent_rgb: 0x52c4b8,

@@ -1402,7 +1402,7 @@ mod tests {
 
     #[test]
     fn schema_dict_from_runtime_names_validates_invariants_and_core_keys() {
-        assert_eq!(REQUIRED_CORE_SCHEMA_KEYS.len(), 59);
+        assert_eq!(REQUIRED_CORE_SCHEMA_KEYS.len(), 60);
 
         let build_valid = || {
             let mut non_empty: Vec<String> = REQUIRED_CORE_SCHEMA_KEYS
@@ -2756,5 +2756,333 @@ mod tests {
         let legacy = SchemaDictionary::load_for_build(&dir, None, None).unwrap();
         assert_eq!(legacy.profile_id, "legacy-preset10012");
         assert_eq!(legacy.preset_count, 10012);
+    }
+
+    #[test]
+    fn streams_bag_snapshot_preserves_unchanged_xueji_resource_state_and_tracks_skill_id_and_complete_fields()
+    {
+        use crate::msgpack_rpc::hash_actor_id;
+        use crate::streams::ProtoDecoderWorker;
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, ReflectMessage, Value};
+        use rustc_hash::FxHashMap;
+
+        let default_ev = BuffEvent::default();
+        assert_eq!(default_ev.skill_id, None);
+        assert!(!default_ev.complete_fields);
+
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&dir).unwrap();
+        let dict = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+        assert!(dict.index_of("skill_id").is_some());
+
+        let set_f = |m: &mut DynamicMessage, name: &str, v: Value| {
+            let f = m
+                .descriptor()
+                .fields()
+                .find(|fd| fd.name() == name)
+                .unwrap();
+            m.set_field(&f, v);
+        };
+        let sub_desc = |parent: &prost_reflect::MessageDescriptor, field: &str| {
+            let f = parent.fields().find(|fd| fd.name() == field).unwrap();
+            match f.kind() {
+                Kind::Message(d) => d,
+                _ => panic!("expected message field {field}"),
+            }
+        };
+
+        let aoi_prop_desc = schema.method_descriptor(10).unwrap().clone();
+        let prop_item_desc = sub_desc(&aoi_prop_desc, "props");
+        let prop_value_desc = sub_desc(&prop_item_desc, "name");
+        let prop_dict_desc = sub_desc(&prop_item_desc, "dict");
+        let create_desc = schema.method_descriptor(12).unwrap().clone();
+
+        let pv_sindex = |name: &str| {
+            let idx = dict.index_of(name).unwrap();
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "sindex", Value::U32(idx));
+            Value::Message(m)
+        };
+        let pv_bytes = |b: &[u8]| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "svalue", Value::Bytes(b.to_vec().into()));
+            Value::Message(m)
+        };
+        let pv_i64 = |v: i64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "ivalue", Value::I64(v));
+            Value::Message(m)
+        };
+        let pv_f64 = |v: f64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "dvalue", Value::F64(v));
+            Value::Message(m)
+        };
+        let encode_rpc = |mi: u16, msg: &DynamicMessage| {
+            let mut body = mi.to_le_bytes().to_vec();
+            body.extend_from_slice(&msg.encode_to_vec());
+            body
+        };
+
+        let mk_full_buff = |inst: &[u8],
+                            oper: u32,
+                            buff_no: i64,
+                            dur: Option<f64>,
+                            start_ts: Option<f64>,
+                            from_id: Option<&[u8]>,
+                            skill_id: Option<i64>| {
+            let mut items = Vec::new();
+            let mut no_item = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut no_item, "name", pv_sindex("No"));
+            set_f(&mut no_item, "value", pv_i64(buff_no));
+            items.push(Value::Message(no_item));
+            if let Some(d_val) = dur {
+                let mut dur_item = DynamicMessage::new(prop_item_desc.clone());
+                set_f(&mut dur_item, "name", pv_sindex("duration"));
+                set_f(&mut dur_item, "value", pv_f64(d_val));
+                items.push(Value::Message(dur_item));
+            }
+            if let Some(st_val) = start_ts {
+                let mut st_item = DynamicMessage::new(prop_item_desc.clone());
+                set_f(&mut st_item, "name", pv_sindex("start_ts"));
+                set_f(&mut st_item, "value", pv_f64(st_val));
+                items.push(Value::Message(st_item));
+            }
+            if let Some(src_bytes) = from_id {
+                let mut src_item = DynamicMessage::new(prop_item_desc.clone());
+                set_f(&mut src_item, "name", pv_sindex("fromid"));
+                set_f(&mut src_item, "value", pv_bytes(src_bytes));
+                items.push(Value::Message(src_item));
+            }
+            if let Some(sk) = skill_id {
+                let mut sk_item = DynamicMessage::new(prop_item_desc.clone());
+                set_f(&mut sk_item, "name", pv_sindex("skill_id"));
+                set_f(&mut sk_item, "value", pv_i64(sk));
+                items.push(Value::Message(sk_item));
+            }
+            let mut d = DynamicMessage::new(prop_dict_desc.clone());
+            set_f(&mut d, "item", Value::List(items));
+            let mut inst_item = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut inst_item, "oper", Value::U32(oper));
+            set_f(&mut inst_item, "name", pv_bytes(inst));
+            set_f(&mut inst_item, "dict", Value::Message(d));
+            inst_item
+        };
+
+        let mut rules = FxHashMap::default();
+        rules.insert(1870156u32, -2i64);
+        let mut worker = ProtoDecoderWorker::new(schema, dict, rules);
+
+        let mut create_p = DynamicMessage::new(create_desc);
+        set_f(&mut create_p, "name", Value::Bytes(b"Avatar".to_vec().into()));
+        set_f(&mut create_p, "id", Value::Bytes(b"player_xj".to_vec().into()));
+        set_f(&mut create_p, "guid", Value::U64(88));
+        worker.decode_body(&encode_rpc(12, &create_p)).unwrap();
+
+        // 1. Incomplete apply (missing `start_ts`) emits complete_fields == false, skill_id == Some(20101001).
+        let mut apply_inc = mk_full_buff(
+            b"inst_inc",
+            11,
+            1058032,
+            Some(150.0),
+            None,
+            Some(b"player_xj"),
+            Some(20101001),
+        );
+        set_f(
+            &mut apply_inc,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        let mut p_inc = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_inc, "guid", Value::U64(88));
+        set_f(&mut p_inc, "props", Value::List(vec![Value::Message(apply_inc)]));
+        let out_inc = worker.decode_body(&encode_rpc(10, &p_inc)).unwrap();
+        assert_eq!(out_inc.buff_events.len(), 1);
+        assert_eq!(out_inc.buff_events[0].skill_id, Some(20101001));
+        assert!(!out_inc.buff_events[0].complete_fields);
+
+        let inc_json = serde_json::to_value(&out_inc.buff_events[0]).unwrap();
+        assert_eq!(inc_json["skill_id"], serde_json::json!(20101001));
+        assert_eq!(inc_json["completeFields"], serde_json::json!(false));
+
+        // Direct field_patch supplying `start_ts` turns `complete_fields` true while keeping `skill_id`.
+        let mut st_patch = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut st_patch, "oper", Value::U32(7));
+        set_f(
+            &mut st_patch,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("ac_buffs"),
+                pv_bytes(b"inst_inc"),
+                pv_sindex("start_ts"),
+            ]),
+        );
+        set_f(&mut st_patch, "value", pv_f64(900.0));
+        let mut p_st = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_st, "guid", Value::U64(88));
+        set_f(&mut p_st, "props", Value::List(vec![Value::Message(st_patch)]));
+        let out_st = worker.decode_body(&encode_rpc(10, &p_st)).unwrap();
+        assert_eq!(out_st.buff_events[0].skill_id, Some(20101001));
+        assert!(out_st.buff_events[0].complete_fields);
+
+        // Removing `inst_inc` preserves `skill_id` and `complete_fields == true` on `remove_candidate`.
+        let mut rem_inc = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut rem_inc, "oper", Value::U32(4));
+        set_f(
+            &mut rem_inc,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut rem_inc, "name", pv_bytes(b"inst_inc"));
+        let mut p_rem_inc = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_rem_inc, "guid", Value::U64(88));
+        set_f(&mut p_rem_inc, "props", Value::List(vec![Value::Message(rem_inc)]));
+        let out_rem_inc = worker.decode_body(&encode_rpc(10, &p_rem_inc)).unwrap();
+        assert_eq!(out_rem_inc.buff_events[0].kind, "remove_candidate");
+        assert_eq!(out_rem_inc.buff_events[0].skill_id, Some(20101001));
+        assert!(out_rem_inc.buff_events[0].complete_fields);
+
+        // 2. Apply complete `血祭 (1870156)` + `res_changed_record[-2] = 0.0`.
+        let mut apply_xj = mk_full_buff(
+            b"xj_1",
+            11,
+            1870156,
+            Some(100.0),
+            Some(5000.0),
+            Some(b"player_xj"),
+            Some(99001),
+        );
+        set_f(
+            &mut apply_xj,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        let mut res_zero = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut res_zero, "oper", Value::U32(7));
+        set_f(
+            &mut res_zero,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("res_changed_record"),
+                pv_i64(-2),
+            ]),
+        );
+        set_f(&mut res_zero, "value", pv_f64(0.0));
+        let mut p_xj = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_xj, "guid", Value::U64(88));
+        set_f(
+            &mut p_xj,
+            "props",
+            Value::List(vec![Value::Message(apply_xj), Value::Message(res_zero)]),
+        );
+        let out_xj = worker.decode_body(&encode_rpc(10, &p_xj)).unwrap();
+        assert_eq!(out_xj.buff_events.len(), 2);
+        assert!(out_xj.buff_events[0].complete_fields);
+        assert_eq!(out_xj.buff_events[0].skill_id, Some(99001));
+        assert_eq!(out_xj.buff_events[1].kind, "field_patch");
+        assert_eq!(out_xj.buff_events[1].resource_change_success, Some(true));
+        assert_eq!(out_xj.buff_events[1].skill_id, Some(99001));
+        assert!(out_xj.buff_events[1].complete_fields);
+
+        // 3. Bag-level `ac_buffs` `bag_snapshot` (`oper = 49`) re-listing unchanged `xj_1`
+        // WITHOUT resending `res_changed_record` MUST preserve `resource_change_success = Some(true)`!
+        let mut snap_dict = DynamicMessage::new(prop_dict_desc.clone());
+        set_f(
+            &mut snap_dict,
+            "item",
+            Value::List(vec![Value::Message(mk_full_buff(
+                b"xj_1",
+                49,
+                1870156,
+                Some(100.0),
+                Some(5000.0),
+                Some(b"player_xj"),
+                Some(99001),
+            ))]),
+        );
+        let mut bag_snap = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut bag_snap, "oper", Value::U32(49));
+        set_f(
+            &mut bag_snap,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut bag_snap, "dict", Value::Message(snap_dict));
+        let mut p_bag_snap = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_bag_snap, "guid", Value::U64(88));
+        set_f(
+            &mut p_bag_snap,
+            "props",
+            Value::List(vec![Value::Message(bag_snap)]),
+        );
+        let out_bag_snap = worker.decode_body(&encode_rpc(10, &p_bag_snap)).unwrap();
+        assert_eq!(out_bag_snap.buff_events.len(), 1);
+        assert_eq!(out_bag_snap.buff_events[0].kind, "snapshot");
+        assert_eq!(out_bag_snap.buff_events[0].resource_change_remaining, Some(0.0));
+        assert_eq!(out_bag_snap.buff_events[0].resource_change_success, Some(true));
+        assert_eq!(out_bag_snap.buff_events[0].skill_id, Some(99001));
+        assert!(out_bag_snap.buff_events[0].complete_fields);
+
+        // 4. Bag-level `ac_buffs` `bag_snapshot` re-listing BOTH `xj_1` AND a second `1870156` (`xj_2`)
+        // creates multi-instance ambiguity -> clears `resource_change_remaining` to `None`!
+        let mut ambig_dict = DynamicMessage::new(prop_dict_desc.clone());
+        set_f(
+            &mut ambig_dict,
+            "item",
+            Value::List(vec![
+                Value::Message(mk_full_buff(
+                    b"xj_1",
+                    49,
+                    1870156,
+                    Some(100.0),
+                    Some(5000.0),
+                    Some(b"player_xj"),
+                    Some(99001),
+                )),
+                Value::Message(mk_full_buff(
+                    b"xj_2",
+                    49,
+                    1870156,
+                    Some(100.0),
+                    Some(5010.0),
+                    Some(b"player_xj"),
+                    None,
+                )),
+            ]),
+        );
+        let mut bag_snap_ambig = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut bag_snap_ambig, "oper", Value::U32(49));
+        set_f(
+            &mut bag_snap_ambig,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut bag_snap_ambig, "dict", Value::Message(ambig_dict));
+        let mut p_ambig = DynamicMessage::new(aoi_prop_desc);
+        set_f(&mut p_ambig, "guid", Value::U64(88));
+        set_f(
+            &mut p_ambig,
+            "props",
+            Value::List(vec![Value::Message(bag_snap_ambig)]),
+        );
+        let out_ambig = worker.decode_body(&encode_rpc(10, &p_ambig)).unwrap();
+        let xj1_key = hash_actor_id(b"xj_1").to_hex_16();
+        let last_xj1 = out_ambig
+            .buff_events
+            .iter()
+            .rev()
+            .find(|b| b.buff_instance_hash.as_deref() == Some(xj1_key.as_str()))
+            .unwrap();
+        assert_eq!(last_xj1.kind, "field_patch");
+        assert_eq!(last_xj1.resource_change_success, None);
     }
 }

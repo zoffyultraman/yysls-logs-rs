@@ -125,30 +125,45 @@ impl ActivityTracker {
         }
     }
 
-    fn observe(&mut self, r: &Value) {
+    fn observe(&mut self, r: &Value, resolved_target: Option<&str>) {
         let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let inst = r
+            .get("buffInstanceHash")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
         if kind.contains("clear")
             || kind.contains("aoi")
             || kind.contains("leave")
             || kind.contains("gap")
+            || (kind == "unknown_operation" && inst.is_empty())
         {
-            let actor = r
-                .get("targetActorHash")
-                .or_else(|| r.get("actorHash"))
-                .and_then(|v| v.as_str());
+            let actor = resolved_target.filter(|s| !s.is_empty()).or_else(|| {
+                r.get("targetActorHash")
+                    .or_else(|| r.get("actorHash"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            });
             self.open
                 .retain(|_, v| actor.is_some_and(|a| v.target_actor_hash != a));
             return;
         }
-        let target = r
-            .get("targetActorHash")
-            .and_then(|v| v.as_str())
+        let target = resolved_target
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                r.get("targetActorHash")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("");
         let bag = r.get("bag").and_then(|v| v.as_str()).unwrap_or("");
-        let inst = r
-            .get("buffInstanceHash")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        if kind == "unknown_operation" && bag.is_empty() {
+            self.open.retain(|k, v| {
+                !((target.is_empty() || v.target_actor_hash == target)
+                    && k.rsplit_once(':').is_some_and(|(_, k_inst)| k_inst == inst))
+            });
+            return;
+        }
         let key = format!("{target}:{bag}:{inst}");
         let ord = r.get("transportRecordOrdinal").and_then(|v| v.as_u64());
 
@@ -157,7 +172,7 @@ impl ActivityTracker {
             let Some(buff_no) = r.get("buffNo").and_then(|v| v.as_u64()).map(|n| n as u32) else {
                 return;
             };
-            let Some(skill_id) = r.get("skill_id").and_then(|v| v.as_i64()) else {
+            let Some(skill_id) = r.get("skill_id").and_then(json_as_i64) else {
                 return;
             };
             let Some(rule) = self.index.get(&(buff_no, skill_id)) else {
@@ -216,7 +231,7 @@ impl ActivityTracker {
             return;
         };
         let same_state = r.get("buffNo").and_then(|v| v.as_u64()) == Some(before.buff_no as u64)
-            && r.get("skill_id").and_then(|v| v.as_i64()) == Some(before.skill_id)
+            && r.get("skill_id").and_then(json_as_i64) == Some(before.skill_id)
             && target == before.target_actor_hash
             && r.get("sourceActorHash").and_then(|v| v.as_str())
                 == Some(before.source_actor_hash.as_str());
@@ -777,6 +792,11 @@ fn json_to_buff_event(r: &Value, is_20261225: bool) -> BuffEvent {
         resource_change_remaining: r.get("resourceChangeRemaining").and_then(|v| v.as_f64()),
         resource_change_success: r.get("resourceChangeSuccess").and_then(|v| v.as_bool()),
         start_ts_changed,
+        skill_id: r.get("skill_id").and_then(json_as_i64),
+        complete_fields: r
+            .get("completeFields")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -816,6 +836,7 @@ fn json_to_damage_event(r: &Value) -> Option<DamageHitEvent> {
 fn json_to_encounter_event(r: &Value) -> Option<EncounterEvent> {
     let kind = r.get("kind").and_then(|v| v.as_str())?;
     match kind {
+        "encounter-identity" => parse_identity_context(r).map(EncounterEvent::Identity),
         "boss-battle-state" => {
             let space_hash = r
                 .get("spaceHash")
@@ -1403,6 +1424,7 @@ fn compute_historical_attribution(
 
         let mut stream =
             SimpleRdpsStream::with_game_data_identity(Arc::clone(domain), gd_identity.clone());
+        let mut last_target: HashMap<String, ActorId> = HashMap::new();
         let mut results: HashMap<String, Value> = HashMap::new();
         let mut series: HashMap<String, Vec<Value>> = HashMap::new();
 
@@ -1431,7 +1453,18 @@ fn compute_historical_attribution(
                     stream.observe_attribute(&ev);
                 }
                 1 => {
-                    let ev = json_to_buff_event(&row, expected_is_20261225);
+                    let mut ev = json_to_buff_event(&row, expected_is_20261225);
+                    if let Some(inst) = ev
+                        .buff_instance_hash
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(target_id) = ev.target_actor_hash {
+                            last_target.insert(inst.to_string(), target_id);
+                        } else {
+                            ev.target_actor_hash = last_target.get(inst).copied();
+                        }
+                    }
                     stream.observe_buff_with_ordinal(&ev, obs_ms, Some(ord));
                 }
                 2 => {
@@ -2252,12 +2285,12 @@ where
     hint = 0;
     if reader.has("buff-events.jsonl") {
         reader.each_jsonl("buff-events.jsonl", None, &mut warnings, |r, _| {
-            activity_tracker.observe(&r);
             let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             let buff_no = r.get("buffNo").and_then(|v| v.as_u64()).map(|n| n as u32);
             let inst = r
                 .get("buffInstanceHash")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
             let target = if let Some(t) = r
                 .get("targetActorHash")
@@ -2271,6 +2304,7 @@ where
             } else {
                 inst.as_ref().and_then(|i| last_target.get(i).cloned())
             };
+            activity_tracker.observe(&r, target.as_deref());
             if buff_no.is_some_and(|b| timeline_rs.rules_by_id.contains_key(&b))
                 || kind == "remove_candidate"
                 || kind == "unknown_operation"
@@ -2659,5 +2693,56 @@ struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_to_buff_and_encounter_events_populate_skill_complete_fields_and_identity() {
+        let default_ev = BuffEvent::default();
+        assert_eq!(default_ev.skill_id, None);
+        assert!(!default_ev.complete_fields);
+
+        let row = json!({
+            "kind": "apply_candidate",
+            "bag": "ac_buffs",
+            "targetActorHash": "aaaa000000000001",
+            "sourceActorHash": "aaaa000000000001",
+            "buffInstanceHash": "inst-act-1",
+            "buffNo": 431000,
+            "skill_id": 20401004.0,
+            "completeFields": true,
+            "durationSeconds": 4.0,
+            "startTimestampSeconds": 100.0
+        });
+        let ev = json_to_buff_event(&row, true);
+        assert_eq!(ev.skill_id, Some(20401004));
+        assert!(ev.complete_fields);
+
+        let id_row = json!({
+            "kind": "encounter-identity",
+            "spaceHash": "dddd000000000001",
+            "dungeonSid": 278,
+            "dungeonGameId": 620,
+            "preset": 10487,
+            "npcs": [{
+                "actorHash": "cccc000000000009",
+                "entityClass": "Npc",
+                "npcTemplateNo": 24800015,
+                "serialId": 6,
+                "dungeonSerialId": 6
+            }]
+        });
+        match json_to_encounter_event(&id_row) {
+            Some(EncounterEvent::Identity(ctx)) => {
+                assert_eq!(ctx.preset, 10487);
+                assert_eq!(ctx.npcs.len(), 1);
+                assert_eq!(ctx.npcs[0].npc_template_no, Some(24800015));
+            }
+            other => panic!("expected EncounterEvent::Identity, got {other:?}"),
+        }
     }
 }

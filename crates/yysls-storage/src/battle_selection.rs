@@ -1145,7 +1145,13 @@ where
                         let initial = r.get("initial").and_then(|v| v.as_bool()).unwrap_or(false);
                         let prev_active = r.get("previousActive").and_then(|v| v.as_bool());
                         let space = r.get("spaceHash").and_then(|v| v.as_str());
-                        if active && !initial && prev_active == Some(false) {
+                        if initial {
+                            active_selected_space = None;
+                            flush_qi(&mut pending_qi, mw)?;
+                            mw.write_line(text)?;
+                            return Ok(true);
+                        }
+                        if active && prev_active == Some(false) {
                             let obs = r.get("observedAt").and_then(|v| v.as_str()).unwrap_or("");
                             if chosen_start_isos.contains(obs) {
                                 active_selected_space =
@@ -1157,7 +1163,7 @@ where
                             }
                             return Ok(true);
                         }
-                        if !active && !initial {
+                        if !active {
                             if let Some(ref active_sp) = active_selected_space {
                                 let matches_space = space.is_none()
                                     || active_sp.is_empty()

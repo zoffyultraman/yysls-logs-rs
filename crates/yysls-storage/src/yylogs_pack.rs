@@ -600,6 +600,24 @@ fn trim_ascii_ctrl(mut s: &[u8]) -> &[u8] {
     s
 }
 
+fn trim_json_whitespace(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if matches!(last, b' ' | b'\t' | b'\r' | b'\n') {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -1219,7 +1237,7 @@ where
                         }
                         bail!("日志单行过大：{rel}");
                     }
-                    let trimmed = trim_ascii_ctrl(body);
+                    let trimmed = trim_json_whitespace(body);
                     if !trimmed.is_empty() {
                         match std::str::from_utf8(trimmed)
                             .ok()

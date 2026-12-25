@@ -52,7 +52,7 @@ struct UiSnapshotBundle {
 enum EngineMsg {
     Capture(CaptureServiceEvent),
     CountdownTick,
-    PinSelfActor(yysls_types::ActorId),
+    PinSelfActor(Option<yysls_types::ActorId>),
     AddMonitorTarget { key: String, target: String },
     RemoveMonitorTarget { key: String, target: String },
     AddBossMarker(f32),
@@ -193,6 +193,7 @@ fn main() {
             cards: Vec::new(),
             selection: Vec::new(),
             active_self_actor: None,
+            pinned_self_actor: None,
             identity_candidates: Vec::new(),
             identity_conflict: false,
         });
@@ -344,7 +345,7 @@ fn main() {
                         }
                         EngineMsg::PinSelfActor(aid) => {
                             if let Some(engine) = engine_opt.as_mut() {
-                                engine.pin_self_actor(aid);
+                                engine.set_pinned_self_actor(aid);
                                 *dirty_any = true;
                                 *dirty_dps = true;
                                 *force_publish = true;
@@ -478,7 +479,8 @@ fn main() {
                                 boss: engine.snapshot_boss_hp(now),
                             };
                             cd_active.store(
-                                bundle.boss.qi_weak || !bundle.buff.cards.is_empty(),
+                                bundle.boss.qi_weak
+                                    || bundle.buff.cards.iter().any(|c| c.remaining_known),
                                 Ordering::Relaxed,
                             );
                             if let Ok(mut slot) = latest_slot.lock() {
@@ -601,6 +603,8 @@ fn main() {
             let initial_mode = ClickThroughMode::LayeredTransparent;
 
             let canvas_handle: Rc<RefCell<Option<Win32OverlayHandle>>> = Rc::new(RefCell::new(None));
+            let canvas_window_cell: Rc<RefCell<Option<gpui::AnyWindowHandle>>> =
+                Rc::new(RefCell::new(None));
             let canvas_view_cell: Rc<RefCell<Option<Entity<OverlayCanvasView>>>> =
                 Rc::new(RefCell::new(None));
             let shared_hotzone: SharedCombatHotZone =
@@ -611,6 +615,7 @@ fn main() {
 
             // 1. Open SINGLE full-screen transparent overlay canvas window
             let canvas_handle_win = Rc::clone(&canvas_handle);
+            let canvas_window_win = Rc::clone(&canvas_window_cell);
             let shared_handle_win = Arc::clone(&shared_handle_for_watch);
             let canvas_view_win = Rc::clone(&canvas_view_cell);
             let hotzone_win = Arc::clone(&shared_hotzone);
@@ -668,6 +673,7 @@ fn main() {
                         }
                         *canvas_handle_win.borrow_mut() = Some(h);
                     }
+                    *canvas_window_win.borrow_mut() = Some(window.window_handle());
                     *canvas_view_win.borrow_mut() = Some(view.clone());
                     // Override `gpui-component`'s default opaque theme background on `Root`
                     // so the full-screen DirectComposition canvas stays 100% per-pixel transparent!
@@ -816,16 +822,25 @@ fn main() {
                                 AppCommand::ToggleLock => {
                                     locked = !locked;
                                     locked_flag.store(locked, Ordering::Relaxed);
+                                    if let Some(cv) = canvas_view_cell.borrow().clone() {
+                                        cx.update(|cx| {
+                                            cv.update(cx, |v, cx| v.set_locked(locked, cx));
+                                        });
+                                    }
+                                    if locked {
+                                        if let Some(wh) = *canvas_window_cell.borrow() {
+                                            cx.update(|cx| {
+                                                let _ = cx.update_window(wh, |_, window, _| {
+                                                    window.blur();
+                                                });
+                                            });
+                                        }
+                                    }
                                     if let Some(h) = canvas_handle.borrow().as_ref() {
                                         h.set_click_through(locked, click_mode);
                                     }
                                     if let Some(item) = &_keep_tray_alive.lock_item {
                                         item.set_checked(locked);
-                                    }
-                                    if let Some(cv) = canvas_view_cell.borrow().clone() {
-                                        cx.update(|cx| {
-                                            cv.update(cx, |v, cx| v.set_locked(locked, cx));
-                                        });
                                     }
                                 }
                                 AppCommand::SetCombatHotZoneInteractive(interactive) => {

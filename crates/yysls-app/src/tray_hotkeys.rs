@@ -27,7 +27,7 @@ pub enum AppCommand {
     OpenNpcapDownload,
     CheckForUpdates { manual: bool },
     ApplyAvailableUpdate,
-    PinSelfActor(yysls_types::ActorId),
+    PinSelfActor(Option<yysls_types::ActorId>),
     AddMonitorTarget { key: String, target: String },
     RemoveMonitorTarget { key: String, target: String },
     AddBossMarker(f32),

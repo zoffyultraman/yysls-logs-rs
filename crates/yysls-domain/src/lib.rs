@@ -248,6 +248,8 @@ mod tests {
                 raw_start_timestamp: Some(100.0),
                 start_timestamp_seconds: None,
                 start_ts_changed: None,
+                skill_id: None,
+                complete_fields: false,
                 source_actor_hash: Some(healer),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -272,6 +274,8 @@ mod tests {
                 raw_start_timestamp: Some(101.0),
                 start_timestamp_seconds: None,
                 start_ts_changed: None,
+                skill_id: None,
+                complete_fields: false,
                 source_actor_hash: Some(dps),
                 source_changed: false,
                 resource_change_remaining: Some(0.0),
@@ -1064,6 +1068,8 @@ mod tests {
                 raw_start_timestamp: Some(10.0),
                 start_timestamp_seconds: None,
                 start_ts_changed: None,
+                skill_id: None,
+                complete_fields: false,
                 source_actor_hash: Some(healer),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -1096,6 +1102,8 @@ mod tests {
                 raw_start_timestamp: Some(20.0),
                 start_timestamp_seconds: None,
                 start_ts_changed: None,
+                skill_id: None,
+                complete_fields: false,
                 source_actor_hash: Some(outsider),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -1283,6 +1291,8 @@ mod tests {
                 raw_start_timestamp: Some(50.0),
                 start_timestamp_seconds: None,
                 start_ts_changed: None,
+                skill_id: None,
+                complete_fields: false,
                 source_actor_hash: Some(healer),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -1699,6 +1709,8 @@ mod tests {
                 raw_start_timestamp: Some(100.0),
                 start_timestamp_seconds: None,
                 start_ts_changed: None,
+                skill_id: None,
+                complete_fields: false,
                 source_actor_hash: Some(sup),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -1798,6 +1810,8 @@ mod tests {
                 raw_start_timestamp: Some(100.0),
                 start_timestamp_seconds: None,
                 start_ts_changed: None,
+                skill_id: None,
+                complete_fields: false,
                 source_actor_hash: Some(sup),
                 source_changed: false,
                 resource_change_remaining: None,
@@ -1963,6 +1977,8 @@ mod tests {
             raw_start_timestamp: Some(raw_start_ts),
             start_timestamp_seconds: None,
             start_ts_changed,
+            skill_id: None,
+            complete_fields: false,
             source_actor_hash: source,
             source_changed,
             resource_change_remaining: None,
@@ -4946,6 +4962,706 @@ mod tests {
         assert_eq!(
             cur.duration_seconds(150_000, true),
             (Some(25.0), "server-battle-state-received")
+        );
+    }
+
+    #[test]
+    fn rdps_xueji_preserves_resource_success_across_bag_snapshot_and_reports_zero_and_partial_mechanics()
+    {
+        let domain = load_domain();
+        let gd = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let dps = ActorId(0x6101);
+        let healer = ActorId(0x6102);
+        let boss = ActorId(0x9101);
+        let space = ActorId(0x5101);
+
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800004),
+                custom_value_id: Some(228000042),
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+
+        // Part A: Zero-credit observed `mechanic:xueji` (unknown resource state) is retained
+        // in `snapshot().mechanics` with `damage == 0.0`, `external_given == 0.0`, `partial == true`.
+        let mut s_zero = SimpleRdpsStream::with_game_data_identity(Arc::clone(&domain), gd.clone());
+        s_zero.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx.clone(),
+            },
+            "2026-12-25T10:00:00.000Z",
+            1_000_000,
+        );
+        s_zero.observe_buff_with_ordinal(
+            &mk_buff(
+                "apply_candidate",
+                dps,
+                Some(dps),
+                1870156,
+                1,
+                "xj_unknown",
+                10.0,
+                100.0,
+                Some(true),
+                false,
+            ),
+            1_000_100,
+            Some(1),
+        );
+        s_zero.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10_000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_200,
+            Some(2),
+        );
+        s_zero.observe_statistic(
+            149,
+            &[ActorStatisticRow {
+                id_hash: dps,
+                damage: 10_000.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+            "2026-12-25T10:00:00.300Z",
+            1_000_300,
+            Some(3),
+        );
+        let snap_zero = s_zero.snapshot();
+        assert_eq!(snap_zero.status, "estimated");
+        assert_eq!(snap_zero.difficulty, "challenge");
+        let xj_zero = snap_zero
+            .mechanics
+            .iter()
+            .find(|m| m.id == "mechanic:xueji")
+            .expect("observed zero-credit mechanic:xueji must be retained");
+        assert_eq!(xj_zero.damage, 0.0);
+        assert_eq!(xj_zero.external_given, 0.0);
+        assert!(xj_zero.partial);
+
+        // Part B: Active `血祭 (1870156)` with `resource_change_success == Some(true)` preserves
+        // `Some(true)` across BOTH `bag_snapshot` invalidation + `snapshot` (`None`) AND in-place
+        // `snapshot`, then turns `partial = true` when a `res_changed_record` clear `field_patch`
+        // resets `resource_change_success` to `None` before a later hit.
+        let mut stream = SimpleRdpsStream::with_game_data_identity(domain, gd);
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-25T10:00:00.000Z",
+            1_000_000,
+        );
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "apply_candidate",
+                dps,
+                Some(dps),
+                1870156,
+                1,
+                "xj_live",
+                10.0,
+                200.0,
+                Some(true),
+                false,
+            ),
+            1_000_100,
+            Some(1),
+        );
+        let mut rcs_patch = mk_buff(
+            "field_patch",
+            dps,
+            Some(dps),
+            1870156,
+            1,
+            "xj_live",
+            10.0,
+            200.0,
+            Some(false),
+            false,
+        );
+        rcs_patch.resource_change_remaining = Some(0.0);
+        rcs_patch.resource_change_success = Some(true);
+        stream.observe_buff_with_ordinal(&rcs_patch, 1_000_150, Some(2));
+
+        // 1. Live `bag_snapshot` invalidation followed by `snapshot` with `resource_change_success: None`.
+        stream.observe_monitor_invalidate_with_reason(
+            Some(dps),
+            Some("ac_buffs"),
+            1_000_200,
+            Some("bag_snapshot"),
+        );
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "snapshot",
+                dps,
+                Some(dps),
+                1870156,
+                1,
+                "xj_live",
+                10.0,
+                200.0,
+                Some(false),
+                false,
+            ),
+            1_000_200,
+            Some(3),
+        );
+
+        // 2. Offline JSONL replay in-place `snapshot` with `resource_change_success: None`.
+        stream.observe_buff_with_ordinal(
+            &mk_buff(
+                "snapshot",
+                dps,
+                Some(dps),
+                1870156,
+                1,
+                "xj_live",
+                10.0,
+                200.0,
+                Some(false),
+                false,
+            ),
+            1_000_250,
+            Some(4),
+        );
+
+        // Hit 1 under preserved `Some(true)` -> full +25% (0.25 / 1.25 = 2000.0) mechanic credit, partial == false!
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10_000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_300,
+            Some(5),
+        );
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 10_000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 5_000.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T10:00:00.400Z",
+            1_000_400,
+            Some(6),
+        );
+        let snap1 = stream.snapshot();
+        let xj1 = snap1
+            .mechanics
+            .iter()
+            .find(|m| m.id == "mechanic:xueji")
+            .unwrap();
+        assert!((xj1.external_given - 2_000.0).abs() < 1e-6);
+        assert_eq!(xj1.damage, 0.0);
+        assert!(!xj1.partial);
+
+        // 3. Explicit `res_changed_record`-clear `field_patch` (`resource_change_success: None`, no other change)
+        // resets `resource_change_success` back to `None`, making subsequent hit mark `partial = true`.
+        let clear_patch = mk_buff(
+            "field_patch",
+            dps,
+            Some(dps),
+            1870156,
+            1,
+            "xj_live",
+            10.0,
+            200.0,
+            Some(false),
+            false,
+        );
+        stream.observe_buff_with_ordinal(&clear_patch, 1_000_500, Some(7));
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10_000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_600,
+            Some(8),
+        );
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 20_000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 5_000.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T10:00:00.700Z",
+            1_000_700,
+            Some(9),
+        );
+        let snap2 = stream.snapshot();
+        let xj2 = snap2
+            .mechanics
+            .iter()
+            .find(|m| m.id == "mechanic:xueji")
+            .unwrap();
+        assert!((xj2.external_given - 2_000.0).abs() < 1e-6);
+        assert!(xj2.partial);
+    }
+
+    #[test]
+    fn rdps_bag_scoped_buffs_isolate_oc_buffs_deduplicate_mirrored_effects_and_handle_targetless_clears()
+    {
+        let domain = load_domain();
+        let gd = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let rs = domain.ruleset_for(&gd);
+        let absence_bno = *rs
+            .absence_buff_ids
+            .iter()
+            .next()
+            .expect("expected at least one absence personal buff id");
+
+        let mut stream = SimpleRdpsStream::with_game_data_identity(domain, gd);
+        let dps = ActorId(0x6201);
+        let healer = ActorId(0x6202);
+        let boss = ActorId(0x9201);
+        let space = ActorId(0x5201);
+
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800004),
+                custom_value_id: Some(228000042),
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-25T10:00:00.000Z",
+            1_000_000,
+        );
+
+        // Seed shield attribute and a personal absence on `dps`.
+        stream.observe_attribute(&AttributeEvent {
+            target_actor_hash: Some(dps),
+            target_class: Some("Avatar".to_string()),
+            attribute: Some("TOTAL_HP_SHIELD".to_string()),
+            initial: false,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(3500.0),
+            reason: None,
+        });
+        let mut p_abs = mk_buff(
+            "apply_candidate",
+            dps,
+            Some(dps),
+            absence_bno,
+            1,
+            "abs_1",
+            10.0,
+            50.0,
+            Some(true),
+            false,
+        );
+        p_abs.target_class = Some("Avatar".to_string());
+        stream.observe_buff_with_ordinal(&p_abs, 1_000_010, Some(1));
+        let mut p_abs_rem = p_abs.clone();
+        p_abs_rem.kind = "remove_candidate".to_string();
+        stream.observe_buff_with_ordinal(&p_abs_rem, 1_000_020, Some(2));
+        assert!(
+            stream
+                .actor_attrs(dps)
+                .unwrap()
+                .absent_personal_buffs
+                .contains(&absence_bno)
+        );
+
+        // 1. Apply 增伤·霖 (1058032) in BOTH `ac_buffs` and `oc_buffs` with the SAME `inst` ("shared_inst").
+        let mut ac_lin = mk_buff(
+            "apply_candidate",
+            dps,
+            Some(healer),
+            1058032,
+            1,
+            "shared_inst",
+            20.0,
+            100.0,
+            Some(true),
+            false,
+        );
+        ac_lin.target_class = Some("Avatar".to_string());
+        let mut oc_lin = ac_lin.clone();
+        oc_lin.bag = Some("oc_buffs".to_string());
+        stream.observe_buff_with_ordinal(&ac_lin, 1_000_100, Some(3));
+        stream.observe_buff_with_ordinal(&oc_lin, 1_000_100, Some(4));
+        assert_eq!(stream.active_buff_count(), 2);
+
+        // Baseline stat tick + hit + gap jump: mirrored `ac_buffs` + `oc_buffs` MUST deduplicate
+        // (never double-crediting `1058032` in either direct hits or gap reconstruction).
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 0.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 100.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T10:00:00.150Z",
+            1_000_150,
+            Some(5),
+        );
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10_000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_200,
+            Some(6),
+        );
+
+        // 2. Removing `oc_buffs` ("shared_inst") AND a bag-scoped `oc_buffs` clear (`inst: None`)
+        // MUST NOT remove `ac_buffs` ("shared_inst") and MUST NOT wipe `dps`'s shield or absence attrs!
+        let mut oc_rem = oc_lin.clone();
+        oc_rem.kind = "remove_candidate".to_string();
+        stream.observe_buff_with_ordinal(&oc_rem, 1_000_250, Some(7));
+        assert_eq!(stream.active_buff_count(), 1);
+
+        let oc_clear = BuffEvent {
+            kind: "bag_clear".to_string(),
+            bag: Some("oc_buffs".to_string()),
+            target_actor_hash: Some(dps),
+            ..Default::default()
+        };
+        stream.observe_buff_with_ordinal(&oc_clear, 1_000_260, Some(8));
+        assert_eq!(stream.active_buff_count(), 1);
+        assert_eq!(
+            stream.actor_attrs(dps).unwrap().total_shield_value,
+            Some(3500.0)
+        );
+        assert!(
+            stream
+                .actor_attrs(dps)
+                .unwrap()
+                .absent_personal_buffs
+                .contains(&absence_bno)
+        );
+
+        // Gap jump from 10_000 -> 20_000 still sees active `ac_buffs` 1058032!
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 20_000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 200.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T10:00:00.300Z",
+            1_000_300,
+            Some(9),
+        );
+        let snap = stream.snapshot();
+        assert_eq!(snap.status, "estimated");
+        let healer_row = snap.actors.iter().find(|a| a.id == healer).unwrap();
+        assert!(healer_row.external_given > 0.0);
+        assert!(healer_row.reconstructed_given > 0.0);
+        assert!((healer_row.external_given - healer_row.reconstructed_given * 2.0).abs() < 1e-6);
+
+        // 3. Targetless (`target_actor_hash: None`) clear (`inst: None, bag: None`) removes all buffs,
+        // closes `open_history`, and clears `absent_personal_buffs`.
+        let rev_before = stream.actor_buff_revision(dps);
+        let global_clear = BuffEvent {
+            kind: "aoi_leave".to_string(),
+            target_actor_hash: None,
+            bag: None,
+            buff_instance_hash: None,
+            ..Default::default()
+        };
+        stream.observe_buff_with_ordinal(&global_clear, 1_000_400, Some(10));
+        assert_eq!(stream.active_buff_count(), 0);
+        assert_eq!(stream.open_history_count(), 0);
+        assert!(stream.actor_buff_revision(dps) > rev_before);
+        assert!(
+            stream
+                .actor_attrs(dps)
+                .unwrap()
+                .absent_personal_buffs
+                .is_empty()
+        );
+
+        // 4. Targetless `unknown_operation` also clears all active buffs & open_history across actors.
+        stream.observe_buff_with_ordinal(&ac_lin, 1_000_500, Some(11));
+        assert_eq!(stream.active_buff_count(), 1);
+        assert_eq!(stream.open_history_count(), 1);
+        let global_unk = BuffEvent {
+            kind: "unknown_operation".to_string(),
+            raw_operation: Some(99),
+            target_actor_hash: None,
+            ..Default::default()
+        };
+        stream.observe_buff_with_ordinal(&global_unk, 1_000_600, Some(12));
+        assert_eq!(stream.active_buff_count(), 0);
+        assert_eq!(stream.open_history_count(), 0);
+    }
+
+    #[test]
+    fn rdps_observe_statistic_enforces_post_end_10s_settlement_grace_bound() {
+        let domain = load_domain();
+        let mut stream = SimpleRdpsStream::new(domain, None);
+        let dps = ActorId(0x6301);
+        let healer = ActorId(0x6302);
+        let boss = ActorId(0x9301);
+        let space = ActorId(0x5301);
+
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800004),
+                custom_value_id: Some(228000042),
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx.clone(),
+            },
+            "2026-12-25T10:00:00.000Z",
+            1_000_000,
+        );
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10_000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_001_000,
+            Some(1),
+        );
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 10_000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 1_000.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T10:00:01.200Z",
+            1_001_200,
+            Some(2),
+        );
+
+        // Encounter ends at t = 1_002_000.
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: false,
+                initial: false,
+                previous_active: Some(true),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-25T10:00:02.000Z",
+            1_002_000,
+        );
+        assert!(stream.current_encounter_ended());
+
+        // Final settlement tick at end_ms + 10_000ms (1_012_000) IS accepted.
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 10_500.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 1_200.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T10:00:12.000Z",
+            1_012_000,
+            Some(3),
+        );
+        let snap_within = stream.snapshot();
+        assert_eq!(
+            snap_within.actors.iter().find(|a| a.id == dps).unwrap().damage,
+            10_500.0
+        );
+
+        // Late non-regressing tick past 10s grace bound (1_012_001) MUST be rejected!
+        stream.observe_buff(
+            &mk_buff(
+                "apply_candidate",
+                dps,
+                Some(healer),
+                1058032,
+                1,
+                "post_end_lin",
+                20.0,
+                500.0,
+                Some(true),
+                false,
+            ),
+            1_012_001,
+        );
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow {
+                    id_hash: dps,
+                    damage: 50_000.0,
+                    heal: 0.0,
+                    absorb_dmg: 0.0,
+                },
+                ActorStatisticRow {
+                    id_hash: healer,
+                    damage: 0.0,
+                    heal: 5_000.0,
+                    absorb_dmg: 0.0,
+                },
+            ],
+            "2026-12-25T10:00:12.001Z",
+            1_012_001,
+            Some(4),
+        );
+        let snap_after = stream.snapshot();
+        let dps_after = snap_after.actors.iter().find(|a| a.id == dps).unwrap();
+        assert_eq!(dps_after.damage, 10_500.0);
+        assert_eq!(
+            snap_after.through_observed_at.as_deref(),
+            Some("2026-12-25T10:00:12.000Z")
         );
     }
 }

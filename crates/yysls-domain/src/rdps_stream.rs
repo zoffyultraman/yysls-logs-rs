@@ -125,10 +125,14 @@ pub struct RdpsActorSummary {
 pub struct RdpsMechanicSummary {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub damage: f64,
     #[serde(rename = "externalGiven")]
     pub external_given: f64,
     #[serde(rename = "reconstructedGiven")]
     pub reconstructed_given: f64,
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,13 +171,15 @@ pub struct RdpsSnapshot {
     pub reasons: Vec<String>,
 }
 
+type BuffSlotKey = (ActorId, Option<String>, String);
+
 pub struct SimpleRdpsStream {
     domain: Arc<DomainContext>,
     game_data_identity: GameDataIdentity,
-    buffs: FxHashMap<(ActorId, String), LiveBuff>,
+    buffs: FxHashMap<BuffSlotKey, LiveBuff>,
     buff_revisions: FxHashMap<ActorId, u64>,
     buff_history: Vec<BuffInterval>,
-    open_history: FxHashMap<(ActorId, String), usize>,
+    open_history: FxHashMap<BuffSlotKey, usize>,
     attrs: FxHashMap<ActorId, ActorAttributesSnapshot>,
     weak: FxHashMap<ActorId, Option<bool>>,
     npcs: FxHashSet<ActorId>,
@@ -183,7 +189,7 @@ pub struct SimpleRdpsStream {
     resynced: Option<FxHashSet<ActorId>>,
     uncertain_targets: FxHashSet<ActorId>,
     just_removed: Option<(i64, Option<u64>, LiveBuff)>,
-    snapshot_priors: FxHashMap<(ActorId, Option<String>, String), (i64, LiveBuff)>,
+    snapshot_priors: FxHashMap<BuffSlotKey, (i64, LiveBuff)>,
     current: Option<CurrentEncounter>,
     pending: Vec<RecordedHit>,
     last_time_ms: i64,
@@ -360,14 +366,14 @@ impl SimpleRdpsStream {
                 self.uncertain_targets.clear();
             }
         }
-        let keys: Vec<(ActorId, String)> = self
+        let keys: Vec<BuffSlotKey> = self
             .buffs
-            .iter()
-            .filter(|((actor, _), b)| {
+            .keys()
+            .filter(|(actor, b_bag, _)| {
                 (target.is_none() || target == Some(*actor))
-                    && (bag.is_none() || b.bag.as_deref() == bag)
+                    && (bag.is_none() || b_bag.as_deref() == bag)
             })
-            .map(|(k, _)| k.clone())
+            .cloned()
             .collect();
         for k in keys {
             let closed = self.close_history(&k, obs_ms);
@@ -379,21 +385,23 @@ impl SimpleRdpsStream {
                         .or_insert(0) += 1;
                 }
                 if reason == Some("bag_snapshot") {
-                    let prior_key = (k.0, b.bag.clone(), k.1);
-                    self.snapshot_priors.insert(prior_key, (obs_ms, b));
+                    self.snapshot_priors.insert(k, (obs_ms, b));
                 }
             }
         }
+        let remaining_open: Vec<BuffSlotKey> = self
+            .open_history
+            .keys()
+            .filter(|(actor, b_bag, _)| {
+                (target.is_none() || target == Some(*actor))
+                    && (bag.is_none() || b_bag.as_deref() == bag)
+            })
+            .cloned()
+            .collect();
+        for k in remaining_open {
+            self.close_history(&k, obs_ms);
+        }
         if bag.is_none() {
-            let remaining_open: Vec<(ActorId, String)> = self
-                .open_history
-                .keys()
-                .filter(|(actor, _)| target.is_none() || target == Some(*actor))
-                .cloned()
-                .collect();
-            for k in remaining_open {
-                self.close_history(&k, obs_ms);
-            }
             self.invalidate_boss_identity(target);
             if let Some(actor) = target {
                 self.weak.remove(&actor);
@@ -532,18 +540,20 @@ impl SimpleRdpsStream {
             if e.bag.is_none() {
                 self.invalidate_boss_identity(e.target_actor_hash);
             }
-            for (&actor, a) in self.attrs.iter_mut() {
-                if e.target_actor_hash.is_none() || e.target_actor_hash == Some(actor) {
-                    a.self_shield_value = None;
-                    a.total_shield_value = None;
-                    a.combat_resource_53 = None;
-                    a.flying = None;
-                    a.controlled = None;
-                    a.be_hit = None;
-                    a.final_effective_crit_prob = None;
-                    a.final_effective_bash_prob = None;
-                    a.absent_own_personal_buffs.clear();
-                    a.absent_personal_buffs.clear();
+            if is_target_bag {
+                for (&actor, a) in self.attrs.iter_mut() {
+                    if e.target_actor_hash.is_none() || e.target_actor_hash == Some(actor) {
+                        a.self_shield_value = None;
+                        a.total_shield_value = None;
+                        a.combat_resource_53 = None;
+                        a.flying = None;
+                        a.controlled = None;
+                        a.be_hit = None;
+                        a.final_effective_crit_prob = None;
+                        a.final_effective_bash_prob = None;
+                        a.absent_own_personal_buffs.clear();
+                        a.absent_personal_buffs.clear();
+                    }
                 }
             }
         }
@@ -581,25 +591,34 @@ impl SimpleRdpsStream {
         }
 
         if is_unknown_op {
-            if let Some(actor) = e.target_actor_hash {
-                let keys: Vec<_> = self
-                    .buffs
-                    .keys()
-                    .filter(|(a, _)| *a == actor)
-                    .cloned()
-                    .collect();
-                for k in keys {
-                    let closed = self.close_history(&k, t_ms);
-                    if let Some(b) = self.buffs.remove(&k) {
-                        if !closed {
-                            *self
-                                .buff_revisions
-                                .entry(b.effect.target_actor_hash)
-                                .or_insert(0) += 1;
-                        }
+            let keys: Vec<BuffSlotKey> = self
+                .buffs
+                .keys()
+                .filter(|(act, _, _)| e.target_actor_hash.is_none_or(|a| *act == a))
+                .cloned()
+                .collect();
+            for k in keys {
+                let closed = self.close_history(&k, t_ms);
+                if let Some(b) = self.buffs.remove(&k) {
+                    if !closed {
+                        *self
+                            .buff_revisions
+                            .entry(b.effect.target_actor_hash)
+                            .or_insert(0) += 1;
                     }
                 }
-                if let Some(a) = self.attrs.get_mut(&actor) {
+            }
+            let remaining_open: Vec<BuffSlotKey> = self
+                .open_history
+                .keys()
+                .filter(|(act, _, _)| e.target_actor_hash.is_none_or(|a| *act == a))
+                .cloned()
+                .collect();
+            for k in remaining_open {
+                self.close_history(&k, t_ms);
+            }
+            for (&act, a) in self.attrs.iter_mut() {
+                if e.target_actor_hash.is_none_or(|target| act == target) {
                     a.absent_own_personal_buffs.clear();
                     a.absent_personal_buffs.clear();
                 }
@@ -616,39 +635,112 @@ impl SimpleRdpsStream {
             }
         }
 
-        let Some(actor) = e.target_actor_hash else {
-            return;
-        };
         let Some(inst) = &e.buff_instance_hash else {
             if is_clear {
-                let keys: Vec<_> = self
+                let keys: Vec<BuffSlotKey> = self
                     .buffs
                     .keys()
-                    .filter(|(a, _)| *a == actor)
+                    .filter(|(act, b_bag, _)| {
+                        e.target_actor_hash.is_none_or(|a| *act == a)
+                            && (e.bag.is_none() || b_bag.as_deref() == e.bag.as_deref())
+                    })
                     .cloned()
                     .collect();
                 for k in keys {
+                    let closed = self.close_history(&k, t_ms);
+                    if let Some(b) = self.buffs.remove(&k) {
+                        if !closed {
+                            *self
+                                .buff_revisions
+                                .entry(b.effect.target_actor_hash)
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+                let remaining_open: Vec<BuffSlotKey> = self
+                    .open_history
+                    .keys()
+                    .filter(|(act, b_bag, _)| {
+                        e.target_actor_hash.is_none_or(|a| *act == a)
+                            && (e.bag.is_none() || b_bag.as_deref() == e.bag.as_deref())
+                    })
+                    .cloned()
+                    .collect();
+                for k in remaining_open {
                     self.close_history(&k, t_ms);
-                    self.buffs.remove(&k);
+                }
+                if is_target_bag {
+                    for (&act, a) in self.attrs.iter_mut() {
+                        if e.target_actor_hash.is_none_or(|target| act == target) {
+                            a.absent_own_personal_buffs.clear();
+                            a.absent_personal_buffs.clear();
+                        }
+                    }
                 }
             }
             return;
         };
 
-        let key = (actor, inst.clone());
+        let Some(actor) = e.target_actor_hash else {
+            return;
+        };
+
         if e.kind == "remove_candidate" || is_clear {
-            let prev = self.buffs.remove(&key);
+            let matching_buff_keys: Vec<BuffSlotKey> = if let Some(bag_name) = e.bag.as_deref() {
+                vec![(actor, Some(bag_name.to_string()), inst.clone())]
+            } else {
+                let mut ks: Vec<BuffSlotKey> = self
+                    .buffs
+                    .keys()
+                    .filter(|(a, _, i)| *a == actor && i == inst)
+                    .cloned()
+                    .collect();
+                ks.sort_by_key(|(_, b_bag, _)| std::cmp::Reverse(live_buff_bag_rank(b_bag.as_deref())));
+                if ks.is_empty() {
+                    ks.push((actor, None, inst.clone()));
+                }
+                ks
+            };
+            let mut prev: Option<LiveBuff> = None;
+            for mk in matching_buff_keys {
+                let closed = self.close_history(&mk, t_ms);
+                if let Some(removed) = self.buffs.remove(&mk) {
+                    if !closed {
+                        *self
+                            .buff_revisions
+                            .entry(removed.effect.target_actor_hash)
+                            .or_insert(0) += 1;
+                    }
+                    if prev.is_none() {
+                        prev = Some(removed);
+                    }
+                }
+            }
+            if e.bag.is_none() {
+                let extra_open: Vec<BuffSlotKey> = self
+                    .open_history
+                    .keys()
+                    .filter(|(a, _, i)| *a == actor && i == inst)
+                    .cloned()
+                    .collect();
+                for mk in extra_open {
+                    self.close_history(&mk, t_ms);
+                }
+            }
             if e.kind == "remove_candidate" {
                 let stashed_prev = if let Some(bag_name) = e.bag.as_deref() {
                     self.snapshot_priors
                         .remove(&(actor, Some(bag_name.to_string()), inst.clone()))
                 } else {
-                    let matching: Vec<(ActorId, Option<String>, String)> = self
+                    let mut matching: Vec<BuffSlotKey> = self
                         .snapshot_priors
                         .keys()
                         .filter(|(a, _, i)| *a == actor && i == inst)
                         .cloned()
                         .collect();
+                    matching.sort_by_key(|(_, b_bag, _)| {
+                        std::cmp::Reverse(live_buff_bag_rank(b_bag.as_deref()))
+                    });
                     let mut found = None;
                     for mk in matching {
                         if let Some(entry) = self.snapshot_priors.remove(&mk) {
@@ -673,7 +765,6 @@ impl SimpleRdpsStream {
                     }
                 }
             }
-            self.close_history(&key, t_ms);
             if e.kind == "remove_candidate" {
                 if let Some(b) = prev {
                     self.note_personal_absence(&b.effect, t_ms);
@@ -706,6 +797,23 @@ impl SimpleRdpsStream {
             });
         }
 
+        let mut key: BuffSlotKey = if let Some(bag_name) = e.bag.as_ref() {
+            (actor, Some(bag_name.clone()), inst.clone())
+        } else if self.buffs.contains_key(&(actor, None, inst.clone())) {
+            (actor, None, inst.clone())
+        } else if self
+            .buffs
+            .contains_key(&(actor, Some("ac_buffs".to_string()), inst.clone()))
+        {
+            (actor, Some("ac_buffs".to_string()), inst.clone())
+        } else {
+            self.buffs
+                .keys()
+                .find(|(a, _, i)| *a == actor && i == inst)
+                .cloned()
+                .unwrap_or_else(|| (actor, None, inst.clone()))
+        };
+
         let (prior, restored_from_snapshot): (Option<LiveBuff>, bool) =
             if let Some(existing) = self.buffs.get(&key) {
                 let p = if rs.is_20261225 {
@@ -716,19 +824,29 @@ impl SimpleRdpsStream {
                 (p, false)
             } else if e.kind == "snapshot" || e.kind == "apply_candidate" {
                 let p = if let Some(bag_name) = e.bag.as_deref() {
+                    let pk = (actor, Some(bag_name.to_string()), inst.clone());
                     self.snapshot_priors
-                        .remove(&(actor, Some(bag_name.to_string()), inst.clone()))
+                        .remove(&pk)
                         .filter(|(st_ms, b)| *st_ms == t_ms && b.expires_ms > t_ms)
                         .map(|(_, b)| b)
                 } else {
-                    let matching_key = self
+                    let mut matching_keys: Vec<BuffSlotKey> = self
                         .snapshot_priors
                         .iter()
-                        .find(|((a, _, i), (st_ms, b))| {
+                        .filter(|((a, _, i), (st_ms, b))| {
                             *a == actor && i == inst && *st_ms == t_ms && b.expires_ms > t_ms
                         })
-                        .map(|(k, _)| k.clone());
-                    matching_key.and_then(|mk| self.snapshot_priors.remove(&mk).map(|(_, b)| b))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    matching_keys.sort_by_key(|(_, b_bag, _)| {
+                        std::cmp::Reverse(live_buff_bag_rank(b_bag.as_deref()))
+                    });
+                    matching_keys.into_iter().next().and_then(|mk| {
+                        self.snapshot_priors.remove(&mk).map(|(_, b)| {
+                            key = mk;
+                            b
+                        })
+                    })
                 };
                 let restored = p.is_some();
                 (p, restored)
@@ -751,12 +869,13 @@ impl SimpleRdpsStream {
             return;
         }
 
+        let same_clock = prior.as_ref().is_some_and(|p| {
+            p.effect.buff_no == buff_no
+                && e.raw_start_timestamp.is_some_and(|s| s.is_finite())
+                && p.raw_start_ts == e.raw_start_timestamp
+        });
+
         let (refresh, expires_ms) = if rs.is_20261225 {
-            let same_clock = prior.as_ref().is_some_and(|p| {
-                p.effect.buff_no == buff_no
-                    && e.raw_start_timestamp.is_some_and(|s| s.is_finite())
-                    && p.raw_start_ts == e.raw_start_timestamp
-            });
             let refresh = prior.as_ref().is_none_or(|p| {
                 p.effect.buff_no != buff_no
                     || p.raw_start_ts != e.raw_start_timestamp
@@ -810,15 +929,38 @@ impl SimpleRdpsStream {
             .unwrap_or(false)
             || (e.source_changed && multi_stack && e.charge_level.unwrap_or(1) > 1);
 
+        let next_level = e.level.unwrap_or(1);
+        let next_charge = e.charge_level.unwrap_or(1);
+        let is_res_clear_patch = e.kind == "field_patch"
+            && !restored_from_snapshot
+            && !refresh
+            && prior.as_ref().is_some_and(|p| {
+                p.effect.level == next_level && p.effect.charge_level == next_charge
+            });
+        let resource_change_success = e.resource_change_success.or_else(|| {
+            (!is_res_clear_patch)
+                .then(|| {
+                    prior
+                        .as_ref()
+                        .filter(|p| {
+                            p.effect.buff_no == buff_no
+                                && p.effect.source_actor_hash == e.source_actor_hash
+                                && (!refresh || same_clock)
+                        })
+                        .and_then(|p| p.effect.resource_change_success)
+                })
+                .flatten()
+        });
+
         let mut next_eff = ActiveEffect {
             buff_no,
-            level: e.level.unwrap_or(1),
-            charge_level: e.charge_level.unwrap_or(1),
+            level: next_level,
+            charge_level: next_charge,
             buff_instance_hash: inst.clone(),
             target_actor_hash: actor,
             source_actor_hash: e.source_actor_hash,
             ambiguous_stack_owner: ambiguous_owner,
-            resource_change_success: e.resource_change_success,
+            resource_change_success,
             chain_providers: None,
             stack_parts: None,
         };
@@ -842,14 +984,21 @@ impl SimpleRdpsStream {
                     let mut before = same;
                     if upgraded {
                         let mut linked: Vec<LiveBuff> = Vec::new();
-                        let mut consumed_keys: Vec<(ActorId, String)> = Vec::new();
+                        let mut linked_seen: FxHashSet<(String, u32)> = FxHashSet::default();
+                        let mut consumed_keys: Vec<BuffSlotKey> = Vec::new();
                         for (k, b) in &self.buffs {
                             if b.effect.target_actor_hash == actor
                                 && b.expires_ms > t_ms
                                 && is_base(b)
                                 && *k != key
+                                && (e.bag.is_none() || k.1.as_deref() == e.bag.as_deref())
                             {
-                                linked.push(b.clone());
+                                if linked_seen.insert((
+                                    b.effect.buff_instance_hash.clone(),
+                                    b.effect.buff_no,
+                                )) {
+                                    linked.push(b.clone());
+                                }
                                 consumed_keys.push(k.clone());
                             }
                         }
@@ -863,6 +1012,8 @@ impl SimpleRdpsStream {
                                 if rem_t == t_ms
                                     && rem_ord == ordinal
                                     && rem_buff.effect.target_actor_hash == actor
+                                    && (e.bag.is_none()
+                                        || rem_buff.bag.as_deref() == e.bag.as_deref())
                                     && rem_buff.expires_ms > t_ms
                                     && is_base(&rem_buff)
                                 {
@@ -871,7 +1022,7 @@ impl SimpleRdpsStream {
                             }
                         }
                         if before.is_none() && linked.is_empty() {
-                            let mut prior_base_keys: Vec<(ActorId, Option<String>, String)> = self
+                            let mut prior_base_keys: Vec<BuffSlotKey> = self
                                 .snapshot_priors
                                 .iter()
                                 .filter(|((a, b_bag, _), (st_ms, b))| {
@@ -886,7 +1037,12 @@ impl SimpleRdpsStream {
                             prior_base_keys.sort();
                             for pk in prior_base_keys {
                                 if let Some((_, b)) = self.snapshot_priors.remove(&pk) {
-                                    linked.push(b);
+                                    if linked_seen.insert((
+                                        b.effect.buff_instance_hash.clone(),
+                                        b.effect.buff_no,
+                                    )) {
+                                        linked.push(b);
+                                    }
                                 }
                             }
                         }
@@ -1034,7 +1190,7 @@ impl SimpleRdpsStream {
             key.clone(),
             LiveBuff {
                 effect: next_eff,
-                bag: e.bag.clone(),
+                bag: key.1.clone(),
                 duration: e.duration,
                 duration_seconds: e.duration_seconds,
                 raw_start_ts: e.raw_start_timestamp,
@@ -1092,7 +1248,7 @@ impl SimpleRdpsStream {
         }
     }
 
-    fn close_history(&mut self, key: &(ActorId, String), end_ms: i64) -> bool {
+    fn close_history(&mut self, key: &BuffSlotKey, end_ms: i64) -> bool {
         if let Some(idx) = self.open_history.remove(key) {
             if let Some(iv) = self.buff_history.get_mut(idx) {
                 iv.end_ms = iv.end_ms.min(end_ms);
@@ -1244,7 +1400,7 @@ impl SimpleRdpsStream {
     /// Drop closed buff intervals that ended well before the newly started encounter,
     /// preventing unbounded memory/CPU growth across multi-hour raid sessions.
     fn prune_old_buff_history(&mut self, keep_after_ms: i64) {
-        let stale_buff_keys: Vec<(ActorId, String)> = self
+        let stale_buff_keys: Vec<BuffSlotKey> = self
             .buffs
             .iter()
             .filter(|(_, b)| b.expires_ms < keep_after_ms)
@@ -1386,16 +1542,11 @@ impl SimpleRdpsStream {
             return;
         }
 
-        // Prune expired buffs and collect active effects on source/target
-        let mut expired = Vec::new();
-        let mut effects = Vec::new();
+        // Prune expired buffs and collect deduplicated active effects on source/target
+        let mut expired: Vec<BuffSlotKey> = Vec::new();
         for (k, b) in &self.buffs {
             if b.expires_ms <= t_ms {
                 expired.push(k.clone());
-            } else if b.effect.target_actor_hash == hit.source_actor_hash
-                || b.effect.target_actor_hash == hit.target_actor_hash
-            {
-                effects.push(b.effect.clone());
             }
         }
         for k in expired {
@@ -1408,6 +1559,10 @@ impl SimpleRdpsStream {
                 self.note_personal_absence(&b.effect, t_ms);
             }
         }
+        let effects = collect_deduped_active_effects(self.buffs.values().filter(|b| {
+            b.effect.target_actor_hash == hit.source_actor_hash
+                || b.effect.target_actor_hash == hit.target_actor_hash
+        }));
 
         let source_attrs = self
             .attrs
@@ -1510,6 +1665,11 @@ impl SimpleRdpsStream {
         let Some(c) = self.current.as_mut() else {
             return;
         };
+        if let Some(end_ms) = c.end_ms {
+            if t_ms > end_ms.saturating_add(10_000) {
+                return;
+            }
+        }
         if c.npc_no.is_some() && c.npc_no != Some(npc_no) {
             return;
         }
@@ -1540,12 +1700,9 @@ impl SimpleRdpsStream {
             }
         }
 
-        let live_effects: Vec<ActiveEffect> = self
-            .buffs
-            .values()
-            .filter(|b| b.expires_ms > t_ms)
-            .map(|b| b.effect.clone())
-            .collect();
+        let live_effects = collect_deduped_active_effects(
+            self.buffs.values().filter(|b| b.expires_ms > t_ms),
+        );
         let jump = Arc::new(FrozenJumpSnapshot {
             game_data: self.game_data_identity.clone(),
             schema_preset: self.schema_preset,
@@ -1626,8 +1783,10 @@ impl SimpleRdpsStream {
                     RdpsMechanicSummary {
                         id: id.clone(),
                         name: p.name.clone(),
+                        damage: 0.0,
                         external_given: 0.0,
                         reconstructed_given: 0.0,
+                        partial: false,
                     },
                 )
             })
@@ -1934,7 +2093,33 @@ impl SimpleRdpsStream {
 
         let mech_list: Vec<RdpsMechanicSummary> = mechanics
             .into_values()
-            .filter(|m| m.external_given > 0.0)
+            .filter_map(|mut m| {
+                let rule_ids = rs
+                    .policy
+                    .mechanic_providers
+                    .get(&m.id)
+                    .map(|p| p.rule_ids.as_slice())
+                    .unwrap_or(&[]);
+                let rule_buff_nos: Vec<u32> = rule_ids
+                    .iter()
+                    .filter_map(|rid| rid.parse::<u32>().ok())
+                    .collect();
+                let observed_on_roster = !rule_buff_nos.is_empty()
+                    && self.buff_history.iter().any(|iv| {
+                        rule_buff_nos.contains(&iv.buff_no)
+                            && roster.contains(&iv.target_actor_hash)
+                            && iv.start_ms <= c.counters_observed_ms
+                            && iv.end_ms >= c.start_ms
+                    });
+                if m.external_given <= 0.0 && !observed_on_roster {
+                    return None;
+                }
+                m.partial = rule_ids.iter().any(|rid| {
+                    reasons_set.contains_key(&format!("resource_success_unknown:{rid}"))
+                        || reasons_set.contains_key(&format!("gap:resource_success_unknown:{rid}"))
+                });
+                Some(m)
+            })
             .collect();
 
         RdpsSnapshot {
@@ -1984,6 +2169,73 @@ impl SimpleRdpsStream {
     pub(crate) fn actor_is_boss(&self, actor: ActorId) -> Option<bool> {
         self.attrs.get(&actor).and_then(|a| a.is_boss)
     }
+
+    #[cfg(test)]
+    pub(crate) fn active_buff_count(&self) -> usize {
+        self.buffs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_history_count(&self) -> usize {
+        self.open_history.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn actor_attrs(&self, actor: ActorId) -> Option<&ActorAttributesSnapshot> {
+        self.attrs.get(&actor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn actor_buff_revision(&self, actor: ActorId) -> u64 {
+        self.buff_revisions.get(&actor).copied().unwrap_or(0)
+    }
+}
+
+fn live_buff_bag_rank(bag: Option<&str>) -> u8 {
+    match bag {
+        Some("ac_buffs") => 3,
+        None => 2,
+        Some("oc_buffs") => 1,
+        Some(_) => 0,
+    }
+}
+
+fn should_replace_deduped_buff(existing: &LiveBuff, candidate: &LiveBuff) -> bool {
+    let existing_key = (
+        existing.effect.resource_change_success.is_some(),
+        live_buff_bag_rank(existing.bag.as_deref()),
+        existing.expires_ms,
+    );
+    let candidate_key = (
+        candidate.effect.resource_change_success.is_some(),
+        live_buff_bag_rank(candidate.bag.as_deref()),
+        candidate.expires_ms,
+    );
+    candidate_key > existing_key
+}
+
+fn collect_deduped_active_effects<'a>(
+    buffs: impl Iterator<Item = &'a LiveBuff>,
+) -> Vec<ActiveEffect> {
+    let mut chosen: FxHashMap<(ActorId, &str, u32), &'a LiveBuff> = FxHashMap::default();
+    for b in buffs {
+        let k = (
+            b.effect.target_actor_hash,
+            b.effect.buff_instance_hash.as_str(),
+            b.effect.buff_no,
+        );
+        match chosen.get_mut(&k) {
+            Some(prev) => {
+                if should_replace_deduped_buff(prev, b) {
+                    *prev = b;
+                }
+            }
+            None => {
+                chosen.insert(k, b);
+            }
+        }
+    }
+    chosen.into_values().map(|b| b.effect.clone()).collect()
 }
 
 fn live_effect_providers(e: &ActiveEffect) -> Vec<ActorId> {
