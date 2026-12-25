@@ -179,6 +179,28 @@ pub fn check_latest_release() -> Result<Option<ReleaseUpdateInfo>> {
     }))
 }
 
+struct TempDirCleanupGuard {
+    dir: Option<PathBuf>,
+}
+
+impl TempDirCleanupGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn disarm(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for TempDirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 /// Download release zip, verify SHA-256 digest (when published), extract safely in pure Rust,
 /// and return the staged root directory containing `yysls-logs.exe` and `resources/`.
 pub fn download_and_stage_update<F>(
@@ -193,6 +215,9 @@ where
         let _ = fs::remove_dir_all(&work_dir);
     }
     fs::create_dir_all(&work_dir).context("创建临时更新目录失败")?;
+    // Automatically delete `work_dir` on any error/panic; disarmed only after staging succeeds.
+    // Declared before any handles inside `work_dir` so all file handles close before `Drop` runs.
+    let mut work_dir_guard = TempDirCleanupGuard::new(work_dir.clone());
 
     let zip_path = work_dir.join("update.zip");
     let client = build_http_client(180)?;
@@ -270,6 +295,7 @@ where
     let payload_root = locate_staged_root(&stage_dir)
         .context("更新包结构校验失败：未找到 yysls-logs.exe 或 resources/config")?;
     on_progress(100);
+    work_dir_guard.disarm();
     Ok(payload_root)
 }
 
@@ -526,17 +552,90 @@ fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
 
 /// Copy all staged update payload files into `target` with retry resilience while preserving
 /// user-customized `theme.json` and external `%APPDATA%\YyslsLogs\*` data.
+///
+/// Backs up existing `yysls-logs.exe` and `resources/` before overwriting and rolls back
+/// automatically on any mid-copy error so a failed upgrade never leaves a mixed-version install.
 pub fn apply_staged_files(source: &Path, target: &Path) -> Result<()> {
+    apply_staged_files_with(source, target, copy_dir_recursive)
+}
+
+fn restore_dir_from_backup(backup_res: &Path, dst_res: &Path) {
+    if fs::remove_dir_all(dst_res).is_ok() && fs::rename(backup_res, dst_res).is_ok() {
+        return;
+    }
+    let _ = copy_dir_recursive(backup_res, dst_res);
+}
+
+fn apply_staged_files_with<F>(source: &Path, target: &Path, copy_resources: F) -> Result<()>
+where
+    F: FnOnce(&Path, &Path) -> Result<()>,
+{
+    let src_exe = source.join("yysls-logs.exe");
+    if !src_exe.is_file() {
+        bail!("暂存目录中未找到新版 yysls-logs.exe");
+    }
+
     fs::create_dir_all(target).context("无法创建目标安装目录")?;
 
-    // Main binary (required; retry up to ~7s for AV/OS file lock release)
-    copy_file_with_retry(
-        &source.join("yysls-logs.exe"),
-        &target.join("yysls-logs.exe"),
-        35,
-        200,
-    )
-    .context("替换 yysls-logs.exe 失败")?;
+    let backup_dir = target.join(format!(
+        ".yysls-update-backup-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    fs::create_dir_all(&backup_dir).context("创建热更新备份目录失败")?;
+    let _backup_guard = TempDirCleanupGuard::new(backup_dir.clone());
+
+    let dst_exe = target.join("yysls-logs.exe");
+    let had_exe = dst_exe.is_file();
+    let backup_exe = backup_dir.join("yysls-logs.exe");
+    if had_exe {
+        copy_file_with_retry(&dst_exe, &backup_exe, 5, 100)
+            .context("备份旧版 yysls-logs.exe 失败")?;
+    }
+
+    let src_res = source.join("resources");
+    let dst_res = target.join("resources");
+    let has_src_res = src_res.is_dir();
+    let had_res = dst_res.is_dir();
+    let backup_res = backup_dir.join("resources");
+    if has_src_res && had_res {
+        copy_dir_recursive(&dst_res, &backup_res).context("备份旧版 resources 资源目录失败")?;
+    }
+
+    // Critical transactional updates (`yysls-logs.exe` + `resources/`):
+    // roll back both if either step fails.
+    let mut resources_touched = false;
+    let critical_res: Result<()> = (|| {
+        // Main binary (required; retry up to ~7s for AV/OS file lock release)
+        copy_file_with_retry(&src_exe, &dst_exe, 35, 200)
+            .context("替换 yysls-logs.exe 失败")?;
+
+        // Sync `resources/` tree
+        if has_src_res {
+            resources_touched = true;
+            copy_resources(&src_res, &dst_res).context("更新 resources 资源目录失败")?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = critical_res {
+        if resources_touched {
+            if had_res {
+                restore_dir_from_backup(&backup_res, &dst_res);
+            } else {
+                let _ = fs::remove_dir_all(&dst_res);
+            }
+        }
+        if had_exe {
+            let _ = copy_file_with_retry(&backup_exe, &dst_exe, 10, 100);
+        } else {
+            let _ = fs::remove_file(&dst_exe);
+        }
+        return Err(err);
+    }
 
     // Uploader shim (optional; don't abort whole upgrade if user left uploader open)
     let src_uploader = source.join("yylogs上传器.exe");
@@ -563,13 +662,6 @@ pub fn apply_staged_files(source: &Path, target: &Path) -> Result<()> {
     let dst_theme = target.join("theme.json");
     if src_theme.is_file() && !dst_theme.exists() {
         let _ = copy_file_with_retry(&src_theme, &dst_theme, 5, 100);
-    }
-
-    // Sync `resources/` tree
-    let src_res = source.join("resources");
-    if src_res.is_dir() {
-        copy_dir_recursive(&src_res, &target.join("resources"))
-            .context("更新 resources 资源目录失败")?;
     }
 
     Ok(())
@@ -871,7 +963,91 @@ mod tests {
             fs::read(dst.join("resources/config/rdps-simple-v1.json")).unwrap(),
             b"{\"v\":2}"
         );
+        // Backup directory is cleaned up after successful apply.
+        let leftover_backups: Vec<_> = fs::read_dir(&dst)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".yysls-update-backup-"))
+            })
+            .collect();
+        assert!(leftover_backups.is_empty());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_staged_files_rolls_back_exe_and_resources_on_mid_copy_error() {
+        let base = std::env::temp_dir().join(format!(
+            "yysls_apply_rollback_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let src = base.join("stage");
+        let dst = base.join("install");
+        fs::create_dir_all(src.join("resources/config")).unwrap();
+        fs::create_dir_all(dst.join("resources/config")).unwrap();
+
+        fs::write(src.join("yysls-logs.exe"), b"NEW_EXE_2_0_0").unwrap();
+        fs::write(src.join("resources/config/rdps-simple-v1.json"), b"{\"v\":2}").unwrap();
+
+        fs::write(dst.join("yysls-logs.exe"), b"OLD_EXE_1_0_0").unwrap();
+        fs::write(dst.join("theme.json"), b"{\"custom\":true}").unwrap();
+        fs::write(dst.join("resources/config/rdps-simple-v1.json"), b"{\"v\":1}").unwrap();
+
+        let res = apply_staged_files_with(&src, &dst, |_src_res, dst_res| {
+            // Simulate partial overwrite + newly created file before mid-copy error
+            fs::write(dst_res.join("config/rdps-simple-v1.json"), b"{\"v\":2_PARTIAL}")?;
+            fs::write(dst_res.join("config/new-unreleased.json"), b"partial")?;
+            bail!("simulated AV lock during resources copy");
+        });
+        assert!(res.is_err());
+
+        // Both exe and resources must be rolled back to exact pre-upgrade state,
+        // newly introduced partial files removed, and backup dir cleaned up.
+        assert_eq!(fs::read(dst.join("yysls-logs.exe")).unwrap(), b"OLD_EXE_1_0_0");
+        assert_eq!(
+            fs::read(dst.join("resources/config/rdps-simple-v1.json")).unwrap(),
+            b"{\"v\":1}"
+        );
+        assert!(!dst.join("resources/config/new-unreleased.json").exists());
+        assert_eq!(fs::read(dst.join("theme.json")).unwrap(), b"{\"custom\":true}");
+        let leftover_backups: Vec<_> = fs::read_dir(&dst)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".yysls-update-backup-"))
+            })
+            .collect();
+        assert!(leftover_backups.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn temp_dir_cleanup_guard_deletes_on_error_and_preserves_when_disarmed() {
+        let base = std::env::temp_dir().join(format!(
+            "yysls_guard_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let armed_dir = base.join("armed");
+        let disarmed_dir = base.join("disarmed");
+        fs::create_dir_all(&armed_dir).unwrap();
+        fs::write(armed_dir.join("update.zip"), b"partial").unwrap();
+        fs::create_dir_all(&disarmed_dir).unwrap();
+        fs::write(disarmed_dir.join("update.zip"), b"ok").unwrap();
+
+        {
+            let _guard = TempDirCleanupGuard::new(armed_dir.clone());
+            let mut ok_guard = TempDirCleanupGuard::new(disarmed_dir.clone());
+            ok_guard.disarm();
+        }
+
+        assert!(!armed_dir.exists());
+        assert!(disarmed_dir.join("update.zip").is_file());
         let _ = fs::remove_dir_all(&base);
     }
 }

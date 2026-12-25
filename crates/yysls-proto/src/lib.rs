@@ -2362,4 +2362,399 @@ mod tests {
         assert!(out_unseen.buff_events.is_empty());
         assert!(!worker.has_buff_state(boss, "ac_buffs", &inst_unseen_key));
     }
+
+    #[test]
+    fn streams_mid_instance_recovered_space_emits_identity_on_npc_spawn() {
+        use crate::msgpack_rpc::hash_actor_id;
+        use crate::streams::{EncounterEvent, ProtoDecoderWorker};
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, ReflectMessage, Value};
+        use rustc_hash::FxHashMap;
+        use yysls_types::ActorId;
+
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&dir).unwrap();
+        let dict = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+
+        let set_f = |m: &mut DynamicMessage, name: &str, v: Value| {
+            let f = m
+                .descriptor()
+                .fields()
+                .find(|fd| fd.name() == name)
+                .unwrap();
+            m.set_field(&f, v);
+        };
+        let sub_desc = |parent: &prost_reflect::MessageDescriptor, field: &str| {
+            let f = parent.fields().find(|fd| fd.name() == field).unwrap();
+            match f.kind() {
+                Kind::Message(d) => d,
+                _ => panic!("expected message field {field}"),
+            }
+        };
+
+        let aoi_prop_desc = schema.method_descriptor(10).unwrap().clone();
+        let create_desc = schema.method_descriptor(12).unwrap().clone();
+        let area_prop_desc = sub_desc(&create_desc, "props");
+        let prop_item_desc = sub_desc(&aoi_prop_desc, "props");
+        let prop_value_desc = sub_desc(&prop_item_desc, "name");
+
+        let pv_sindex = |name: &str| {
+            let idx = dict.index_of(name).unwrap();
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "sindex", Value::U32(idx));
+            Value::Message(m)
+        };
+        let pv_i64 = |v: i64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "ivalue", Value::I64(v));
+            Value::Message(m)
+        };
+        let pv_bool = |v: bool| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "bvalue", Value::Bool(v));
+            Value::Message(m)
+        };
+        let encode_rpc = |mi: u16, msg: &DynamicMessage| {
+            let mut body = mi.to_le_bytes().to_vec();
+            body.extend_from_slice(&msg.encode_to_vec());
+            body
+        };
+        let mk_npc_prop = |key: &str, val: i64| {
+            let mut item = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut item, "path", Value::List(vec![pv_sindex(key)]));
+            set_f(&mut item, "value", pv_i64(val));
+            Value::Message(item)
+        };
+
+        let mut worker = ProtoDecoderWorker::new(schema, dict.clone(), FxHashMap::default());
+
+        // 1. Mid-instance attach: delta AoiProp with `dungeon.is_in_boss_battle` recovers
+        // a SpaceState with `dungeon_sid = None`, `dungeon_game_id = None`, `npc_serials = {}`.
+        let mut battle_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut battle_item, "oper", Value::U32(7));
+        set_f(
+            &mut battle_item,
+            "path",
+            Value::List(vec![pv_sindex("dungeon"), pv_sindex("is_in_boss_battle")]),
+        );
+        set_f(&mut battle_item, "value", pv_bool(true));
+        let mut prop_recover = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_recover, "guid", Value::U64(500));
+        set_f(
+            &mut prop_recover,
+            "props",
+            Value::List(vec![Value::Message(battle_item)]),
+        );
+        let out_rec = worker.decode_body(&encode_rpc(10, &prop_recover)).unwrap();
+        assert_eq!(worker.space_count(), 1);
+        let recovered_space_hash = out_rec
+            .encounter_events
+            .iter()
+            .find_map(|e| match e {
+                EncounterEvent::BossBattleState { space_hash, .. } => Some(*space_hash),
+                _ => None,
+            })
+            .expect("expected BossBattleState from recovered space");
+        assert_ne!(recovered_space_hash, ActorId(0));
+
+        // 2. Respawned Boss / Boss 2 spawns via AreaCreateEntityMsg(Npc) -> MUST emit Identity!
+        let mut boss_ap = DynamicMessage::new(area_prop_desc.clone());
+        set_f(
+            &mut boss_ap,
+            "props",
+            Value::List(vec![
+                mk_npc_prop("No", 23300013),
+                mk_npc_prop("custom_value_id", 233000132),
+                mk_npc_prop("serial_id", 1),
+            ]),
+        );
+        let mut create_boss = DynamicMessage::new(create_desc.clone());
+        set_f(&mut create_boss, "name", Value::Bytes(b"Npc".to_vec().into()));
+        set_f(
+            &mut create_boss,
+            "id",
+            Value::Bytes(b"respawned_boss".to_vec().into()),
+        );
+        set_f(&mut create_boss, "guid", Value::U64(601));
+        set_f(&mut create_boss, "props", Value::Message(boss_ap));
+        let out_boss = worker.decode_body(&encode_rpc(12, &create_boss)).unwrap();
+        let boss_actor = hash_actor_id(b"respawned_boss");
+        let id_ctx = out_boss
+            .encounter_events
+            .iter()
+            .find_map(|e| match e {
+                EncounterEvent::Identity(c) => Some(c),
+                _ => None,
+            })
+            .expect("respawned Npc under recovered SpaceState must emit EncounterEvent::Identity");
+        assert_eq!(id_ctx.space_hash, recovered_space_hash);
+        assert_eq!(id_ctx.dungeon_sid, None);
+        assert_eq!(id_ctx.dungeon_game_id, None);
+        assert!(id_ctx.npcs.iter().any(|n| {
+            n.actor_hash == boss_actor
+                && n.npc_template_no == Some(23300013)
+                && n.custom_value_id == Some(233000132)
+                && n.dungeon_serial_id == 1
+        }));
+
+        // 3. Once SpaceState gains `dungeon_sid`, unregistered dynamic adds do NOT emit Identity.
+        let mut sid_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut sid_item, "oper", Value::U32(7));
+        set_f(&mut sid_item, "path", Value::List(vec![pv_sindex("dungeon_sid")]));
+        set_f(&mut sid_item, "value", pv_i64(280));
+        let mut prop_sid = DynamicMessage::new(aoi_prop_desc);
+        set_f(&mut prop_sid, "guid", Value::U64(500));
+        set_f(&mut prop_sid, "props", Value::List(vec![Value::Message(sid_item)]));
+        worker.decode_body(&encode_rpc(10, &prop_sid)).unwrap();
+
+        let mut add_ap = DynamicMessage::new(area_prop_desc);
+        set_f(
+            &mut add_ap,
+            "props",
+            Value::List(vec![mk_npc_prop("No", 24900037)]),
+        );
+        let mut create_add = DynamicMessage::new(create_desc);
+        set_f(&mut create_add, "name", Value::Bytes(b"Npc".to_vec().into()));
+        set_f(&mut create_add, "id", Value::Bytes(b"unreg_add".to_vec().into()));
+        set_f(&mut create_add, "guid", Value::U64(602));
+        set_f(&mut create_add, "props", Value::Message(add_ap));
+        let out_add = worker.decode_body(&encode_rpc(12, &create_add)).unwrap();
+        assert!(
+            !out_add
+                .encounter_events
+                .iter()
+                .any(|e| matches!(e, EncounterEvent::Identity(_)))
+        );
+    }
+
+    #[test]
+    fn streams_path_len_3_omitted_oper_triggers_unknown_operation_while_orphan_patch_stays_field_patch()
+    {
+        use crate::msgpack_rpc::hash_actor_id;
+        use crate::streams::{MonitorControlEvent, ProtoDecoderWorker};
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, ReflectMessage, Value};
+        use rustc_hash::FxHashMap;
+
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&dir).unwrap();
+        let dict = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+
+        let set_f = |m: &mut DynamicMessage, name: &str, v: Value| {
+            let f = m
+                .descriptor()
+                .fields()
+                .find(|fd| fd.name() == name)
+                .unwrap();
+            m.set_field(&f, v);
+        };
+        let sub_desc = |parent: &prost_reflect::MessageDescriptor, field: &str| {
+            let f = parent.fields().find(|fd| fd.name() == field).unwrap();
+            match f.kind() {
+                Kind::Message(d) => d,
+                _ => panic!("expected message field {field}"),
+            }
+        };
+
+        let aoi_prop_desc = schema.method_descriptor(10).unwrap().clone();
+        let prop_item_desc = sub_desc(&aoi_prop_desc, "props");
+        let prop_value_desc = sub_desc(&prop_item_desc, "name");
+        let prop_dict_desc = sub_desc(&prop_item_desc, "dict");
+        let create_desc = schema.method_descriptor(12).unwrap().clone();
+
+        let pv_sindex = |name: &str| {
+            let idx = dict.index_of(name).unwrap();
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "sindex", Value::U32(idx));
+            Value::Message(m)
+        };
+        let pv_bytes = |b: &[u8]| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "svalue", Value::Bytes(b.to_vec().into()));
+            Value::Message(m)
+        };
+        let pv_i64 = |v: i64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "ivalue", Value::I64(v));
+            Value::Message(m)
+        };
+        let pv_f64 = |v: f64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "dvalue", Value::F64(v));
+            Value::Message(m)
+        };
+        let encode_rpc = |mi: u16, msg: &DynamicMessage| {
+            let mut body = mi.to_le_bytes().to_vec();
+            body.extend_from_slice(&msg.encode_to_vec());
+            body
+        };
+
+        let mut worker = ProtoDecoderWorker::new(schema, dict.clone(), FxHashMap::default());
+        let mut create_p = DynamicMessage::new(create_desc);
+        set_f(&mut create_p, "name", Value::Bytes(b"Avatar".to_vec().into()));
+        set_f(
+            &mut create_p,
+            "id",
+            Value::Bytes(b"player_omitted_oper".to_vec().into()),
+        );
+        set_f(&mut create_p, "guid", Value::U64(42));
+        worker.decode_body(&encode_rpc(12, &create_p)).unwrap();
+
+        let actor = hash_actor_id(b"player_omitted_oper");
+        let inst_key = hash_actor_id(b"inst_live").to_hex_16();
+
+        let mk_apply = || {
+            let mut no_item = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut no_item, "name", pv_sindex("No"));
+            set_f(&mut no_item, "value", pv_i64(1058032));
+            let mut dur_item = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut dur_item, "name", pv_sindex("duration"));
+            set_f(&mut dur_item, "value", pv_f64(150.0));
+            let mut d = DynamicMessage::new(prop_dict_desc.clone());
+            set_f(
+                &mut d,
+                "item",
+                Value::List(vec![Value::Message(no_item), Value::Message(dur_item)]),
+            );
+            let mut apply = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut apply, "oper", Value::U32(11));
+            set_f(
+                &mut apply,
+                "path",
+                Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+            );
+            set_f(&mut apply, "name", pv_bytes(b"inst_live"));
+            set_f(&mut apply, "dict", Value::Message(d));
+            let mut prop = DynamicMessage::new(aoi_prop_desc.clone());
+            set_f(&mut prop, "guid", Value::U64(42));
+            set_f(&mut prop, "props", Value::List(vec![Value::Message(apply)]));
+            prop
+        };
+
+        // 1. Seed active buff state, then send real path_len == 3 PropItem omitting `oper` (no children).
+        worker.decode_body(&encode_rpc(10, &mk_apply())).unwrap();
+        assert!(worker.has_buff_state(actor, "ac_buffs", &inst_key));
+
+        let mut omitted_empty = DynamicMessage::new(prop_item_desc.clone());
+        set_f(
+            &mut omitted_empty,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut omitted_empty, "name", pv_bytes(b"inst_live"));
+        let mut prop_empty = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_empty, "guid", Value::U64(42));
+        set_f(
+            &mut prop_empty,
+            "props",
+            Value::List(vec![Value::Message(omitted_empty)]),
+        );
+        let out_empty = worker.decode_body(&encode_rpc(10, &prop_empty)).unwrap();
+        assert_eq!(out_empty.buff_events.len(), 1);
+        assert_eq!(out_empty.buff_events[0].kind, "unknown_operation");
+        assert_eq!(out_empty.buff_events[0].raw_operation, Some(0));
+        assert_eq!(worker.buff_state_count(), 0);
+        assert!(out_empty.monitor_events.iter().any(|e| matches!(
+            e,
+            MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: Some(b), reason }
+                if *a == actor && b == "ac_buffs" && reason == "unknown_instance_opcode_0"
+        )));
+        assert!(out_empty.monitor_events.iter().any(|e| matches!(
+            e,
+            MonitorControlEvent::Invalidate { target_actor_hash: Some(a), bag: Some(b), reason }
+                if *a == actor && b == "oc_buffs" && reason == "unknown_instance_opcode_0"
+        )));
+
+        // 2. Real path_len == 3 PropItem omitting `oper` WITH a tracked child still triggers `unknown_operation`.
+        worker.decode_body(&encode_rpc(10, &mk_apply())).unwrap();
+        let mut child_dur = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut child_dur, "name", pv_sindex("duration"));
+        set_f(&mut child_dur, "value", pv_f64(180.0));
+        let mut d_child = DynamicMessage::new(prop_dict_desc.clone());
+        set_f(&mut d_child, "item", Value::List(vec![Value::Message(child_dur)]));
+        let mut omitted_with_child = DynamicMessage::new(prop_item_desc.clone());
+        set_f(
+            &mut omitted_with_child,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut omitted_with_child, "name", pv_bytes(b"inst_live"));
+        set_f(&mut omitted_with_child, "dict", Value::Message(d_child));
+        let mut prop_child = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_child, "guid", Value::U64(42));
+        set_f(
+            &mut prop_child,
+            "props",
+            Value::List(vec![Value::Message(omitted_with_child)]),
+        );
+        let out_child = worker.decode_body(&encode_rpc(10, &prop_child)).unwrap();
+        assert_eq!(out_child.buff_events.len(), 1);
+        assert_eq!(out_child.buff_events[0].kind, "unknown_operation");
+        assert_eq!(out_child.buff_events[0].raw_operation, Some(0));
+        assert_eq!(worker.buff_state_count(), 0);
+
+        // 3. Orphan path_len == 4 PropItem (even with `oper` omitted) synthesizes `field_patch` (`oper: None`).
+        worker.decode_body(&encode_rpc(10, &mk_apply())).unwrap();
+        let mut orphan_dur = DynamicMessage::new(prop_item_desc);
+        set_f(
+            &mut orphan_dur,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("ac_buffs"),
+                pv_bytes(b"inst_live"),
+                pv_sindex("duration"),
+            ]),
+        );
+        set_f(&mut orphan_dur, "value", pv_f64(200.0));
+        let mut prop_orphan = DynamicMessage::new(aoi_prop_desc);
+        set_f(&mut prop_orphan, "guid", Value::U64(42));
+        set_f(
+            &mut prop_orphan,
+            "props",
+            Value::List(vec![Value::Message(orphan_dur)]),
+        );
+        let out_orphan = worker.decode_body(&encode_rpc(10, &prop_orphan)).unwrap();
+        assert_eq!(out_orphan.buff_events.len(), 1);
+        assert_eq!(out_orphan.buff_events[0].kind, "field_patch");
+        assert_eq!(out_orphan.buff_events[0].raw_operation, None);
+        assert_eq!(out_orphan.buff_events[0].duration_seconds, Some(20.0));
+        assert!(worker.has_buff_state(actor, "ac_buffs", &inst_key));
+    }
+
+    #[test]
+    fn schema_dict_load_for_build_handles_game_data_only_and_reserves_legacy_for_none_none() {
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let unique_manifest = "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2";
+        let ambiguous_manifest = "df00f6a4d7933baee1b38e6fb72427e2fa583d43999ca0325fd555eb96d70053";
+        let unknown_manifest = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+        // Unique MANIFEST without client SHA resolves its unique profile (NOT legacy-preset10012).
+        let unique_dict =
+            SchemaDictionary::load_for_build(&dir, None, Some(unique_manifest)).unwrap();
+        assert_eq!(unique_dict.profile_id, "cn-20261212-34ee58-preset10487");
+        assert_eq!(unique_dict.preset_count, 10487);
+        assert_eq!(unique_dict.source, SchemaSource::Builtin);
+
+        // Ambiguous MANIFEST (multiple distinct profiles) without client SHA MUST fail fast.
+        assert!(SchemaDictionary::load_for_build(&dir, None, Some(ambiguous_manifest)).is_err());
+
+        // Unknown MANIFEST without client SHA MUST fail fast (never fall back to legacy).
+        assert!(SchemaDictionary::load_for_build(&dir, None, Some(unknown_manifest)).is_err());
+
+        // Only (None, None) resolves legacyReplayProfileId.
+        let legacy = SchemaDictionary::load_for_build(&dir, None, None).unwrap();
+        assert_eq!(legacy.profile_id, "legacy-preset10012");
+        assert_eq!(legacy.preset_count, 10012);
+    }
 }

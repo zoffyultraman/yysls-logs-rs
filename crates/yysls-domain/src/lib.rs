@@ -609,10 +609,13 @@ mod tests {
         assert_eq!(qi.extension_stacks, 0);
         assert_eq!(qi.remaining_weak_secs(10_000), Some((10.0, 0.0)));
 
-        // Legacy forwarding helper still works and clamps to max stacks (10 for 200173).
-        qi.observe_extension_buff(200173, 15);
+        // Legacy forwarding helper works for valid stacks and marks out-of-range stacks unknown (never clamping).
+        qi.observe_extension_buff(200173, 10);
         assert_eq!(qi.extension_stacks, 10);
         assert_eq!(qi.remaining_weak_secs(10_000), Some((12.0, 2.0)));
+        qi.observe_extension_buff(200173, 15);
+        assert_eq!(qi.extension_stacks, 0);
+        assert_eq!(qi.remaining_weak_secs(10_000), None);
 
         // AOI leave (`weak: None`) resets tracker completely.
         qi.observe_qi(None, None, 11_000);
@@ -4264,5 +4267,685 @@ mod tests {
         assert_eq!(cm.history[0].authoritative_seconds, Some(11.5));
         assert!(!cm.current.as_ref().unwrap().finalized);
         assert_eq!(cm.current.as_ref().unwrap().npc_no, 155);
+    }
+
+    #[test]
+    fn boss_qi_tracker_same_packet_arrival_out_of_range_and_timestamp_window() {
+        let mut qi = combat_model::BossQiTracker::default();
+
+        // Legacy method without timestamp remains a no-op when !weak.
+        qi.observe_extension_buff_instance("legacy_pre", 200172, 5);
+        assert_eq!(qi.extension_stacks, 0);
+
+        // Stale pre-weak extension buff (< 10_000) and same-packet extension buff (== 10_000)
+        // arrive before TargetQiState(weak=true) at 10_000.
+        qi.observe_extension_buff_instance_at("stale_old", 200172, 10, 9_500);
+        qi.observe_extension_buff_instance_at("same_pkt", 200172, 8, 10_000);
+        assert_eq!(qi.extension_stacks, 0);
+
+        qi.observe_qi(Some(0.0), Some(true), 10_000);
+        assert!(qi.weak);
+        assert_eq!(qi.extension_stacks, 8);
+        assert_eq!(qi.remaining_weak_secs(10_000), Some((11.6, 1.6)));
+
+        // Timestamp window check: extension observed at 12_000 is not applied at now_ms=11_000,
+        // and applies at now_ms=12_000.
+        qi.observe_extension_buff_instance_at("same_pkt", 200172, 12, 12_000);
+        assert_eq!(qi.remaining_weak_secs(11_000), Some((9.0, 0.0)));
+        assert_eq!(qi.remaining_weak_secs(12_000), Some((10.4, 2.4)));
+
+        // Out-of-range stacks (0 or > max_stacks) return None instead of clamping.
+        qi.observe_extension_buff_instance_at("same_pkt", 200172, 21, 12_000);
+        assert_eq!(qi.extension_stacks, 0);
+        assert_eq!(qi.remaining_weak_secs(12_000), None);
+
+        qi.observe_extension_buff_instance_at("same_pkt", 200172, 0, 12_000);
+        assert_eq!(qi.extension_stacks, 0);
+        assert_eq!(qi.remaining_weak_secs(12_000), None);
+
+        qi.observe_extension_buff_instance_at("same_pkt", 200173, 11, 12_000);
+        assert_eq!(qi.extension_stacks, 0);
+        assert_eq!(qi.remaining_weak_secs(12_000), None);
+
+        // Removing the invalid instance restores base countdown.
+        qi.remove_extension_buff_instance("same_pkt");
+        assert_eq!(qi.remaining_weak_secs(12_000), Some((8.0, 0.0)));
+    }
+
+    #[test]
+    fn rdps_snapshot_priors_oper11_bag_scoping_irrelevant_buffs_and_huanming_upgrade() {
+        let domain = load_domain();
+        let gd = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let dps = ActorId(0x4401);
+        let sup1 = ActorId(0x4402);
+        let sup2 = ActorId(0x4403);
+        let boss = ActorId(0x9401);
+        let space = ActorId(0x5401);
+
+        let mk_ctx = || EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(278),
+            dungeon_game_id: Some(620),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(24800015),
+                custom_value_id: None,
+                serial_id: Some(6),
+                dungeon_serial_id: 6,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+
+        // Case 1: oper=11 (`apply_candidate`) bag_snapshot + interleaved irrelevant buff & oc_buffs
+        // delta + 10250131 -> 10250136 upgrade linking from `snapshot_priors`.
+        let mut s1 = SimpleRdpsStream::with_game_data_identity(Arc::clone(&domain), gd.clone());
+        s1.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: mk_ctx(),
+            },
+            "2026-12-25T10:00:00.000Z",
+            1_000_000,
+        );
+        for (attr, val) in [("W_ATK_PEN_RDC", 80.0), ("W_DEF", 1000.0)] {
+            s1.observe_attribute(&AttributeEvent {
+                target_actor_hash: Some(boss),
+                target_class: Some("Npc".to_string()),
+                attribute: Some(attr.to_string()),
+                initial: true,
+                salt_generation: Some(1),
+                salt_known: true,
+                status: "decoded-observation".to_string(),
+                value: Some(val),
+                reason: None,
+            });
+        }
+        // Build 迷津 (21000281, expires 1_016_000) and 幻鸣 (10250131, 2 stacks: sup1=1, sup2=1).
+        s1.observe_buff_with_ordinal(
+            &mk_buff("apply_candidate", boss, Some(sup1), 21000281, 1, "mj_op11", 15.0, 100.0, Some(true), false),
+            1_001_000,
+            Some(1),
+        );
+        s1.observe_buff_with_ordinal(
+            &mk_buff("apply_candidate", boss, Some(sup1), 10250131, 1, "hm_base", 10.0, 101.0, Some(true), false),
+            1_001_100,
+            Some(2),
+        );
+        s1.observe_buff_with_ordinal(
+            &mk_buff("update", boss, Some(sup2), 10250131, 2, "hm_base", 10.0, 102.0, Some(true), true),
+            1_001_200,
+            Some(3),
+        );
+
+        // oper=11 bag_snapshot on ac_buffs at t=1_005_000
+        s1.observe_monitor_invalidate_with_reason(
+            Some(boss),
+            Some("ac_buffs"),
+            1_005_000,
+            Some("bag_snapshot"),
+        );
+        // Same-ms irrelevant buff update + same-ms cross-bag oc_buffs update must NOT wipe ac_buffs priors!
+        s1.observe_buff_with_ordinal(
+            &mk_buff("update", boss, Some(sup1), 99_999_999, 1, "irrel", 10.0, 103.0, Some(false), false),
+            1_005_000,
+            Some(10),
+        );
+        let mut oc_delta = mk_buff("update", boss, Some(sup1), 1058032, 1, "oc_x", 10.0, 104.0, Some(true), false);
+        oc_delta.bag = Some("oc_buffs".to_string());
+        s1.observe_buff_with_ordinal(&oc_delta, 1_005_000, Some(10));
+
+        // oper=11 children arrive as `apply_candidate`: 迷津 extends +3s (1_016_000 -> 1_019_000),
+        // and 10250131 upgrades into new-instance 幻鸣·固 (10250136, 3 stacks, source=sup2).
+        s1.observe_buff_with_ordinal(
+            &mk_buff("apply_candidate", boss, Some(sup1), 21000281, 1, "mj_op11", 18.0, 100.0, Some(false), false),
+            1_005_000,
+            Some(10),
+        );
+        s1.observe_buff_with_ordinal(
+            &mk_buff("apply_candidate", boss, Some(sup2), 10250136, 3, "hm_gu_new", 10.0, 105.0, Some(true), false),
+            1_005_000,
+            Some(10),
+        );
+
+        let mj_iv = s1
+            .buff_history()
+            .iter()
+            .rev()
+            .find(|iv| iv.buff_no == 21000281)
+            .expect("迷津 restored on oper=11 bag_snapshot");
+        assert_eq!(mj_iv.end_ms, 1_019_000);
+
+        let gu_iv = s1
+            .buff_history()
+            .iter()
+            .rev()
+            .find(|iv| iv.buff_no == 10250136)
+            .expect("幻鸣·固 upgraded from snapshot_priors");
+        assert_eq!(gu_iv.stack_parts, Some(vec![(sup1, 1), (sup2, 2)]));
+
+        // Case 2: oper=49 (`snapshot`) bag_snapshot upgrading 10250131 -> new-instance 10250136
+        // preserves both confirmed providers [sup1, sup2] via `snapshot_priors`.
+        let mut s2 = SimpleRdpsStream::with_game_data_identity(Arc::clone(&domain), gd);
+        s2.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: mk_ctx(),
+            },
+            "2026-12-25T10:00:00.000Z",
+            1_000_000,
+        );
+        s2.observe_attribute(&AttributeEvent {
+            target_actor_hash: Some(boss),
+            target_class: Some("Npc".to_string()),
+            attribute: Some("W_ATK_PEN_RDC".to_string()),
+            initial: true,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(80.0),
+            reason: None,
+        });
+        s2.observe_buff_with_ordinal(
+            &mk_buff("apply_candidate", boss, Some(sup1), 10250131, 1, "hm_base2", 10.0, 200.0, Some(true), false),
+            1_001_000,
+            Some(1),
+        );
+        s2.observe_buff_with_ordinal(
+            &mk_buff("update", boss, Some(sup2), 10250131, 2, "hm_base2", 10.0, 201.0, Some(true), true),
+            1_001_100,
+            Some(2),
+        );
+        s2.observe_monitor_invalidate_with_reason(
+            Some(boss),
+            Some("ac_buffs"),
+            1_002_000,
+            Some("bag_snapshot"),
+        );
+        s2.observe_buff_with_ordinal(
+            &mk_buff("snapshot", boss, Some(sup2), 10250136, 3, "hm_gu_snap", 10.0, 202.0, Some(false), false),
+            1_002_000,
+            Some(3),
+        );
+        s2.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20802001),
+                raw_calcpoint_id: Some(2037301),
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_002_500,
+            Some(4),
+        );
+        s2.observe_statistic(
+            155,
+            &[
+                ActorStatisticRow { id_hash: dps, damage: 10000.0, heal: 0.0, absorb_dmg: 0.0 },
+                ActorStatisticRow { id_hash: sup1, damage: 0.0, heal: 0.0, absorb_dmg: 0.0 },
+                ActorStatisticRow { id_hash: sup2, damage: 0.0, heal: 0.0, absorb_dmg: 0.0 },
+            ],
+            "2026-12-25T10:00:03.000Z",
+            1_003_000,
+            Some(5),
+        );
+        let snap2 = s2.snapshot();
+        let g1 = snap2.actors.iter().find(|a| a.id == sup1).unwrap().external_given;
+        let g2 = snap2.actors.iter().find(|a| a.id == sup2).unwrap().external_given;
+        assert!(g1 > 0.0 && g2 > 0.0, "expected both sup1 and sup2 credited, got g1={g1} g2={g2}");
+    }
+
+    #[test]
+    fn rdps_oc_buffs_ac_buffs_uncertainty_and_resync_symmetry() {
+        let domain = load_domain();
+        let gd = GameDataIdentity::Manifest(HD_20261225_SHA.to_string());
+        let dps = ActorId(0x4501);
+        let sup = ActorId(0x4502);
+        let boss = ActorId(0x9501);
+        let space = ActorId(0x5501);
+
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(278),
+            dungeon_game_id: Some(620),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(24800015),
+                custom_value_id: None,
+                serial_id: Some(6),
+                dungeon_serial_id: 6,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+
+        let mut stream = SimpleRdpsStream::with_game_data_identity(domain, gd);
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-25T10:00:00.000Z",
+            1_000_000,
+        );
+
+        // 1. Non-snapshot `oc_buffs` invalidation must NOT poison `ac_buffs` target certainty.
+        stream.observe_monitor_invalidate_with_reason(
+            Some(boss),
+            Some("oc_buffs"),
+            1_000_050,
+            Some("unresolved_bag_operation_2"),
+        );
+        stream.observe_buff_with_ordinal(
+            &mk_buff("apply_candidate", boss, Some(sup), 21000281, 1, "mj1", 15.0, 100.0, Some(true), false),
+            1_000_100,
+            Some(1),
+        );
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: Some(2037301),
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_200,
+            Some(2),
+        );
+        stream.observe_statistic(
+            155,
+            &[
+                ActorStatisticRow { id_hash: dps, damage: 10000.0, heal: 0.0, absorb_dmg: 0.0 },
+                ActorStatisticRow { id_hash: sup, damage: 0.0, heal: 0.0, absorb_dmg: 0.0 },
+            ],
+            "2026-12-25T10:00:00.300Z",
+            1_000_300,
+            Some(3),
+        );
+        let snap1 = stream.snapshot();
+        let expected_6pct = 10000.0 * (0.06 / 1.06);
+        let sup_g1 = snap1.actors.iter().find(|a| a.id == sup).unwrap().external_given;
+        assert!((sup_g1 - expected_6pct).abs() < 1e-6);
+        assert!(!snap1.reasons.iter().any(|r| r == "target_buff_absence_unknown:21000281"));
+
+        // 2. Unresolved `ac_buffs` invalidation marks `boss` uncertain, and an `oc_buffs`-only
+        // snapshot BuffEvent must NOT clear that `ac_buffs` uncertainty!
+        stream.observe_monitor_invalidate_with_reason(
+            Some(boss),
+            Some("ac_buffs"),
+            1_000_400,
+            Some("unresolved_bag_operation_2"),
+        );
+        let mut oc_snap = mk_buff("snapshot", boss, Some(sup), 10280211, 1, "oc_s", 10.0, 101.0, Some(true), false);
+        oc_snap.bag = Some("oc_buffs".to_string());
+        stream.observe_buff_with_ordinal(&oc_snap, 1_000_450, Some(4));
+
+        stream.observe_buff_with_ordinal(
+            &mk_buff("apply_candidate", boss, Some(sup), 21000281, 1, "mj2", 15.0, 102.0, Some(true), false),
+            1_000_500,
+            Some(5),
+        );
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: Some(2037301),
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_600,
+            Some(6),
+        );
+        stream.observe_statistic(
+            155,
+            &[
+                ActorStatisticRow { id_hash: dps, damage: 20000.0, heal: 0.0, absorb_dmg: 0.0 },
+                ActorStatisticRow { id_hash: sup, damage: 0.0, heal: 0.0, absorb_dmg: 0.0 },
+            ],
+            "2026-12-25T10:00:00.700Z",
+            1_000_700,
+            Some(7),
+        );
+        let snap2 = stream.snapshot();
+        let expected_3pct = 10000.0 * (0.03 / 1.03);
+        let sup_g2 = snap2.actors.iter().find(|a| a.id == sup).unwrap().external_given;
+        assert!((sup_g2 - (expected_6pct + expected_3pct)).abs() < 1e-6);
+        assert!(snap2.reasons.iter().any(|r| r == "target_buff_absence_unknown:21000281"));
+
+        // 3. `ac_buffs` bag_snapshot recovery DOES clear uncertainty and restores 6% 迷津.
+        stream.observe_monitor_invalidate_with_reason(
+            Some(boss),
+            Some("ac_buffs"),
+            1_000_800,
+            Some("bag_snapshot"),
+        );
+        stream.observe_buff_with_ordinal(
+            &mk_buff("snapshot", boss, Some(sup), 21000281, 1, "mj2", 15.0, 102.0, Some(false), false),
+            1_000_800,
+            Some(8),
+        );
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 10000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: Some(2037301),
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_900,
+            Some(9),
+        );
+        stream.observe_statistic(
+            155,
+            &[
+                ActorStatisticRow { id_hash: dps, damage: 30000.0, heal: 0.0, absorb_dmg: 0.0 },
+                ActorStatisticRow { id_hash: sup, damage: 0.0, heal: 0.0, absorb_dmg: 0.0 },
+            ],
+            "2026-12-25T10:00:01.000Z",
+            1_001_000,
+            Some(10),
+        );
+        let snap3 = stream.snapshot();
+        let sup_g3 = snap3.actors.iter().find(|a| a.id == sup).unwrap().external_given;
+        assert!((sup_g3 - (expected_6pct * 2.0 + expected_3pct)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rdps_clear_active_encounter_drops_current_and_pending_while_keeping_world_state() {
+        let domain = load_domain();
+        let mut stream = SimpleRdpsStream::new(domain, None);
+        let dps = ActorId(0x4601);
+        let healer = ActorId(0x4602);
+        let boss = ActorId(0x9601);
+        let space = ActorId(0x5601);
+
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800004),
+                custom_value_id: Some(228000042),
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        stream.observe_encounter(&EncounterEvent::Identity(ctx.clone()), "2026-12-25T10:00:00.000Z", 1_000_000);
+        stream.observe_buff(
+            &mk_buff("apply_candidate", dps, Some(healer), 1058032, 1, "lin_keep", 30.0, 100.0, Some(true), false),
+            1_000_050,
+        );
+
+        // Pull 1 fallback encounter with active hit & counter.
+        stream.start_fallback_encounter(149, "2026-12-25T10:00:00.100Z", 1_000_100);
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 5000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_200,
+            Some(1),
+        );
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow { id_hash: dps, damage: 5000.0, heal: 0.0, absorb_dmg: 0.0 },
+                ActorStatisticRow { id_hash: healer, damage: 0.0, heal: 0.0, absorb_dmg: 0.0 },
+            ],
+            "2026-12-25T10:00:00.300Z",
+            1_000_300,
+            Some(2),
+        );
+        assert!(stream.has_active_encounter());
+        assert!(stream.has_encounter_for(149));
+
+        // 0-damage reset clears Pull 1 so reanchor cannot attach to Pull 1.
+        stream.clear_active_encounter();
+        assert!(!stream.has_active_encounter());
+        assert!(!stream.has_encounter_for(149));
+        assert_eq!(stream.current_encounter_anchor(), None);
+        assert!(!stream.reanchor_active_encounter("2026-12-25T10:00:01.000Z", 1_001_000, space));
+        assert_eq!(stream.snapshot().status, "unavailable");
+
+        // Pre-reset pending hits are also cleared by `clear_active_encounter`.
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 1000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_000_900,
+            Some(3),
+        );
+        stream.clear_active_encounter();
+
+        // Pull 2 starts cleanly with 0 stale hits and still retains live buffs on `dps`.
+        stream.observe_encounter(
+            &EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx,
+            },
+            "2026-12-25T10:00:01.000Z",
+            1_001_000,
+        );
+        assert_eq!(stream.current_hit_count(), 0);
+        stream.observe_damage(
+            &DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 8000.0,
+                hurt: 0.0,
+                raw_skill_id: Some(20101001),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: "0".to_string(),
+                sync_sub_index: None,
+                envelope_method: 1164740750,
+            },
+            1_001_200,
+            Some(4),
+        );
+        stream.observe_statistic(
+            149,
+            &[
+                ActorStatisticRow { id_hash: dps, damage: 8000.0, heal: 0.0, absorb_dmg: 0.0 },
+                ActorStatisticRow { id_hash: healer, damage: 0.0, heal: 0.0, absorb_dmg: 0.0 },
+            ],
+            "2026-12-25T10:00:01.300Z",
+            1_001_300,
+            Some(5),
+        );
+        let snap = stream.snapshot();
+        assert_eq!(snap.status, "estimated");
+        assert!(snap.actors.iter().find(|a| a.id == healer).unwrap().external_given > 0.0);
+    }
+
+    #[test]
+    fn combat_model_is_stale_carryover_rejects_early_pull2_single_actor_coincidence() {
+        use rustc_hash::FxHashMap;
+
+        let a = ActorId(1);
+        let b = ActorId(2);
+        let c = ActorId(3);
+        let d = ActorId(4);
+        let mk = |id: ActorId, dmg: f64| ActorStatisticRow {
+            id_hash: id,
+            damage: dmg,
+            heal: 0.0,
+            absorb_dmg: 0.0,
+        };
+
+        let mut prev: FxHashMap<ActorId, ActorStatisticRow> = FxHashMap::default();
+        prev.insert(a, mk(a, 100_000.0));
+        prev.insert(b, mk(b, 100_000.0));
+        prev.insert(c, mk(c, 50_000.0));
+        prev.insert(d, mk(d, 500.0));
+
+        // Early Pull 2: healer D happens to match Pull 1's 500 damage while DPS A/B/C are far lower.
+        let pull2 = [mk(a, 15_000.0), mk(b, 12_000.0), mk(c, 8_000.0), mk(d, 500.0)];
+        assert!(!is_stale_carryover(&prev, &pull2));
+
+        // Verify CombatModel::ingest accepts Pull 2 with a fresh clock and archives Pull 1.
+        let mut cm = combat_model::CombatModel::new();
+        let clk1 = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 155,
+            start_ms: 10_000,
+            end_ms: None,
+            space_hash: Some(ActorId(0x1111)),
+        };
+        cm.ingest(
+            "s1",
+            155,
+            0.0,
+            15_000,
+            &[mk(a, 100_000.0), mk(b, 100_000.0), mk(c, 50_000.0), mk(d, 500.0)],
+            Some(clk1),
+        );
+        cm.mark_clock_ended(20_000);
+
+        let clk2 = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 155,
+            start_ms: 40_000,
+            end_ms: None,
+            space_hash: Some(ActorId(0x1111)),
+        };
+        cm.ingest("s1", 155, 0.0, 42_000, &pull2, Some(clk2));
+        assert_eq!(cm.history.len(), 1);
+        let cur = cm.current.as_ref().unwrap();
+        assert!(!cur.finalized);
+        assert_eq!(cur.actors[&a].damage, 15_000.0);
+    }
+
+    #[test]
+    fn live_encounter_duration_seconds_is_monotonic_across_3500ms_silence() {
+        fn assert_send_clone_debug<T: Send + Clone + std::fmt::Debug>() {}
+        assert_send_clone_debug::<combat_model::LiveEncounter>();
+
+        let mut cm = combat_model::CombatModel::new();
+        let p1 = ActorId(1);
+        let mk = |dmg: f64| ActorStatisticRow {
+            id_hash: p1,
+            damage: dmg,
+            heal: 0.0,
+            absorb_dmg: 0.0,
+        };
+        let clk = combat_model::EncounterClock {
+            session_id: "s1".to_string(),
+            npc_no: 155,
+            start_ms: 100_000,
+            end_ms: None,
+            space_hash: Some(ActorId(0x1111)),
+        };
+        cm.ingest("s1", 155, 0.0, 110_000, &[mk(500_000.0)], Some(clk.clone()));
+
+        let cur = cm.current.as_ref().unwrap();
+        // Live ticking within 3500ms window advances to 13.5s.
+        assert_eq!(
+            cur.duration_seconds(113_500, true),
+            (Some(13.5), "server-battle-state-received")
+        );
+        // Crossing 3500ms silence freezes at 13.5s (NEVER ticks backward to 10.0s!).
+        assert_eq!(
+            cur.duration_seconds(114_000, true),
+            (Some(13.5), "server-battle-state-received")
+        );
+        assert_eq!(
+            cur.duration_seconds(120_000, true),
+            (Some(13.5), "server-battle-state-received")
+        );
+        // Brief unhealthy signal also never ticks backward.
+        assert_eq!(
+            cur.duration_seconds(121_000, false),
+            (Some(13.5), "server-battle-state-received")
+        );
+
+        // Fresh packet resumes forward progress.
+        cm.ingest("s1", 155, 0.0, 122_000, &[mk(900_000.0)], Some(clk));
+        let cur = cm.current.as_ref().unwrap();
+        assert_eq!(
+            cur.duration_seconds(122_500, true),
+            (Some(22.5), "server-battle-state-received")
+        );
+
+        // Ending the encounter pins duration to the authoritative clock end.
+        cm.mark_clock_ended(125_000);
+        let cur = cm.current.as_ref().unwrap();
+        assert_eq!(
+            cur.duration_seconds(150_000, true),
+            (Some(25.0), "server-battle-state-received")
+        );
     }
 }

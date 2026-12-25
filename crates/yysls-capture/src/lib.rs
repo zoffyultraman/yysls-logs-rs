@@ -17,7 +17,7 @@ mod tests {
         RuntimeSchemaBackoff, SchemaCacheKey, UNAVAILABLE_DIAG_COOLDOWN, align_kcp_init_buffer,
         align_tcp_init_buffer, build_live_session_metadata, emit_diagnostic,
         format_live_ready_status, format_waiting_schema_detail, gap_clock_now_ms,
-        replay_init_blocks, sanitize_decoder_proof,
+        process_live_tcp_packet, replay_init_blocks, sanitize_decoder_proof,
     };
     use std::net::Ipv4Addr;
     use std::sync::atomic::AtomicBool;
@@ -1861,6 +1861,348 @@ mod tests {
             }
             other => panic!("expected Diagnostic event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tcp_init_handoff_partitions_contiguous_runs_and_prebuffers_future_segments() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+        let sample_bodies = build_sample_rpc_bodies(&schema);
+
+        let mut plain = Vec::new();
+        for idx in 0..18usize {
+            let body = &sample_bodies[idx % 2];
+            plain.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain.extend_from_slice(body);
+        }
+        let snap_cursor = plain.len() / 3;
+        let mut enc = Rc4State::init_from_key(b"tcp-partition-future-runs-test").unwrap();
+        let mut cipher = Vec::with_capacity(plain.len());
+        let mut snap_state = None;
+        for (i, &b) in plain.iter().enumerate() {
+            if i == snap_cursor {
+                snap_state = Some(enc.clone());
+            }
+            cipher.push(b ^ enc.step());
+        }
+
+        let part = cipher.len() / 5;
+        let c0 = &cipher[0..part];
+        let c1 = &cipher[part..part * 2];
+        let c2 = &cipher[part * 2..part * 3];
+        let c3 = &cipher[part * 3..part * 4];
+        let c4 = &cipher[part * 4..];
+
+        let origin_seq = 60_000u32;
+        let mk_tcp = |frame: u64, ts: i64, seq_raw: u32, payload: &[u8]| CapturedTcpPacket {
+            frame,
+            observed_at_ms: ts,
+            src_ip: Ipv4Addr::new(42, 186, 1, 2),
+            src_port: 12345,
+            dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+            dst_port: 50000,
+            seq_raw,
+            flags: 0x18,
+            payload: payload.to_vec(),
+        };
+
+        // Case 1: Out-of-order segment across the init cutoff (`c3` arrives live, `c4` landed early).
+        let pkts = vec![
+            mk_tcp(1, 1_000, origin_seq, c0),
+            mk_tcp(2, 4_000, origin_seq.wrapping_add(part as u32), c1),
+            mk_tcp(3, 7_000, origin_seq.wrapping_add((part * 2) as u32), c2),
+            mk_tcp(4, 9_000, origin_seq.wrapping_add((part * 4) as u32), c4),
+        ];
+        let snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Tcp,
+            remote_endpoint: None,
+            rc4_state: snap_state.clone().unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145b7ff98,
+            snapshot_at_ms: 4_500,
+            snapshot_at_utc: "2026-12-25T19:00:04.500Z".to_string(),
+            total_bytes_read: 1040,
+        };
+
+        let mut handoff = align_tcp_init_buffer(&pkts, &snapshot, &schema).unwrap();
+        assert_eq!(handoff.alignment.cursor, Some(snap_cursor));
+        assert_eq!(handoff.origin_seq, origin_seq as u64);
+        assert!(!handoff.init_blocks.is_empty());
+        assert!(handoff.remaining_packets.is_empty());
+
+        // Pre-buffered future_runs must use `gap_clock_now_ms()`, so ticking within 3000 ms
+        // must NOT trigger a premature gap even though packet `observed_at_ms` is 9000 ms.
+        let now = gap_clock_now_ms();
+        let (t_chunks, t_gaps) = handoff.cipher.tick(now + 1_500).unwrap();
+        assert!(t_chunks.is_empty());
+        assert!(t_gaps.is_empty());
+
+        // Deliver missing bridging segment `c3`: cipher drains BOTH `c3` and pre-buffered `c4`
+        // seamlessly with zero gaps and preserved original timestamps.
+        let (mut push_chunks, push_gaps) = handoff
+            .cipher
+            .push(
+                TcpPacket {
+                    seq: origin_seq.wrapping_add((part * 3) as u32) as u64,
+                    data: c3.to_vec(),
+                    observed_at_ms: 8_500,
+                    frame: 5,
+                },
+                now + 1_600,
+            )
+            .unwrap();
+        assert!(push_gaps.is_empty());
+        push_chunks.extend(handoff.cipher.drain(now + 1_600).unwrap());
+        assert_eq!(push_chunks.len(), 2);
+        assert_eq!(push_chunks[0].observed_at_ms, 8_500);
+        assert_eq!(push_chunks[0].frame, 5);
+        assert_eq!(push_chunks[1].observed_at_ms, 9_000);
+        assert_eq!(push_chunks[1].frame, 4);
+        let mut recovered = Vec::new();
+        for ch in push_chunks {
+            recovered.extend_from_slice(&ch.plain);
+        }
+        assert_eq!(recovered, plain[part * 3..]);
+
+        // Case 2: Late post-snapshot gap where `c3` never arrives -> gap timeout recovers `c4`.
+        let mut handoff_gap = align_tcp_init_buffer(&pkts, &snapshot, &schema).unwrap();
+        let gap_now = gap_clock_now_ms();
+        let (late_chunks, late_gaps) = handoff_gap.cipher.tick(gap_now + 3_500).unwrap();
+        assert_eq!(late_gaps.len(), 1);
+        assert_eq!(late_gaps[0].bytes, c3.len() as u64);
+        assert_eq!(late_gaps[0].resume_observed_at_ms, 9_000);
+        assert_eq!(late_chunks.len(), 1);
+        assert_eq!(late_chunks[0].observed_at_ms, 9_000);
+        assert_eq!(late_chunks[0].plain, plain[part * 4..]);
+
+        // Case 3: Early pre-snapshot gap across 32-bit wraparound -> aligns on the later
+        // snapshot-covering contiguous run (`runs[1]`).
+        let wrap_origin = 0u32.wrapping_sub((part / 2) as u32);
+        let pkts_with_early_gap = vec![
+            mk_tcp(1, 200, wrap_origin.wrapping_sub(2_000), &[0xAAu8; 32]),
+            mk_tcp(2, 1_000, wrap_origin, c0),
+            mk_tcp(3, 4_000, wrap_origin.wrapping_add(part as u32), c1),
+            mk_tcp(4, 7_000, wrap_origin.wrapping_add((part * 2) as u32), c2),
+            mk_tcp(5, 8_000, wrap_origin.wrapping_add((part * 3) as u32), c3),
+            mk_tcp(6, 9_000, wrap_origin.wrapping_add((part * 4) as u32), c4),
+        ];
+        let handoff_early =
+            align_tcp_init_buffer(&pkts_with_early_gap, &snapshot, &schema).unwrap();
+        assert_eq!(handoff_early.origin_seq, wrap_origin as u64);
+        assert_eq!(handoff_early.alignment.cursor, Some(snap_cursor));
+        assert_eq!(handoff_early.init_blocks.len(), 18);
+        assert!(handoff_early.remaining_packets.is_empty());
+    }
+
+    #[test]
+    fn live_tcp_packet_processes_fin_piggybacked_payload_and_breaks_immediately_on_rst() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+        let sample_bodies = build_sample_rpc_bodies(&schema);
+
+        let mut plain_init = Vec::new();
+        for idx in 0..12usize {
+            let body = &sample_bodies[idx % 2];
+            plain_init.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_init.extend_from_slice(body);
+        }
+        let init_len = plain_init.len();
+
+        let mut plain_live = Vec::new();
+        let mut expected_methods = Vec::new();
+        for idx in 0..2usize {
+            let body = &sample_bodies[idx % 2];
+            expected_methods.push(u16::from_le_bytes([body[0], body[1]]));
+            plain_live.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_live.extend_from_slice(body);
+        }
+
+        let mut plain_all = Vec::with_capacity(init_len + plain_live.len());
+        plain_all.extend_from_slice(&plain_init);
+        plain_all.extend_from_slice(&plain_live);
+
+        let snap_cursor = init_len / 2;
+        let mut enc = Rc4State::init_from_key(b"tcp-live-fin-piggyback-test").unwrap();
+        let mut cipher = Vec::with_capacity(plain_all.len());
+        let mut snap_state = None;
+        for (i, &b) in plain_all.iter().enumerate() {
+            if i == snap_cursor {
+                snap_state = Some(enc.clone());
+            }
+            cipher.push(b ^ enc.step());
+        }
+
+        let origin_seq = 70_000u32;
+        let s1 = init_len / 2;
+        let init_pkts = vec![
+            CapturedTcpPacket {
+                frame: 1,
+                observed_at_ms: 1_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: origin_seq,
+                flags: 0x18,
+                payload: cipher[0..s1].to_vec(),
+            },
+            CapturedTcpPacket {
+                frame: 2,
+                observed_at_ms: 6_000,
+                src_ip: Ipv4Addr::new(42, 186, 1, 2),
+                src_port: 12345,
+                dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+                dst_port: 50000,
+                seq_raw: origin_seq.wrapping_add(s1 as u32),
+                flags: 0x18,
+                payload: cipher[s1..init_len].to_vec(),
+            },
+        ];
+        let snapshot = Rc4SnapshotResult {
+            transport_protocol: TransportProtocol::Tcp,
+            remote_endpoint: None,
+            rc4_state: snap_state.unwrap(),
+            raw_object: vec![0u8; 1040],
+            expected_vtable: 0x145b7ff98,
+            snapshot_at_ms: 5_000,
+            snapshot_at_utc: "2026-12-25T19:00:05.000Z".to_string(),
+            total_bytes_read: 1040,
+        };
+        let live_seq = origin_seq.wrapping_add(init_len as u32);
+
+        let make_decoder = || {
+            let live_schema = GateClientSchema::load_from_resources(&res_dir).unwrap();
+            let dict = SchemaDictionary::load_for_build(&res_dir, None, None).unwrap();
+            ProtoDecoderWorker::new(live_schema, dict, Default::default())
+        };
+
+        // 1. FIN+PSH+ACK (0x19) carrying final RPC payload: MUST decrypt & emit before breaking.
+        let mut handoff_fin = align_tcp_init_buffer(&init_pkts, &snapshot, &schema).unwrap();
+        let mut decoder_fin = make_decoder();
+        let (tx_fin, rx_fin) = async_channel::bounded::<CaptureServiceEvent>(16);
+        let mut ord_fin = 0u64;
+        let fin_pkt = CapturedTcpPacket {
+            frame: 3,
+            observed_at_ms: 12_345,
+            src_ip: Ipv4Addr::new(42, 186, 1, 2),
+            src_port: 12345,
+            dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+            dst_port: 50000,
+            seq_raw: live_seq,
+            flags: 0x19, // FIN | PSH | ACK
+            payload: cipher[init_len..].to_vec(),
+        };
+        let keep_going = process_live_tcp_packet(
+            fin_pkt,
+            &mut handoff_fin.cipher,
+            &mut handoff_fin.block_stream,
+            &mut decoder_fin,
+            &tx_fin,
+            &mut ord_fin,
+        )
+        .unwrap();
+        assert!(!keep_going, "FIN must terminate the live loop after draining payload");
+        assert_eq!(ord_fin, 2);
+        for (idx, &expected_mi) in expected_methods.iter().enumerate() {
+            match rx_fin.try_recv().unwrap() {
+                CaptureServiceEvent::Decoded {
+                    ordinal,
+                    observed_at_ms,
+                    output,
+                    ..
+                } => {
+                    assert_eq!(ordinal, (idx + 1) as u64);
+                    assert_eq!(observed_at_ms, 12_345);
+                    assert_eq!(output.method_index, expected_mi);
+                }
+                other => panic!("expected Decoded event, got {other:?}"),
+            }
+        }
+        assert!(rx_fin.try_recv().is_err());
+
+        // 2. RST+ACK (0x14) even with payload: MUST break immediately without emitting.
+        let mut handoff_rst = align_tcp_init_buffer(&init_pkts, &snapshot, &schema).unwrap();
+        let mut decoder_rst = make_decoder();
+        let (tx_rst, rx_rst) = async_channel::bounded::<CaptureServiceEvent>(16);
+        let mut ord_rst = 0u64;
+        let rst_pkt = CapturedTcpPacket {
+            frame: 4,
+            observed_at_ms: 12_500,
+            src_ip: Ipv4Addr::new(42, 186, 1, 2),
+            src_port: 12345,
+            dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+            dst_port: 50000,
+            seq_raw: live_seq,
+            flags: 0x14, // RST | ACK
+            payload: cipher[init_len..].to_vec(),
+        };
+        let keep_going_rst = process_live_tcp_packet(
+            rst_pkt,
+            &mut handoff_rst.cipher,
+            &mut handoff_rst.block_stream,
+            &mut decoder_rst,
+            &tx_rst,
+            &mut ord_rst,
+        )
+        .unwrap();
+        assert!(!keep_going_rst);
+        assert_eq!(ord_rst, 0);
+        assert!(rx_rst.try_recv().is_err());
+
+        // 3. Normal PSH+ACK (0x18) continues loop, then pure FIN+ACK (0x11) terminates cleanly.
+        let mut handoff_norm = align_tcp_init_buffer(&init_pkts, &snapshot, &schema).unwrap();
+        let mut decoder_norm = make_decoder();
+        let (tx_norm, rx_norm) = async_channel::bounded::<CaptureServiceEvent>(16);
+        let mut ord_norm = 0u64;
+        let norm_pkt = CapturedTcpPacket {
+            frame: 5,
+            observed_at_ms: 13_000,
+            src_ip: Ipv4Addr::new(42, 186, 1, 2),
+            src_port: 12345,
+            dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+            dst_port: 50000,
+            seq_raw: live_seq,
+            flags: 0x18, // PSH | ACK
+            payload: cipher[init_len..].to_vec(),
+        };
+        assert!(
+            process_live_tcp_packet(
+                norm_pkt,
+                &mut handoff_norm.cipher,
+                &mut handoff_norm.block_stream,
+                &mut decoder_norm,
+                &tx_norm,
+                &mut ord_norm,
+            )
+            .unwrap()
+        );
+        assert_eq!(ord_norm, 2);
+        assert!(rx_norm.try_recv().is_ok());
+        assert!(rx_norm.try_recv().is_ok());
+
+        let pure_fin = CapturedTcpPacket {
+            frame: 6,
+            observed_at_ms: 13_100,
+            src_ip: Ipv4Addr::new(42, 186, 1, 2),
+            src_port: 12345,
+            dst_ip: Ipv4Addr::new(192, 168, 1, 10),
+            dst_port: 50000,
+            seq_raw: live_seq.wrapping_add(plain_live.len() as u32),
+            flags: 0x11, // FIN | ACK
+            payload: Vec::new(),
+        };
+        assert!(
+            !process_live_tcp_packet(
+                pure_fin,
+                &mut handoff_norm.cipher,
+                &mut handoff_norm.block_stream,
+                &mut decoder_norm,
+                &tx_norm,
+                &mut ord_norm,
+            )
+            .unwrap()
+        );
+        assert_eq!(ord_norm, 2);
     }
 
     #[test]

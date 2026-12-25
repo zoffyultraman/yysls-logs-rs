@@ -264,6 +264,18 @@ impl ActivityTracker {
 
 fn json_as_i64(v: &Value) -> Option<i64> {
     v.as_i64()
+        .or_else(|| {
+            v.as_f64().and_then(|f| {
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f)
+                {
+                    Some(f as i64)
+                } else {
+                    None
+                }
+            })
+        })
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
@@ -2163,7 +2175,11 @@ where
                     return Ok(true);
                 }
             }
-            let flags = r.get("damageFlags").and_then(json_as_i64);
+            let flags = match r.get("damageFlags") {
+                Some(Value::Null) => Some(0),
+                Some(v) => json_as_i64(v),
+                None => None,
+            };
             let mut hit = json!({
                 "t": t,
                 "s": r.get("sourceActorHash").cloned().unwrap_or(Value::Null),
@@ -2239,6 +2255,22 @@ where
             activity_tracker.observe(&r);
             let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             let buff_no = r.get("buffNo").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let inst = r
+                .get("buffInstanceHash")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let target = if let Some(t) = r
+                .get("targetActorHash")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(ref i) = inst {
+                    last_target.insert(i.clone(), t.to_string());
+                }
+                Some(t.to_string())
+            } else {
+                inst.as_ref().and_then(|i| last_target.get(i).cloned())
+            };
             if buff_no.is_some_and(|b| timeline_rs.rules_by_id.contains_key(&b))
                 || kind == "remove_candidate"
                 || kind == "unknown_operation"
@@ -2251,23 +2283,15 @@ where
                     .and_then(|v| v.as_str())
                     .and_then(parse_iso_ms)
                 {
-                    let bev = json_to_buff_event(&r, current_hd);
+                    let mut bev = json_to_buff_event(&r, current_hd);
+                    if bev.target_actor_hash.is_none() {
+                        bev.target_actor_hash =
+                            target.as_deref().and_then(ActorId::from_hex_16);
+                    }
                     let ord = extract_ordinal(&r);
                     rdps_timeline.observe_buff_with_ordinal(&bev, obs_ms, ord);
                 }
             }
-            let inst = r
-                .get("buffInstanceHash")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let target = if let Some(t) = r.get("targetActorHash").and_then(|v| v.as_str()) {
-                if let Some(ref i) = inst {
-                    last_target.insert(i.clone(), t.to_string());
-                }
-                Some(t.to_string())
-            } else {
-                inst.as_ref().and_then(|i| last_target.get(i).cloned())
-            };
             let Some(target) = target else {
                 return Ok(true);
             };

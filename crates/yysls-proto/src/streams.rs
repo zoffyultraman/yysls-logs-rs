@@ -928,7 +928,11 @@ impl ProtoDecoderWorker {
                 self.npcs.insert(actor, meta);
                 let mut emitted = false;
                 for sp in self.spaces.values() {
-                    if sp.npc_serials.contains_key(&actor) {
+                    if sp.npc_serials.contains_key(&actor)
+                        || (sp.npc_serials.is_empty()
+                            && sp.dungeon_sid.is_none()
+                            && sp.dungeon_game_id.is_none())
+                    {
                         out.encounter_events
                             .push(EncounterEvent::Identity(self.build_space_context(sp)));
                         emitted = true;
@@ -1993,7 +1997,10 @@ impl ProtoDecoderWorker {
                     } else {
                         None
                     },
-                    oper,
+                    // Proto2 optional `PropItem.oper` defaults to `0` on the wire when omitted;
+                    // reserve `None` strictly for synthesized orphan `path_len >= 4` `field_patch`
+                    // roots created in `extract_buffs`.
+                    oper: Some(oper.unwrap_or(0)),
                     value,
                 }));
             } else if cur_path.len() == 2

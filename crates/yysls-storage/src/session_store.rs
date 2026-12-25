@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+const PRUNING_TOMBSTONE_PREFIX: &str = ".pruning-";
 
 /// Strip Windows extended-length verbatim path prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``).
 pub fn normalize_windows_path(path: &Path) -> PathBuf {
@@ -232,6 +233,10 @@ pub fn scan_sessions(roots: &[PathBuf]) -> Vec<DiscoveredSession> {
             if !ft.is_dir() {
                 continue;
             }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(PRUNING_TOMBSTONE_PREFIX) {
+                continue;
+            }
             let session_dir = entry.path();
             let capture_dir = session_dir.join("capture");
             if !capture_dir.is_dir() {
@@ -250,7 +255,7 @@ pub fn scan_sessions(roots: &[PathBuf]) -> Vec<DiscoveredSession> {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
             out.push(DiscoveredSession {
-                name: entry.file_name().to_string_lossy().to_string(),
+                name,
                 session_dir,
                 capture_dir,
                 has_battle_index: has_index,
@@ -315,14 +320,46 @@ fn same_session_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn next_pruning_tombstone_path(logs_root: &Path, raw_name: &OsStr) -> PathBuf {
+    let mut base_name = OsString::from(PRUNING_TOMBSTONE_PREFIX);
+    base_name.push(raw_name);
+    let base = logs_root.join(&base_name);
+    if fs::symlink_metadata(&base).is_err() {
+        return base;
+    }
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut candidate_name = base_name.clone();
+        candidate_name.push(format!(".{pid}.{seq}"));
+        let candidate = logs_root.join(candidate_name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut fallback_name = base_name;
+    fallback_name.push(format!(".{pid}.{nanos}"));
+    logs_root.join(fallback_name)
+}
+
 /// Prune the oldest completed session directories under `logs_root` when total disk usage
 /// exceeds `max_total_bytes`.
 ///
-/// Strictly protects:
-/// - the `keep_recent` most recently modified direct child directories,
-/// - `active_session_dir` (if provided),
-/// - any directory lacking `capture/completion.json`,
-/// - non-directories and symlinks.
+/// Behavior & protections:
+/// - First attempts best-effort cleanup of any leftover `.pruning-*` tombstone directories from
+///   previous runs.
+/// - Only counts real session directories (direct child directories containing a `capture`
+///   subdirectory) toward `total_bytes`, `sessions`, and `keep_recent` — ignoring utility folders
+///   such as `logs/packages/`, loose files, symlinks, and junctions.
+/// - Protects the `keep_recent` most recently modified session directories, `active_session_dir`
+///   (if provided), and any session lacking `capture/completion.json`.
+/// - Atomically renames each eligible session to a sibling `.pruning-<name>` tombstone before
+///   calling `remove_dir_all`, so open handles (Uploader Workbench / AV on Windows) fail the
+///   rename atomically without partially mutating or stripping `completion.json`.
 ///
 /// Returns `(deleted_count, freed_bytes)`.
 pub fn prune_old_completed_sessions(
@@ -338,6 +375,7 @@ pub fn prune_old_completed_sessions(
     struct SessionEntry {
         path: PathBuf,
         name: String,
+        raw_name: OsString,
         size: u64,
         mtime: SystemTime,
     }
@@ -353,11 +391,22 @@ pub fn prune_old_completed_sessions(
             continue;
         }
         let path = entry.path();
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy().to_string();
+        if name.starts_with(PRUNING_TOMBSTONE_PREFIX) {
+            let _ = fs::remove_dir_all(&path);
+            continue;
+        }
+        let capture_dir = path.join("capture");
+        if !fs::symlink_metadata(&capture_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
         let (size, mtime) = dir_size_and_mtime(&path);
         total_bytes = total_bytes.saturating_add(size);
         sessions.push(SessionEntry {
             path,
-            name: entry.file_name().to_string_lossy().to_string(),
+            name,
+            raw_name,
             size,
             mtime,
         });
@@ -382,7 +431,11 @@ pub fn prune_old_completed_sessions(
         if !entry.path.join("capture").join("completion.json").is_file() {
             continue;
         }
-        if fs::remove_dir_all(&entry.path).is_ok() {
+        let tombstone = next_pruning_tombstone_path(logs_root, &entry.raw_name);
+        if fs::rename(&entry.path, &tombstone).is_err() {
+            continue;
+        }
+        if fs::remove_dir_all(&tombstone).is_ok() {
             total_bytes = total_bytes.saturating_sub(entry.size);
             deleted_count += 1;
             freed_bytes = freed_bytes.saturating_add(entry.size);

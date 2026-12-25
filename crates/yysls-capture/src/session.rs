@@ -315,96 +315,184 @@ pub fn align_tcp_init_buffer(
             .map(|(rel, p)| (origin + (rel - min_rel) as u64, p))
             .collect();
 
-        let mut end = origin;
-        let mut cipher_bytes: Vec<u8> = Vec::new();
-        let mut row_ends: Vec<(i64, usize)> = Vec::new();
-        let mut ok = true;
-
-        for &(seq, p) in &ordered_group {
-            if seq < origin || seq > end {
-                ok = false;
-                break;
-            }
-            let overlap = (end - seq).min(p.payload.len() as u64) as usize;
-            let start_off = (seq - origin) as usize;
-            if overlap > 0
-                && cipher_bytes.get(start_off..start_off + overlap) != Some(&p.payload[..overlap])
-            {
-                ok = false;
-                break;
-            }
-            let added = p.payload.len() - overlap;
-            if added > 0 {
-                cipher_bytes.extend_from_slice(&p.payload[overlap..]);
-                end += added as u64;
-                row_ends.push((p.observed_at_ms, cipher_bytes.len()));
-            }
+        struct TcpContiguousRun<'a> {
+            origin: u64,
+            end: u64,
+            packets: Vec<(u64, &'a CapturedTcpPacket)>,
+            cipher_bytes: Vec<u8>,
+            row_ends: Vec<(i64, usize)>,
         }
-        if !ok || cipher_bytes.len() < 64 {
+
+        // Partition into contiguous byte-sequence runs (mirroring `align_kcp_init_buffer`)
+        // so an isolated out-of-order segment across the init cutoff or a late post-snapshot
+        // gap does not abort alignment and rotate off the live game flow.
+        let mut runs: Vec<TcpContiguousRun<'_>> = Vec::new();
+        let mut conflict = false;
+        for &(seq, p) in &ordered_group {
+            if let Some(last) = runs.last_mut() {
+                if seq <= last.end {
+                    let overlap = (last.end - seq).min(p.payload.len() as u64) as usize;
+                    let start_off = (seq - last.origin) as usize;
+                    if overlap > 0
+                        && last.cipher_bytes.get(start_off..start_off + overlap)
+                            != Some(&p.payload[..overlap])
+                    {
+                        conflict = true;
+                        break;
+                    }
+                    let added = p.payload.len() - overlap;
+                    if added > 0 {
+                        last.cipher_bytes.extend_from_slice(&p.payload[overlap..]);
+                        last.end += added as u64;
+                        last.row_ends.push((p.observed_at_ms, last.cipher_bytes.len()));
+                        last.packets.push((seq, p));
+                    }
+                    continue;
+                }
+            }
+            runs.push(TcpContiguousRun {
+                origin: seq,
+                end: seq + p.payload.len() as u64,
+                packets: vec![(seq, p)],
+                cipher_bytes: p.payload.clone(),
+                row_ends: vec![(p.observed_at_ms, p.payload.len())],
+            });
+        }
+        if conflict || runs.is_empty() {
             continue;
         }
 
         let snap_ms = snapshot.snapshot_at_ms;
-        let (found, _f_cands, _v_cands, _err_opt) =
-            try_align_windowed(&snapshot.rc4_state, &cipher_bytes, &row_ends, snap_ms, schema);
-        let Some((mut aligned, win_start)) = found else {
-            continue;
-        };
-        let Some(mut origin_state) = aligned.state_at_start.clone() else {
-            continue;
-        };
-        if win_start > 0 {
-            origin_state.rewind(win_start);
-            aligned.state_at_start = Some(origin_state.clone());
-        }
-        let known_boundary = win_start + aligned.discarded_prefix_bytes.unwrap_or(0);
-        let gap_now_ms = gap_clock_now_ms();
-        let (cipher, bs, init_blocks) = if win_start > 0 {
-            let expected_boundary_seq = origin + known_boundary as u64;
-            match replay_tcp_init_stream(
-                origin_state.clone(),
-                origin,
-                &ordered_group,
-                0,
-                gap_now_ms,
-            ) {
-                Ok((cipher, bs, blks))
-                    if blks
-                        .iter()
-                        .any(|b| b.wire_sequence == expected_boundary_seq) =>
-                {
-                    aligned.discarded_prefix_bytes = Some(bs.skipped);
-                    (cipher, bs, blks)
+        // Try contiguous runs covering `snapshot_at_ms` first, preferring most bytes / packets.
+        let mut run_order: Vec<usize> = (0..runs.len())
+            .filter(|&i| runs[i].cipher_bytes.len() >= 64)
+            .collect();
+        run_order.sort_by_key(|&i| {
+            let run = &runs[i];
+            let t_min = run
+                .packets
+                .iter()
+                .map(|(_, p)| p.observed_at_ms)
+                .min()
+                .unwrap_or(0);
+            let t_max = run
+                .packets
+                .iter()
+                .map(|(_, p)| p.observed_at_ms)
+                .max()
+                .unwrap_or(0);
+            let covers_snap = t_min <= snap_ms + 3_500 && t_max >= snap_ms - 3_500;
+            std::cmp::Reverse((covers_snap, run.cipher_bytes.len(), run.packets.len()))
+        });
+
+        for run_idx in run_order {
+            let run = &runs[run_idx];
+            let (found, _f_cands, _v_cands, _err_opt) = try_align_windowed(
+                &snapshot.rc4_state,
+                &run.cipher_bytes,
+                &run.row_ends,
+                snap_ms,
+                schema,
+            );
+            let Some((mut aligned, win_start)) = found else {
+                continue;
+            };
+            let Some(mut origin_state) = aligned.state_at_start.clone() else {
+                continue;
+            };
+            if win_start > 0 {
+                origin_state.rewind(win_start);
+                aligned.state_at_start = Some(origin_state.clone());
+            }
+            let run_origin = run.packets[0].1.seq_raw as u64;
+            let known_boundary = win_start + aligned.discarded_prefix_bytes.unwrap_or(0);
+            let gap_now_ms = gap_clock_now_ms();
+            let (mut cipher, bs, init_blocks) = if win_start > 0 {
+                let expected_boundary_seq = run_origin + known_boundary as u64;
+                match replay_tcp_init_stream(
+                    origin_state.clone(),
+                    run_origin,
+                    &run.packets,
+                    0,
+                    gap_now_ms,
+                ) {
+                    Ok((cipher, bs, blks))
+                        if blks
+                            .iter()
+                            .any(|b| b.wire_sequence == expected_boundary_seq) =>
+                    {
+                        aligned.discarded_prefix_bytes = Some(bs.skipped);
+                        (cipher, bs, blks)
+                    }
+                    _ => {
+                        aligned.discarded_prefix_bytes = Some(known_boundary);
+                        replay_tcp_init_stream(
+                            origin_state,
+                            run_origin,
+                            &run.packets,
+                            known_boundary,
+                            gap_now_ms,
+                        )?
+                    }
                 }
-                _ => {
-                    aligned.discarded_prefix_bytes = Some(known_boundary);
-                    replay_tcp_init_stream(
-                        origin_state,
-                        origin,
-                        &ordered_group,
-                        known_boundary,
-                        gap_now_ms,
-                    )?
+            } else {
+                replay_tcp_init_stream(
+                    origin_state,
+                    run_origin,
+                    &run.packets,
+                    known_boundary,
+                    gap_now_ms,
+                )?
+            };
+
+            // Pre-buffer trailing out-of-order `future_runs` segments into `cipher` using the
+            // unified gap clock right at handoff (capped at OrderedCipher's 1 MiB pending
+            // threshold so no gap recovery fires silently here; any overflow is queued via
+            // `remaining_packets` and processed through the live TCP gap/decode pipeline).
+            let mut remaining_packets: Vec<CapturedTcpPacket> = Vec::new();
+            if run_idx + 1 < runs.len() {
+                const MAX_PREBUFFER_BYTES: usize = 1024 * 1024;
+                let handoff_now_ms = gap_clock_now_ms();
+                let mut prebuffered_bytes = 0usize;
+                let mut overflow = false;
+                for f_run in &runs[run_idx + 1..] {
+                    for &(_seq, p) in &f_run.packets {
+                        if !overflow
+                            && prebuffered_bytes.saturating_add(p.payload.len())
+                                <= MAX_PREBUFFER_BYTES
+                            && cipher
+                                .push(
+                                    TcpPacket {
+                                        seq: p.seq_raw as u64,
+                                        data: p.payload.clone(),
+                                        observed_at_ms: p.observed_at_ms,
+                                        frame: p.frame,
+                                    },
+                                    handoff_now_ms,
+                                )
+                                .is_ok()
+                        {
+                            prebuffered_bytes += p.payload.len();
+                            continue;
+                        }
+                        overflow = true;
+                        remaining_packets.push((*p).clone());
+                    }
+                }
+                if prebuffered_bytes > 0 {
+                    let _ = cipher.drain(handoff_now_ms);
                 }
             }
-        } else {
-            replay_tcp_init_stream(
-                origin_state,
-                origin,
-                &ordered_group,
-                known_boundary,
-                gap_now_ms,
-            )?
-        };
 
-        return Ok(AlignedTcpHandoff {
-            alignment: aligned,
-            origin_seq: origin,
-            cipher,
-            block_stream: bs,
-            init_blocks,
-            remaining_packets: Vec::new(),
-        });
+            return Ok(AlignedTcpHandoff {
+                alignment: aligned,
+                origin_seq: run_origin,
+                cipher,
+                block_stream: bs,
+                init_blocks,
+                remaining_packets,
+            });
+        }
     }
 
     bail!("candidate-protocol-mismatch: 当前候选 TCP 连接未通过唯一游戏协议校验")
@@ -2035,6 +2123,9 @@ fn run_single_candidate_session(
                 &mut ordinal,
             );
             let mut queue: VecDeque<CaptureEvent> = VecDeque::new();
+            for pkt in std::mem::take(&mut handoff.remaining_packets) {
+                queue.push_back(CaptureEvent::Packet(ParsedL4Packet::Tcp(pkt)));
+            }
             while let Ok(ev) = rx.try_recv() {
                 queue.push_back(ev);
             }
@@ -2080,45 +2171,15 @@ fn run_single_candidate_session(
 
                 match ev {
                     CaptureEvent::Packet(ParsedL4Packet::Tcp(t)) => {
-                        if t.rst() || t.fin() {
+                        if !process_live_tcp_packet(
+                            t,
+                            &mut handoff.cipher,
+                            &mut handoff.block_stream,
+                            &mut decoder,
+                            tx,
+                            &mut ordinal,
+                        )? {
                             break;
-                        }
-                        if !t.payload.is_empty() {
-                            let obs_ms = t.observed_at_ms;
-                            let gap_now_ms = gap_clock_now_ms();
-                            let (push_chunks, push_gaps) = handoff.cipher.push(
-                                TcpPacket {
-                                    seq: t.seq_raw as u64,
-                                    data: t.payload,
-                                    observed_at_ms: obs_ms,
-                                    frame: t.frame,
-                                },
-                                gap_now_ms,
-                            )?;
-                            process_cipher_output(
-                                &mut handoff.block_stream,
-                                &mut decoder,
-                                push_chunks,
-                                push_gaps,
-                                obs_ms,
-                                tx,
-                                &mut ordinal,
-                            )?;
-                            let chunks = handoff.cipher.drain(gap_now_ms)?;
-                            for ch in chunks {
-                                process_plain_chunk(
-                                    &mut handoff.block_stream,
-                                    &mut decoder,
-                                    &ch.plain,
-                                    FragmentMeta {
-                                        seq: ch.seq,
-                                        observed_at_ms: ch.observed_at_ms,
-                                        frame: ch.frame,
-                                    },
-                                    tx,
-                                    &mut ordinal,
-                                )?;
-                            }
                         }
                     }
                     CaptureEvent::Error(e) => bail!("live TCP capture error: {e}"),
@@ -2226,6 +2287,56 @@ fn run_single_candidate_session(
         let _ = tx.send_blocking(CaptureServiceEvent::SessionEnded { reason });
     }
     live_res
+}
+
+/// Process a single live TCP packet, returning `Ok(true)` to continue the live loop or
+/// `Ok(false)` to terminate (`RST` immediately, or after processing any payload piggybacked
+/// on `FIN+PSH+ACK`).
+pub(crate) fn process_live_tcp_packet(
+    t: CapturedTcpPacket,
+    cipher: &mut OrderedCipher,
+    bs: &mut BlockStream,
+    decoder: &mut ProtoDecoderWorker,
+    tx: &async_channel::Sender<CaptureServiceEvent>,
+    ordinal: &mut u64,
+) -> Result<bool> {
+    if t.rst() {
+        return Ok(false);
+    }
+    let is_fin = t.fin();
+    if !t.payload.is_empty() {
+        let obs_ms = t.observed_at_ms;
+        let gap_now_ms = gap_clock_now_ms();
+        let (push_chunks, push_gaps) = cipher.push(
+            TcpPacket {
+                seq: t.seq_raw as u64,
+                data: t.payload,
+                observed_at_ms: obs_ms,
+                frame: t.frame,
+            },
+            gap_now_ms,
+        )?;
+        process_cipher_output(bs, decoder, push_chunks, push_gaps, obs_ms, tx, ordinal)?;
+        let chunks = cipher.drain(gap_now_ms)?;
+        for ch in chunks {
+            process_plain_chunk(
+                bs,
+                decoder,
+                &ch.plain,
+                FragmentMeta {
+                    seq: ch.seq,
+                    observed_at_ms: ch.observed_at_ms,
+                    frame: ch.frame,
+                },
+                tx,
+                ordinal,
+            )?;
+        }
+    }
+    if is_fin {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn process_cipher_output(

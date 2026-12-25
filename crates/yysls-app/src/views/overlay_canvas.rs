@@ -1680,22 +1680,40 @@ impl OverlayCanvasView {
                     .items_center()
                     .text_size(sp(10.5))
                     .text_color(hud.text_secondary)
-                    .child(div().w(col_rank_w).child("#"))
-                    .child(div().flex_1().child("侠客 / 武学"))
+                    .child(div().w(col_rank_w).flex_shrink_0().child("#"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child("侠客 / 武学"),
+                    )
                     .child(
                         div()
                             .w(col_total_w)
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_right()
                             .child(if tab == DpsTab::Damage { "总伤害" } else { "真气输出" }),
                     )
                     .child(
                         div()
                             .w(col_rate_w)
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_right()
                             .child(if tab == DpsTab::Damage { "秒伤" } else { "真气 DPS" }),
                     )
                     .when(tab == DpsTab::Damage, |el| {
-                        el.child(div().w(col_rdps_w).text_right().child("rDPS"))
+                        el.child(
+                            div()
+                                .w(col_rdps_w)
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_right()
+                                .child("rDPS"),
+                        )
                     }),
             )
             // Rows
@@ -1834,6 +1852,8 @@ impl OverlayCanvasView {
                                     .child(
                                         div()
                                             .w(sp(22.0))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .font_family(MONO_FONT)
                                             .text_size(sp(11.5))
                                             .when(is_self_row, |d| {
@@ -1853,12 +1873,15 @@ impl OverlayCanvasView {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .gap(sp(5.5))
                                             .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .child(
                                                 div()
+                                                    .whitespace_nowrap()
                                                     .font_weight(if is_self_row {
                                                         gpui::FontWeight::SEMIBOLD
                                                     } else {
@@ -1874,6 +1897,8 @@ impl OverlayCanvasView {
                                             .when(is_self_row, |el| {
                                                 el.child(
                                                     div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
                                                         .px(sp(4.0))
                                                         .rounded(sp(2.5))
                                                         .bg(rgba(0xE8C4_7C38))
@@ -1887,6 +1912,7 @@ impl OverlayCanvasView {
                                             })
                                             .child(
                                                 div()
+                                                    .whitespace_nowrap()
                                                     .text_size(sp(10.5))
                                                     .text_color(hud.text_secondary)
                                                     .child(row.school_name.clone()),
@@ -1895,6 +1921,8 @@ impl OverlayCanvasView {
                                     .child(
                                         div()
                                             .w(col_total_w)
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .font_family(MONO_FONT)
                                             .text_size(sp(12.0))
                                             .text_right()
@@ -1911,6 +1939,8 @@ impl OverlayCanvasView {
                                     .child(
                                         div()
                                             .w(col_rate_w)
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .font_family(MONO_FONT)
                                             .text_size(sp(12.0))
                                             .text_right()
@@ -1933,6 +1963,8 @@ impl OverlayCanvasView {
                                         el.child(
                                             div()
                                                 .w(col_rdps_w)
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
                                                 .font_family(MONO_FONT)
                                                 .text_size(sp(12.5))
                                                 .text_right()
@@ -3780,12 +3812,16 @@ fn render_buff_card(card: &ActiveBuffCard, hud: HudTheme, scale: f32) -> gpui::D
                 .gap(sp(6.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(sp(5.0))
                         .overflow_hidden()
+                        .whitespace_nowrap()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .w(sp(3.5))
                                 .h(sp(16.0))
                                 .rounded(sp(2.0))
@@ -3793,6 +3829,8 @@ fn render_buff_card(card: &ActiveBuffCard, hud: HudTheme, scale: f32) -> gpui::D
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(sp(4.5))
                                 .py(sp(0.5))
                                 .rounded(sp(3.0))
@@ -3806,6 +3844,7 @@ fn render_buff_card(card: &ActiveBuffCard, hud: HudTheme, scale: f32) -> gpui::D
                         )
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .text_size(sp(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(hud.text_primary)
@@ -3814,6 +3853,9 @@ fn render_buff_card(card: &ActiveBuffCard, hud: HudTheme, scale: f32) -> gpui::D
                         .when(!card.detail.is_empty(), |row| {
                             row.child(
                                 div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(sp(10.5))
                                     .text_color(detail_fg)
                                     .child(card.detail.clone()),
@@ -3822,6 +3864,8 @@ fn render_buff_card(card: &ActiveBuffCard, hud: HudTheme, scale: f32) -> gpui::D
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .font_family(MONO_FONT)
                         .text_size(sp(13.5))
                         .font_weight(gpui::FontWeight::BOLD)

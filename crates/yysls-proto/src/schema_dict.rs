@@ -189,12 +189,24 @@ impl SchemaDictionary {
                     bail!("unknown (gameData={gd}, client={cli}) schema profile pair");
                 }
             }
-            (_, Some(cli)) => cfg
+            (Some(gd), None) => {
+                if let Some(gd_map) = cfg.by_game_data_sha256.get(gd) {
+                    let unique: std::collections::BTreeSet<&String> = gd_map.values().collect();
+                    if unique.len() == 1 {
+                        (*unique.iter().next().unwrap()).clone()
+                    } else {
+                        bail!("ambiguous gameData={gd} schema profile without client sha256");
+                    }
+                } else {
+                    bail!("unknown gameData={gd} schema profile");
+                }
+            }
+            (None, Some(cli)) => cfg
                 .by_client_sha256
                 .get(cli)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("unknown client schema profile {cli}"))?,
-            _ => cfg.legacy_replay_profile_id.clone(),
+            (None, None) => cfg.legacy_replay_profile_id.clone(),
         };
 
         let meta = cfg

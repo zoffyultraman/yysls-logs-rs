@@ -4,6 +4,7 @@
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use yysls_proto::msgpack_rpc::ActorStatisticRow;
 use yysls_types::ActorId;
 
@@ -32,6 +33,7 @@ pub struct LiveEncounter {
     pub saw_clean_start: bool,
     pub saw_damage_growth: bool,
     pub clock: Option<EncounterClock>,
+    estimated_clock_end_ms: Cell<Option<i64>>,
 }
 
 impl LiveEncounter {
@@ -62,6 +64,16 @@ impl LiveEncounter {
             let mut e = self.last_observed_ms;
             if is_live_healthy && !self.finalized && now_ms >= e && now_ms - e <= 3500 {
                 e = now_ms;
+            }
+            if !self.finalized {
+                let high = match self.estimated_clock_end_ms.get() {
+                    Some(prev) => e.max(prev),
+                    None => e,
+                };
+                self.estimated_clock_end_ms.set(Some(high));
+                e = high;
+            } else if let Some(prev) = self.estimated_clock_end_ms.get() {
+                e = e.max(prev);
             }
             e
         };
@@ -106,6 +118,7 @@ pub fn is_stale_carryover(
 
     let match_tol = if prev_positive_count == 1 { 1e-2 } else { 1.0 };
     let mut exact_matches = 0usize;
+    let mut matched_prev_subset_total = 0.0_f64;
     for a in live {
         if !a.damage.is_finite() {
             return false;
@@ -123,11 +136,15 @@ pub fn is_stale_carryover(
         if a.damage > prev_dmg + 1.0 {
             return false;
         }
+        matched_prev_subset_total += prev_dmg;
         if (a.damage - prev_dmg).abs() <= match_tol {
             exact_matches += 1;
         }
     }
     exact_matches > 0
+        && matched_prev_subset_total.is_finite()
+        && matched_prev_subset_total > 0.0
+        && live_total >= matched_prev_subset_total * 0.99
 }
 
 fn actors_grew(
@@ -319,6 +336,7 @@ impl CombatModel {
                 saw_clean_start,
                 saw_damage_growth: false,
                 clock: None,
+                estimated_clock_end_ms: Cell::new(None),
             });
         }
 
@@ -394,6 +412,12 @@ impl CombatModel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExtensionBuffInstance {
+    stacks: Option<u32>,
+    observed_ms: i64,
+}
+
 /// Boss Qi exhaustion countdown tracker (`10000ms` base + `200ms/stack` for buff `200172` max 20 / `200173` max 10).
 #[derive(Debug, Clone, Default)]
 pub struct BossQiTracker {
@@ -401,7 +425,7 @@ pub struct BossQiTracker {
     pub weak: bool,
     pub weak_started_ms: Option<i64>,
     pub extension_stacks: u32,
-    extension_instances: FxHashMap<String, u32>,
+    extension_instances: FxHashMap<String, ExtensionBuffInstance>,
 }
 
 impl BossQiTracker {
@@ -416,10 +440,17 @@ impl BossQiTracker {
     }
 
     fn sync_extension_stacks(&mut self) {
-        self.extension_stacks = if self.extension_instances.len() == 1 {
-            *self.extension_instances.values().next().unwrap()
-        } else {
-            0
+        let Some(start) = self.weak.then_some(self.weak_started_ms).flatten() else {
+            self.extension_stacks = 0;
+            return;
+        };
+        let mut active = self
+            .extension_instances
+            .values()
+            .filter(|inst| inst.observed_ms >= start);
+        self.extension_stacks = match (active.next(), active.next()) {
+            (Some(inst), None) => inst.stacks.unwrap_or(0),
+            _ => 0,
         };
     }
 
@@ -435,8 +466,11 @@ impl BossQiTracker {
                 if !self.weak {
                     self.weak = true;
                     self.weak_started_ms = Some(now_ms);
-                    self.extension_stacks = 0;
-                    self.extension_instances.clear();
+                    // Retain extension buffs that arrived in the exact same packet (`observed_ms == now_ms`)
+                    // while discarding any stale pre-weak observations (`observed_ms < now_ms`).
+                    self.extension_instances
+                        .retain(|_, inst| inst.observed_ms == now_ms);
+                    self.sync_extension_stacks();
                 }
             }
             Some(false) | None => {
@@ -459,14 +493,30 @@ impl BossQiTracker {
         if !self.weak {
             return;
         }
+        let observed_ms = self.weak_started_ms.unwrap_or(i64::MIN);
+        self.observe_extension_buff_instance_at(instance_key, buff_no, stacks, observed_ms);
+    }
+
+    pub fn observe_extension_buff_instance_at(
+        &mut self,
+        instance_key: &str,
+        buff_no: u32,
+        stacks: u32,
+        observed_ms: i64,
+    ) {
         let max_stacks = match buff_no {
             200172 => 20,
             200173 => 10,
             _ => return,
         };
-        let clamped = stacks.min(max_stacks);
-        self.extension_instances
-            .insert(instance_key.to_string(), clamped);
+        let valid_stacks = (stacks > 0 && stacks <= max_stacks).then_some(stacks);
+        self.extension_instances.insert(
+            instance_key.to_string(),
+            ExtensionBuffInstance {
+                stacks: valid_stacks,
+                observed_ms,
+            },
+        );
         self.sync_extension_stacks();
     }
 
@@ -481,14 +531,23 @@ impl BossQiTracker {
     }
 
     pub fn remaining_weak_secs(&self, now_ms: i64) -> Option<(f64, f64)> {
-        if !self.weak || self.extension_instances.len() > 1 {
+        if !self.weak {
             return None;
         }
         let start = self.weak_started_ms?;
         if now_ms < start {
             return None;
         }
-        let extra_ms = self.extension_stacks as i64 * Self::EXTENSION_MS_PER_STACK;
+        let mut active = self
+            .extension_instances
+            .values()
+            .filter(|inst| inst.observed_ms >= start && inst.observed_ms <= now_ms);
+        let stacks = match (active.next(), active.next()) {
+            (None, _) => 0,
+            (Some(inst), None) => inst.stacks?,
+            (Some(_), Some(_)) => return None,
+        };
+        let extra_ms = stacks as i64 * Self::EXTENSION_MS_PER_STACK;
         let rem_ms = start
             .saturating_add(Self::BASE_WEAK_MS)
             .saturating_add(extra_ms)

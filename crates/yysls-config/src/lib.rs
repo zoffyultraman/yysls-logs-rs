@@ -437,6 +437,20 @@ impl MonitorBuffCatalog {
             }
         }
 
+        // Mirror upstream `buff-groups.cjs:15-16` (`buffs[id]?.name || raw.names[id]`):
+        // union `config/overlay-buffs.json` (best-effort if absent) so overlay-only buffs
+        // such as Blood Sacrifice `1870156` ("血祭") resolve by ID and fold by display name.
+        if let Ok(overlay_buffs) = OverlayBuffsConfig::load(resources_dir) {
+            for (id_str, spec) in overlay_buffs.buffs {
+                if let Ok(id) = id_str.parse::<u32>() {
+                    let trimmed = spec.name.trim();
+                    if !trimmed.is_empty() {
+                        by_id.insert(id, trimmed.to_string());
+                    }
+                }
+            }
+        }
+
         Ok(Self::from_by_id(by_id))
     }
 
@@ -548,9 +562,17 @@ fn fallback_school_color_rgb(school_id: u32) -> Option<u32> {
     }
 }
 
-/// Verified missing weapon skills & exclusive placeholder-mapped skills observed in
-/// 2026-12-25 raid captures (only applied when not already mapped in `overlay-schools.json`).
+/// Verified dangling `10003` skills, missing weapon skills & exclusive placeholder-mapped skills
+/// observed in 2026-12-25 raid captures (only applied when not already mapped in
+/// `overlay-schools.json`).
 const VERIFIED_SKILL_REMEDIATIONS: &[(i64, i64)] = &[
+    // Dangling school ID 10003 (prologue 无名剑法; channels also list sword placeholders 10103/10107,
+    // never 10101 积矩九剑)
+    (20201006, 10102),   // 无名剑法
+    (20201201, 10102),   // 无名剑法
+    (20201202, 10102),   // 无名剑法
+    (20201203, 10102),   // 无名剑法
+    (6100000117, 10102), // 无名剑法
     // Missing weapon skills
     (20101101, 10201),  // 九曲惊神枪 (alongside 20101105/06/07 -> 10201)
     (20201108, 10102),  // 无名剑法 (alongside 20201107/10/13 -> 10102)
@@ -582,6 +604,9 @@ fn collect_ambiguous_display_ids(
     for (&cp_id, mapping) in &display.calcpoints {
         if mapping.kungfu_ids.len() > 1 {
             calcpoints.insert(cp_id);
+            if cp_id >= 100 {
+                skills.insert(cp_id / 100);
+            }
         }
     }
 }
@@ -590,12 +615,19 @@ fn unique_school_for_kungfu_ids<'a>(
     kungfu_ids: &[i64],
     kf_to_base: &FxHashMap<i64, i64>,
     by_key: &'a FxHashMap<i64, SchoolPresentation>,
+    placeholder_keys: &FxHashSet<i64>,
 ) -> Option<&'a SchoolPresentation> {
     let mut matched: Option<&'a SchoolPresentation> = None;
     for &kf_id in kungfu_ids {
+        if placeholder_keys.contains(&kf_id) {
+            return None;
+        }
         let Some(&base_id) = kf_to_base.get(&kf_id) else {
             continue;
         };
+        if placeholder_keys.contains(&base_id) {
+            return None;
+        }
         let Some(pres) = by_key.get(&base_id) else {
             continue;
         };
@@ -622,6 +654,8 @@ pub struct OverlaySchoolsCatalog {
     by_key: FxHashMap<i64, SchoolPresentation>,
     by_skill: FxHashMap<i64, SchoolPresentation>,
     by_calcpoint: FxHashMap<i64, SchoolPresentation>,
+    non_healer_channel_skills: FxHashSet<i64>,
+    non_healer_channel_calcpoints: FxHashSet<i64>,
     display_20261225: Option<RdpsDisplayOverlay>,
 }
 
@@ -637,6 +671,39 @@ impl OverlaySchoolsCatalog {
                 | 10301010..=10301042
                 | 20602010..=20602032
         )
+    }
+
+    fn has_non_healer_kungfu(kungfu_ids: &[i64], kf_to_base: &FxHashMap<i64, i64>) -> bool {
+        kungfu_ids.iter().any(|&kf_id| {
+            let resolved = kf_to_base.get(&kf_id).copied().unwrap_or(kf_id);
+            !Self::is_healer_school_id(resolved)
+        })
+    }
+
+    fn is_excluded_heal_skill_id(id: i64) -> bool {
+        matches!(
+            id,
+            10305999
+                | 20301008..=20301021
+                | 20301089..=20301098
+                | 20301103
+                | 20301105
+                | 20302109
+                | 20302120
+                | 20305104
+                | 20305106
+                | 20602089..=20602098
+        )
+    }
+
+    fn is_non_healer_skill(&self, skill_id: i64) -> bool {
+        Self::is_excluded_heal_skill_id(skill_id)
+            || self.non_healer_channel_skills.contains(&skill_id)
+    }
+
+    fn is_non_healer_calcpoint(&self, cp_id: i64) -> bool {
+        self.non_healer_channel_calcpoints.contains(&cp_id)
+            || (cp_id > 0 && self.is_non_healer_skill(cp_id / 100))
     }
 
     /// Returns `true` when `key` identifies a healer school (`明川药典` `10301`/`20304` or
@@ -666,8 +733,13 @@ impl OverlaySchoolsCatalog {
         let total_entries = parsed.schools.len();
         let mut unique: BTreeMap<u32, SchoolPresentation> = BTreeMap::new();
         let mut by_key: FxHashMap<i64, SchoolPresentation> = FxHashMap::default();
+        let mut placeholder_keys: FxHashSet<i64> = FxHashSet::default();
         for (k, entry) in parsed.schools {
             if entry.placeholder {
+                placeholder_keys.insert(i64::from(entry.id));
+                if let Ok(key_num) = k.parse::<i64>() {
+                    placeholder_keys.insert(key_num);
+                }
                 continue;
             }
             let resolved_color = entry
@@ -696,7 +768,8 @@ impl OverlaySchoolsCatalog {
         }
 
         // Collect ambiguous shared skills/calcpoints from 20261225 display overlay (e.g. shared 横刀
-        // skills like 20801010) so runtime remediation never forces them into a single school.
+        // skills like 20801010 and calcpoint prefix 20801001) so runtime remediation never forces
+        // them into a single school.
         let mut ambiguous_skills: FxHashSet<i64> = FxHashSet::default();
         let mut ambiguous_calcpoints: FxHashSet<i64> = FxHashSet::default();
         if let Some(d) = display_20261225.as_ref() {
@@ -706,9 +779,11 @@ impl OverlaySchoolsCatalog {
         }
 
         // Runtime remediation from `config/kungfu-attribute-channels.json` (best-effort if absent):
-        // resolves dangling school IDs (e.g. 20201006 -> 10003 => 10102 无名剑法), exclusive
-        // placeholder-mapped skills, and unambiguous calcpoints (e.g. 2038001 -> 10101 积矩九剑).
+        // resolves unambiguous non-placeholder skills/calcpoints (e.g. 2038001 -> 10101 积矩九剑)
+        // and records any skill/calcpoint carrying non-healer `kungfuIds` for `lookup_heal_school`.
         let mut by_calcpoint = FxHashMap::default();
+        let mut non_healer_channel_skills = FxHashSet::default();
+        let mut non_healer_channel_calcpoints = FxHashSet::default();
         let channels_path = resources_dir.join("config/kungfu-attribute-channels.json");
         if let Ok(channels_raw) = std::fs::read_to_string(&channels_path) {
             if let Ok(channels) = serde_json::from_str::<KungfuChannelsFile>(&channels_raw) {
@@ -722,12 +797,18 @@ impl OverlaySchoolsCatalog {
                     let Ok(sk_id) = sk_str.parse::<i64>() else {
                         continue;
                     };
+                    if Self::has_non_healer_kungfu(&entry.kungfu_ids, &kf_to_base) {
+                        non_healer_channel_skills.insert(sk_id);
+                    }
                     if by_skill.contains_key(&sk_id) || ambiguous_skills.contains(&sk_id) {
                         continue;
                     }
-                    if let Some(pres) =
-                        unique_school_for_kungfu_ids(&entry.kungfu_ids, &kf_to_base, &by_key)
-                    {
+                    if let Some(pres) = unique_school_for_kungfu_ids(
+                        &entry.kungfu_ids,
+                        &kf_to_base,
+                        &by_key,
+                        &placeholder_keys,
+                    ) {
                         by_skill.insert(sk_id, pres.clone());
                     }
                 }
@@ -735,12 +816,18 @@ impl OverlaySchoolsCatalog {
                     let Ok(cp_id) = cp_str.parse::<i64>() else {
                         continue;
                     };
+                    if Self::has_non_healer_kungfu(&entry.kungfu_ids, &kf_to_base) {
+                        non_healer_channel_calcpoints.insert(cp_id);
+                    }
                     if ambiguous_calcpoints.contains(&cp_id) {
                         continue;
                     }
-                    if let Some(pres) =
-                        unique_school_for_kungfu_ids(&entry.kungfu_ids, &kf_to_base, &by_key)
-                    {
+                    if let Some(pres) = unique_school_for_kungfu_ids(
+                        &entry.kungfu_ids,
+                        &kf_to_base,
+                        &by_key,
+                        &placeholder_keys,
+                    ) {
                         by_calcpoint.insert(cp_id, pres.clone());
                     }
                 }
@@ -761,6 +848,8 @@ impl OverlaySchoolsCatalog {
             by_key,
             by_skill,
             by_calcpoint,
+            non_healer_channel_skills,
+            non_healer_channel_calcpoints,
             display_20261225,
         })
     }
@@ -823,29 +912,34 @@ impl OverlaySchoolsCatalog {
     }
 
     /// Resolve a healer school (`明川药典` `10301`/`20304` or `千香引魂蛊` `20602`) from a skill
-    /// or calcpoint ID. Non-healer skills always return `None`.
+    /// or calcpoint ID. Non-healer and shared multi-school fan/umbrella skills always return `None`.
     pub fn lookup_heal_school(
         &self,
         raw_skill_id: Option<i64>,
         raw_calcpoint_id: Option<i64>,
     ) -> Option<SchoolPresentation> {
+        if raw_skill_id.is_some_and(|sk| self.is_non_healer_skill(sk))
+            || raw_calcpoint_id.is_some_and(|cp| self.is_non_healer_calcpoint(cp))
+        {
+            return None;
+        }
         if let Some(pres) = self.lookup_skill(raw_skill_id, raw_calcpoint_id) {
             return Self::is_healer_school_id(pres.id as i64).then(|| pres.clone());
         }
         // Verified healer-only prefix fallback for unmapped heal sub-skills (strictly excludes
-        // shared fan/umbrella attacks such as 20301001..007, 20301106, and 20602006..008).
+        // shared fan/umbrella combat/finisher slots such as 20301001..021, 20301089..099,
+        // 20301103..106, and 20602089..099).
         let candidates = [
             raw_skill_id,
             raw_calcpoint_id.filter(|&cp| cp > 0).map(|cp| cp / 100),
         ];
         for cand in candidates.into_iter().flatten() {
             let school_key = match cand {
-                20301050..=20301099
-                | 20301100..=20301105
-                | 20301107..=20301199
-                | 20301200..=20301299
+                20301050..=20301088
+                | 20301100..=20301102
+                | 20301107..=20301299
                 | 20304000..=20304999 => Some(10301),
-                20602050..=20602299 => Some(20602),
+                20602050..=20602088 | 20602100..=20602299 => Some(20602),
                 _ => None,
             };
             if let Some(key) = school_key {
@@ -1371,6 +1465,137 @@ mod tests {
         assert_eq!(schools.lookup_heal_school(Some(20301106), None), None);
         assert_eq!(schools.lookup_heal_school(Some(20201006), None), None);
         assert_eq!(schools.lookup_heal_school(Some(20601005), None), None);
+    }
+
+    #[test]
+    fn monitor_buff_catalog_includes_overlay_buffs_xueji_1870156() {
+        let dir = resolve_resources_dir().expect("resources dir");
+        let base = MonitorBuffCatalog::load(&dir).expect("load base catalog");
+        let hd =
+            MonitorBuffCatalog::load_with_20261225_overlay(&dir).expect("load 20261225 catalog");
+
+        for cat in [&base, &hd] {
+            assert_eq!(cat.name_of(1870156), Some("血祭"));
+            let id_hits = cat.search("1870156", 10);
+            assert!(
+                id_hits
+                    .iter()
+                    .any(|e| e.display_name == "血祭" && e.ids.contains(&1870156)),
+                "expected 1870156 search to match folded 血祭 group"
+            );
+            let xueji = cat
+                .search("血祭", 10)
+                .into_iter()
+                .find(|e| e.display_name == "血祭")
+                .expect("folded 血祭 group");
+            assert!(xueji.ids.contains(&1870156));
+            assert!(xueji.ids.contains(&1002093));
+        }
+    }
+
+    #[test]
+    fn overlay_schools_placeholder_and_ambiguous_skills_return_none() {
+        let dir = resolve_resources_dir().expect("resources dir");
+        let legacy = OverlaySchoolsCatalog::load(&dir).expect("load legacy overlay-schools");
+        let schools = OverlaySchoolsCatalog::load_with_20261225_overlay(&dir)
+            .expect("load overlay-schools with 20261225 overlay");
+        let hd_sha = Some(RDPS_20261225_MANIFEST_SHA256);
+
+        let shared_placeholder_skills = [
+            20500999, 20700101, 20700102, 20800999, 20900999, 21000999, 20801001, 20801002,
+            20801003, 20801004, 20801005, 20801006, 20801007, 20801008, 20801009,
+        ];
+        for sk in shared_placeholder_skills {
+            assert_eq!(
+                legacy.lookup_skill(Some(sk), None),
+                None,
+                "legacy lookup_skill({sk}) must not force placeholder skill into one school"
+            );
+            assert_eq!(
+                schools.lookup_skill(Some(sk), None),
+                None,
+                "lookup_skill({sk}) must not force placeholder skill into one school"
+            );
+            assert_eq!(
+                schools.lookup_skill_for_game_data(hd_sha, Some(sk), None, None),
+                None,
+                "20261225 lookup_skill_for_game_data({sk}) must remain None without current_kungfu"
+            );
+        }
+
+        // Ambiguous calcpoints 2080100111/2080100112 ([20801, 20802]) disambiguate via current_kungfu
+        assert_eq!(
+            schools.lookup_skill_for_game_data(hd_sha, Some(20801001), Some(2080100111), None),
+            None
+        );
+        let cangjiang = schools
+            .lookup_skill_for_game_data(hd_sha, Some(20801001), Some(2080100111), Some(20802))
+            .expect("20801001/2080100111 with current_kungfu 20802 should resolve to 苍江忽渺");
+        assert_eq!(cangjiang.id, 20802);
+        assert_eq!(cangjiang.name, "苍江忽渺");
+
+        let zhanxue = schools
+            .lookup_skill_for_game_data(hd_sha, Some(20801001), Some(2080100112), Some(20801))
+            .expect("20801001/2080100112 with current_kungfu 20801 should resolve to 斩雪刀法");
+        assert_eq!(zhanxue.id, 20801);
+        assert_eq!(zhanxue.name, "斩雪刀法");
+    }
+
+    #[test]
+    fn lookup_heal_school_excludes_shared_fan_umbrella_skills() {
+        let dir = resolve_resources_dir().expect("resources dir");
+        let schools = OverlaySchoolsCatalog::load_with_20261225_overlay(&dir)
+            .expect("load overlay-schools with 20261225 overlay");
+
+        let shared_non_healer_ids = [
+            10305999, 20301008, 20301009, 20301010, 20301011, 20301013, 20301014, 20301017,
+            20301019, 20301020, 20301021, 20301089, 20301090, 20301096, 20301098, 20301099,
+            20301103, 20301104, 20301105, 20301106, 20302109, 20302120, 20305104, 20305106,
+            20602089, 20602095, 20602098, 20602099,
+        ];
+        for sk in shared_non_healer_ids {
+            assert_eq!(
+                schools.lookup_heal_school(Some(sk), None),
+                None,
+                "shared fan/umbrella skill {sk} must return None from lookup_heal_school"
+            );
+            assert_eq!(
+                schools.lookup_heal_school(None, Some(sk * 100 + 1)),
+                None,
+                "calcpoint under shared fan/umbrella skill {sk} must return None from lookup_heal_school"
+            );
+        }
+
+        // True 明川药典 (10301 / 20304) and 千香引魂蛊 (20602) heal skills still resolve cleanly
+        for sk in [
+            20301051, 20301055, 20301088, 20301101, 20301102, 20301107, 20301120, 20301123,
+            20301124, 20301126, 20301129, 20301252,
+        ] {
+            let heal = schools
+                .lookup_heal_school(Some(sk), None)
+                .unwrap_or_else(|| panic!("true heal skill {sk} should resolve to 明川药典"));
+            assert_eq!(heal.id, 10301);
+            assert_eq!(heal.name, "明川药典");
+        }
+        for sk in [20304001, 20304055, 20304126] {
+            let heal = schools
+                .lookup_heal_school(Some(sk), None)
+                .unwrap_or_else(|| panic!("true heal variant {sk} should resolve to 明川药典"));
+            assert_eq!(heal.id, 20304);
+            assert_eq!(heal.name, "明川药典");
+        }
+        let heal_20304_fallback = schools
+            .lookup_heal_school(Some(20304199), None)
+            .expect("unlisted 20304199 should fall back to 明川药典");
+        assert_eq!(heal_20304_fallback.id, 10301);
+
+        for sk in [20602050, 20602088, 20602101, 20602103, 20602133, 20602201, 20602250] {
+            let heal = schools
+                .lookup_heal_school(Some(sk), None)
+                .unwrap_or_else(|| panic!("true heal umbrella skill {sk} should resolve to 千香引魂蛊"));
+            assert_eq!(heal.id, 20602);
+            assert_eq!(heal.name, "千香引魂蛊");
+        }
     }
 
     #[test]

@@ -72,17 +72,15 @@ fn main() {
         return;
     }
 
-    init_logging();
-
     let is_uploader = std::env::args().any(|a| a == "--uploader" || a == "--generate-yylogs");
-    log_line(&format!(
-        "Version: v{CURRENT_VERSION} | Launch mode: uploader={is_uploader}"
-    ));
 
+    // Acquire the single-instance mutex BEFORE initializing/rotating the shared log file so a
+    // second collector launch never hijacks the running collector's open log handle on Windows.
     let _single_instance = if !is_uploader {
         match SingleInstanceGuard::try_acquire("Local\\YyslsLogsRustCollectorV1") {
             Some(g) => Some(g),
             None => {
+                init_logging(false);
                 log_line("Another collector instance is already running; exiting.");
                 return;
             }
@@ -90,6 +88,12 @@ fn main() {
     } else {
         None
     };
+
+    // Only the sole collector instance may rotate yysls-logs.log; --uploader never rotates.
+    init_logging(!is_uploader);
+    log_line(&format!(
+        "Version: v{CURRENT_VERSION} | Launch mode: uploader={is_uploader}"
+    ));
 
     let resources_dir = resolve_resources_dir().ok();
     let digest_summary = match resources_dir.as_deref().map(verify_core_digests) {

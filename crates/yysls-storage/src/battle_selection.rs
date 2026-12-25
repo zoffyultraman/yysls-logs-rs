@@ -1225,6 +1225,7 @@ where
                     let keep_by_clear = kind.contains("clear")
                         || kind.contains("aoi")
                         || kind.contains("leave")
+                        || kind == "unknown_operation"
                         || (kind == "remove_candidate" && was_emitted);
 
                     if keep_by_window || keep_by_span || keep_by_clear {

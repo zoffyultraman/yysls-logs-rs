@@ -183,7 +183,7 @@ pub struct SimpleRdpsStream {
     resynced: Option<FxHashSet<ActorId>>,
     uncertain_targets: FxHashSet<ActorId>,
     just_removed: Option<(i64, Option<u64>, LiveBuff)>,
-    snapshot_priors: FxHashMap<(ActorId, String), (i64, LiveBuff)>,
+    snapshot_priors: FxHashMap<(ActorId, Option<String>, String), (i64, LiveBuff)>,
     current: Option<CurrentEncounter>,
     pending: Vec<RecordedHit>,
     last_time_ms: i64,
@@ -319,11 +319,19 @@ impl SimpleRdpsStream {
         reason: Option<&str>,
     ) {
         self.last_time_ms = self.last_time_ms.max(obs_ms);
-        self.just_removed = None;
+        if reason != Some("bag_snapshot")
+            || self
+                .just_removed
+                .as_ref()
+                .is_some_and(|(rem_t, _, _)| *rem_t != obs_ms)
+        {
+            self.just_removed = None;
+        }
         self.snapshot_priors.retain(|_, (st_ms, _)| *st_ms == obs_ms);
+        let is_target_bag = bag.is_none() || bag == Some("ac_buffs");
         if reason == Some("bag_snapshot") {
             if let Some(actor) = target {
-                if bag == Some("ac_buffs") || bag.is_none() {
+                if is_target_bag {
                     self.uncertain_targets.remove(&actor);
                     if let Some(rs_set) = self.resynced.as_mut() {
                         rs_set.insert(actor);
@@ -331,17 +339,26 @@ impl SimpleRdpsStream {
                 }
             }
         } else if let Some(actor) = target {
-            self.snapshot_priors.retain(|(a, _), (_, b)| {
-                !(*a == actor && (bag.is_none() || b.bag.as_deref() == bag))
+            self.snapshot_priors.retain(|(a, b_bag, _), _| {
+                !(*a == actor && (bag.is_none() || b_bag.as_deref() == bag))
             });
-            self.uncertain_targets.insert(actor);
-            if let Some(rs_set) = self.resynced.as_mut() {
-                rs_set.remove(&actor);
+            if is_target_bag {
+                self.uncertain_targets.insert(actor);
+                if let Some(rs_set) = self.resynced.as_mut() {
+                    rs_set.remove(&actor);
+                }
             }
         } else {
-            self.snapshot_priors.clear();
-            self.resynced = Some(FxHashSet::default());
-            self.uncertain_targets.clear();
+            if let Some(bag_name) = bag {
+                self.snapshot_priors
+                    .retain(|(_, b_bag, _), _| b_bag.as_deref() != Some(bag_name));
+            } else {
+                self.snapshot_priors.clear();
+            }
+            if is_target_bag {
+                self.resynced = Some(FxHashSet::default());
+                self.uncertain_targets.clear();
+            }
         }
         let keys: Vec<(ActorId, String)> = self
             .buffs
@@ -362,7 +379,8 @@ impl SimpleRdpsStream {
                         .or_insert(0) += 1;
                 }
                 if reason == Some("bag_snapshot") {
-                    self.snapshot_priors.insert(k, (obs_ms, b));
+                    let prior_key = (k.0, b.bag.clone(), k.1);
+                    self.snapshot_priors.insert(prior_key, (obs_ms, b));
                 }
             }
         }
@@ -508,6 +526,7 @@ impl SimpleRdpsStream {
 
         let is_clear = e.kind.contains("clear") || e.kind.contains("aoi") || e.kind.contains("leave");
         let is_unknown_op = e.kind == "unknown_operation";
+        let is_target_bag = e.bag.is_none() || e.bag.as_deref() == Some("ac_buffs");
 
         if is_clear {
             if e.bag.is_none() {
@@ -532,15 +551,32 @@ impl SimpleRdpsStream {
         if is_clear || is_unknown_op {
             self.just_removed = None;
             if let Some(actor) = e.target_actor_hash {
-                self.snapshot_priors.retain(|(a, _), _| *a != actor);
-                self.uncertain_targets.insert(actor);
-                if let Some(resynced) = self.resynced.as_mut() {
-                    resynced.remove(&actor);
+                if is_unknown_op || e.bag.is_none() {
+                    self.snapshot_priors.retain(|(a, _, _), _| *a != actor);
+                } else {
+                    self.snapshot_priors.retain(|(a, b_bag, _), _| {
+                        !(*a == actor && b_bag.as_deref() == e.bag.as_deref())
+                    });
+                }
+                if is_unknown_op || is_target_bag {
+                    self.uncertain_targets.insert(actor);
+                    if let Some(resynced) = self.resynced.as_mut() {
+                        resynced.remove(&actor);
+                    }
                 }
             } else {
-                self.snapshot_priors.clear();
-                self.resynced = Some(FxHashSet::default());
-                self.uncertain_targets.clear();
+                if is_unknown_op {
+                    self.snapshot_priors.clear();
+                } else if let Some(bag_name) = e.bag.as_deref() {
+                    self.snapshot_priors
+                        .retain(|(_, b_bag, _), _| b_bag.as_deref() != Some(bag_name));
+                } else {
+                    self.snapshot_priors.clear();
+                }
+                if is_unknown_op || is_target_bag {
+                    self.resynced = Some(FxHashSet::default());
+                    self.uncertain_targets.clear();
+                }
             }
         }
 
@@ -572,7 +608,7 @@ impl SimpleRdpsStream {
         }
 
         if let Some(actor) = e.target_actor_hash {
-            if e.initial || e.kind == "snapshot" {
+            if (e.initial || e.kind == "snapshot") && is_target_bag {
                 self.uncertain_targets.remove(&actor);
                 if let Some(resynced) = self.resynced.as_mut() {
                     resynced.insert(actor);
@@ -583,9 +619,6 @@ impl SimpleRdpsStream {
         let Some(actor) = e.target_actor_hash else {
             return;
         };
-        if e.kind != "snapshot" {
-            self.snapshot_priors.retain(|(a, _), _| *a != actor);
-        }
         let Some(inst) = &e.buff_instance_hash else {
             if is_clear {
                 let keys: Vec<_> = self
@@ -605,10 +638,38 @@ impl SimpleRdpsStream {
         let key = (actor, inst.clone());
         if e.kind == "remove_candidate" || is_clear {
             let prev = self.buffs.remove(&key);
-            if rs.is_20261225 && e.kind == "remove_candidate" {
-                if let Some(ref p) = prev {
-                    if Some(p.effect.buff_no) == rs.huanming_regular_id {
-                        self.just_removed = Some((t_ms, ordinal, p.clone()));
+            if e.kind == "remove_candidate" {
+                let stashed_prev = if let Some(bag_name) = e.bag.as_deref() {
+                    self.snapshot_priors
+                        .remove(&(actor, Some(bag_name.to_string()), inst.clone()))
+                } else {
+                    let matching: Vec<(ActorId, Option<String>, String)> = self
+                        .snapshot_priors
+                        .keys()
+                        .filter(|(a, _, i)| *a == actor && i == inst)
+                        .cloned()
+                        .collect();
+                    let mut found = None;
+                    for mk in matching {
+                        if let Some(entry) = self.snapshot_priors.remove(&mk) {
+                            if found.is_none() {
+                                found = Some(entry);
+                            }
+                        }
+                    }
+                    found
+                };
+                if rs.is_20261225 {
+                    if let Some(ref p) = prev {
+                        if Some(p.effect.buff_no) == rs.huanming_regular_id {
+                            self.just_removed = Some((t_ms, ordinal, p.clone()));
+                        }
+                    } else if let Some((st_ms, st_buff)) = stashed_prev {
+                        if st_ms == t_ms
+                            && Some(st_buff.effect.buff_no) == rs.huanming_regular_id
+                        {
+                            self.just_removed = Some((t_ms, ordinal, st_buff));
+                        }
                     }
                 }
             }
@@ -639,6 +700,11 @@ impl SimpleRdpsStream {
         if !rs.is_buff_relevant(buff_no) {
             return;
         }
+        if e.kind != "snapshot" && e.kind != "apply_candidate" {
+            self.snapshot_priors.retain(|(a, b_bag, _), _| {
+                !(*a == actor && (e.bag.is_none() || b_bag.as_deref() == e.bag.as_deref()))
+            });
+        }
 
         let (prior, restored_from_snapshot): (Option<LiveBuff>, bool) =
             if let Some(existing) = self.buffs.get(&key) {
@@ -648,12 +714,22 @@ impl SimpleRdpsStream {
                     Some(existing.clone())
                 };
                 (p, false)
-            } else if e.kind == "snapshot" {
-                let p = self
-                    .snapshot_priors
-                    .remove(&key)
-                    .filter(|(st_ms, b)| *st_ms == t_ms && b.expires_ms > t_ms)
-                    .map(|(_, b)| b);
+            } else if e.kind == "snapshot" || e.kind == "apply_candidate" {
+                let p = if let Some(bag_name) = e.bag.as_deref() {
+                    self.snapshot_priors
+                        .remove(&(actor, Some(bag_name.to_string()), inst.clone()))
+                        .filter(|(st_ms, b)| *st_ms == t_ms && b.expires_ms > t_ms)
+                        .map(|(_, b)| b)
+                } else {
+                    let matching_key = self
+                        .snapshot_priors
+                        .iter()
+                        .find(|((a, _, i), (st_ms, b))| {
+                            *a == actor && i == inst && *st_ms == t_ms && b.expires_ms > t_ms
+                        })
+                        .map(|(k, _)| k.clone());
+                    matching_key.and_then(|mk| self.snapshot_priors.remove(&mk).map(|(_, b)| b))
+                };
                 let restored = p.is_some();
                 (p, restored)
             } else {
@@ -791,6 +867,26 @@ impl SimpleRdpsStream {
                                     && is_base(&rem_buff)
                                 {
                                     linked.push(rem_buff);
+                                }
+                            }
+                        }
+                        if before.is_none() && linked.is_empty() {
+                            let mut prior_base_keys: Vec<(ActorId, Option<String>, String)> = self
+                                .snapshot_priors
+                                .iter()
+                                .filter(|((a, b_bag, _), (st_ms, b))| {
+                                    *a == actor
+                                        && *st_ms == t_ms
+                                        && (e.bag.is_none() || b_bag.as_deref() == e.bag.as_deref())
+                                        && b.expires_ms > t_ms
+                                        && is_base(b)
+                                })
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            prior_base_keys.sort();
+                            for pk in prior_base_keys {
+                                if let Some((_, b)) = self.snapshot_priors.remove(&pk) {
+                                    linked.push(b);
                                 }
                             }
                         }
@@ -1198,6 +1294,13 @@ impl SimpleRdpsStream {
 
     pub fn has_active_encounter(&self) -> bool {
         self.current.as_ref().is_some_and(|c| c.end_ms.is_none())
+    }
+
+    /// Clear any active/prior encounter ledger (e.g. on a 0-damage pull reset) while
+    /// preserving live buffs, attributes, and encounter identity context.
+    pub fn clear_active_encounter(&mut self) {
+        self.current = None;
+        self.pending.clear();
     }
 
     pub fn reanchor_active_encounter(
