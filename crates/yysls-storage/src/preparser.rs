@@ -262,6 +262,11 @@ impl ActivityTracker {
     }
 }
 
+fn json_as_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
 fn hit_type_label(flags: Option<i64>) -> &'static str {
     let Some(f) = flags else { return "unknown" };
     match f.div_euclid(16_777_216) {
@@ -775,11 +780,11 @@ fn json_to_damage_event(r: &Value) -> Option<DamageHitEvent> {
             .and_then(ActorId::from_hex_16)?,
         amount: r.get("amount").and_then(|v| v.as_f64())?,
         hurt: r.get("hurt").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        raw_skill_id: r.get("rawSkillId").and_then(|v| v.as_i64()),
-        raw_calcpoint_id: r.get("rawCalcpointId").and_then(|v| v.as_i64()),
+        raw_skill_id: r.get("rawSkillId").and_then(json_as_i64),
+        raw_calcpoint_id: r.get("rawCalcpointId").and_then(json_as_i64),
         strength: r.get("strength").and_then(|v| v.as_f64()),
         absorbed_heal: r.get("absorbedHeal").and_then(|v| v.as_f64()),
-        damage_flags: r.get("damageFlags").and_then(|v| v.as_i64()).unwrap_or(0),
+        damage_flags: r.get("damageFlags").and_then(json_as_i64).unwrap_or(0),
         behit_param: r
             .get("behitParam")
             .and_then(|v| v.as_str())
@@ -2158,13 +2163,13 @@ where
                     return Ok(true);
                 }
             }
-            let flags = r.get("damageFlags").and_then(|v| v.as_i64());
+            let flags = r.get("damageFlags").and_then(json_as_i64);
             let mut hit = json!({
                 "t": t,
                 "s": r.get("sourceActorHash").cloned().unwrap_or(Value::Null),
                 "d": r.get("targetActorHash").cloned().unwrap_or(Value::Null),
-                "a": r.get("rawSkillId").and_then(|v| v.as_i64()).unwrap_or(0),
-                "cp": r.get("rawCalcpointId").and_then(|v| v.as_i64()),
+                "a": r.get("rawSkillId").and_then(json_as_i64).unwrap_or(0),
+                "cp": r.get("rawCalcpointId").and_then(json_as_i64),
                 "amt": r.get("amount").cloned().unwrap_or(Value::Null),
                 "hurt": r.get("hurt").cloned().unwrap_or(Value::Null),
                 "ht": hit_type_label(flags),
@@ -2173,7 +2178,7 @@ where
                 "ord": r.get("transportRecordOrdinal").cloned().unwrap_or(Value::Null),
             });
             if current_hd {
-                if let Some(ck) = r.get("currentKungfu").and_then(|v| v.as_i64()) {
+                if let Some(ck) = r.get("currentKungfu").and_then(json_as_i64) {
                     if let Some(obj) = hit.as_object_mut() {
                         obj.insert("currentKungfu".to_string(), json!(ck));
                     }
@@ -2213,7 +2218,7 @@ where
                     "t": t,
                     "s": r.get("sourceActorHash").cloned().unwrap_or(Value::Null),
                     "d": r.get("targetActorHash").cloned().unwrap_or(Value::Null),
-                    "a": r.get("rawSkillId").and_then(|v| v.as_i64()).unwrap_or(0),
+                    "a": r.get("rawSkillId").and_then(json_as_i64).unwrap_or(0),
                     "amt": r.get("amount").cloned().unwrap_or(Value::Null),
                 });
                 spill.push(fights[fi].id, "heals", &heal)?;
@@ -2236,6 +2241,7 @@ where
             let buff_no = r.get("buffNo").and_then(|v| v.as_u64()).map(|n| n as u32);
             if buff_no.is_some_and(|b| timeline_rs.rules_by_id.contains_key(&b))
                 || kind == "remove_candidate"
+                || kind == "unknown_operation"
                 || kind.contains("clear")
                 || kind.contains("aoi")
                 || kind.contains("leave")

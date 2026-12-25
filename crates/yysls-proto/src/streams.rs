@@ -1728,19 +1728,28 @@ impl ProtoDecoderWorker {
 
         let mut start_ts_changed = false;
         let mut core_changed = false;
+        let mut tracked_field_touched = false;
         for ch in children {
             if let (Some(field), Some(val)) = (ch.leaf_field.as_deref(), ch.value) {
                 match field {
                     "No" => {
+                        tracked_field_touched = true;
                         let v = val.as_i64().and_then(|x| u32::try_from(x).ok());
                         if v != before.buff_no {
                             core_changed = true;
                         }
                         next.buff_no = v;
                     }
-                    "level" => next.level = val.as_i64(),
-                    "charge_level" => next.charge_level = val.as_i64(),
+                    "level" => {
+                        tracked_field_touched = true;
+                        next.level = val.as_i64();
+                    }
+                    "charge_level" => {
+                        tracked_field_touched = true;
+                        next.charge_level = val.as_i64();
+                    }
                     "duration" => {
+                        tracked_field_touched = true;
                         let v = val.as_f64();
                         if v != before.duration {
                             core_changed = true;
@@ -1748,6 +1757,7 @@ impl ProtoDecoderWorker {
                         next.duration = v;
                     }
                     "start_ts" => {
+                        tracked_field_touched = true;
                         start_ts_changed = true;
                         let v = val.as_f64();
                         if v != before.raw_start_ts {
@@ -1756,6 +1766,7 @@ impl ProtoDecoderWorker {
                         next.raw_start_ts = v;
                     }
                     "fromid" => {
+                        tracked_field_touched = true;
                         let v = match val {
                             PropScalar::Bytes(b) if !b.is_empty() => Some(hash_actor_id(&b)),
                             _ => None,
@@ -1768,6 +1779,13 @@ impl ProtoDecoderWorker {
                     _ => {}
                 }
             }
+        }
+        // Orphan/untracked sub-field patches (e.g. `ex`, `runtimes`, nested `path_len >= 5`,
+        // or value-less sub-field deletes emitted right before `oper = 4` removal) do not
+        // modify any tracked buff field; skip emitting a redundant `field_patch` and avoid
+        // inserting an empty ghost state for unseen instances.
+        if op.is_none() && !tracked_field_touched {
+            return;
         }
         if core_changed {
             next.resource_change_remaining = None;

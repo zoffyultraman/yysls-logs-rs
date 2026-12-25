@@ -680,7 +680,10 @@ impl ProfileResolver {
         match self.fetch_and_verify_remote(image_sha256) {
             Ok(Some(verified)) => {
                 self.last_miss = None;
-                yysls_storage::session_store::atomic_write_json(&cache_file, &verified.envelope)?;
+                let _ = yysls_storage::session_store::atomic_write_json(
+                    &cache_file,
+                    &verified.envelope,
+                );
                 Ok(RemoteResolveOutcome::Verified {
                     profile: verified,
                     from_cache: false,
@@ -1156,6 +1159,87 @@ mod tests {
             }
             other => panic!("expected Verified(from_cache=true), got {other:?}"),
         }
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_detailed_succeeds_when_cache_dir_is_unwritable() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let tmp = unique_temp_dir("unwritable_cache");
+        // Occupy `cache_dir` with a regular file so `atomic_write_json` fails with an I/O error.
+        let blocked_cache_dir = tmp.join("cache-dir-blocked-by-file");
+        fs::write(&blocked_cache_dir, b"not a directory").unwrap();
+
+        let (signing, pem) = make_test_keypair(55);
+        let sha = "f".repeat(64);
+        let (env, _, dict) = make_signed_envelope(
+            &signing,
+            &res_dir,
+            &sha,
+            "cn-remote-unwritable-10612",
+            10612,
+            None,
+        );
+        let env_json = serde_json::to_vec(&env).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut req = Vec::with_capacity(512);
+            let mut chunk = [0u8; 512];
+            while req.len() < 8192 {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&chunk[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                env_json.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&env_json).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 64];
+            while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+        });
+
+        let channel = DecoderChannelConfig {
+            schema_version: 1,
+            base_url: format!("http://127.0.0.1:{}/", addr.port()),
+            public_key: pem,
+        };
+        let mut resolver = ProfileResolver::with_channel(blocked_cache_dir.clone(), res_dir, channel);
+
+        let out = resolver
+            .resolve_detailed(&sha)
+            .expect("cache write failure must not discard verified remote profile");
+        match out {
+            RemoteResolveOutcome::Verified {
+                profile,
+                from_cache,
+            } => {
+                assert!(!from_cache);
+                assert_eq!(profile.schema.count, 10612);
+                assert_eq!(profile.dictionary_bytes, dict);
+            }
+            other => panic!("expected Verified(from_cache=false), got {other:?}"),
+        }
+        assert!(
+            !blocked_cache_dir.join(format!("{sha}.json")).exists(),
+            "cache file should not exist when cache_dir is blocked by a file"
+        );
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(&tmp);

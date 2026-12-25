@@ -229,14 +229,29 @@ impl CombatModel {
         actors: &[ActorStatisticRow],
         clock: Option<EncounterClock>,
     ) {
+        let total_damage: f64 = actors.iter().map(|a| a.damage).sum();
+        if !total_damage.is_finite() || actors.iter().any(|a| !a.damage.is_finite()) {
+            return;
+        }
+
         if self.session.as_deref() != Some(session_id) {
             self.archive();
             self.session = Some(session_id.to_string());
             self.last_zero = None;
         }
 
-        let total_damage: f64 = actors.iter().map(|a| a.damage).sum();
         if let Some(c) = &self.current {
+            let ended = c.finalized
+                || c.ended_at_ms.is_some()
+                || c.clock.as_ref().is_some_and(|prev| prev.end_ms.is_some());
+            let stale_carryover = ended && is_stale_carryover(&c.actors, actors);
+            let supplies_missing_tc_same_npc = c.npc_no == npc_no
+                && time_cost_seconds.is_finite()
+                && time_cost_seconds > 0.0
+                && c.authoritative_seconds.is_none();
+            if stale_carryover && !supplies_missing_tc_same_npc {
+                return;
+            }
             let regressed = actors.iter().any(|a| {
                 c.actors
                     .get(&a.id_hash)
@@ -245,13 +260,10 @@ impl CombatModel {
             });
             let cleared_to_zero =
                 total_damage <= 0.0 && c.actors.values().any(|a| a.damage > 0.0);
-            let ended = c.finalized
-                || c.ended_at_ms.is_some()
-                || c.clock.as_ref().is_some_and(|prev| prev.end_ms.is_some());
             let fresh_clock_for_ended = ended
                 && c.npc_no == npc_no
                 && total_damage > 0.0
-                && !is_stale_carryover(&c.actors, actors)
+                && !stale_carryover
                 && clock.as_ref().is_some_and(|clk| {
                     clk.end_ms.is_none()
                         && clock_matches(clk, session_id, npc_no, observed_ms)
@@ -260,7 +272,9 @@ impl CombatModel {
                                 .as_ref()
                                 .is_some_and(|prev| clk.start_ms != prev.start_ms))
                 });
-            if c.npc_no != npc_no || regressed || cleared_to_zero || fresh_clock_for_ended {
+            if !stale_carryover
+                && (c.npc_no != npc_no || regressed || cleared_to_zero || fresh_clock_for_ended)
+            {
                 self.archive();
             }
         }

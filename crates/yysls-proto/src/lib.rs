@@ -2077,4 +2077,289 @@ mod tests {
         let out_avatar = worker.decode_body(&encode_rpc(12, &create_avatar)).unwrap();
         assert!(out_avatar.dynamic_npc_spawns.is_empty());
     }
+
+    #[test]
+    fn streams_buff_removal_suppresses_untracked_field_patch_while_keeping_tracked_and_resource_patches()
+    {
+        use crate::msgpack_rpc::hash_actor_id;
+        use crate::streams::{MonitorControlEvent, ProtoDecoderWorker};
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, ReflectMessage, Value};
+        use rustc_hash::FxHashMap;
+
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&dir).unwrap();
+        let dict = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+
+        let set_f = |m: &mut DynamicMessage, name: &str, v: Value| {
+            let f = m
+                .descriptor()
+                .fields()
+                .find(|fd| fd.name() == name)
+                .unwrap();
+            m.set_field(&f, v);
+        };
+        let sub_desc = |parent: &prost_reflect::MessageDescriptor, field: &str| {
+            let f = parent.fields().find(|fd| fd.name() == field).unwrap();
+            match f.kind() {
+                Kind::Message(d) => d,
+                _ => panic!("expected message field {field}"),
+            }
+        };
+
+        let aoi_prop_desc = schema.method_descriptor(10).unwrap().clone();
+        let prop_item_desc = sub_desc(&aoi_prop_desc, "props");
+        let prop_value_desc = sub_desc(&prop_item_desc, "name");
+        let prop_dict_desc = sub_desc(&prop_item_desc, "dict");
+        let create_desc = schema.method_descriptor(12).unwrap().clone();
+
+        let pv_sindex = |name: &str| {
+            let idx = dict.index_of(name).unwrap();
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "sindex", Value::U32(idx));
+            Value::Message(m)
+        };
+        let pv_bytes = |b: &[u8]| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "svalue", Value::Bytes(b.to_vec().into()));
+            Value::Message(m)
+        };
+        let pv_i64 = |v: i64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "ivalue", Value::I64(v));
+            Value::Message(m)
+        };
+        let pv_f64 = |v: f64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "dvalue", Value::F64(v));
+            Value::Message(m)
+        };
+        let encode_rpc = |mi: u16, msg: &DynamicMessage| {
+            let mut body = mi.to_le_bytes().to_vec();
+            body.extend_from_slice(&msg.encode_to_vec());
+            body
+        };
+
+        let mut rules = FxHashMap::default();
+        rules.insert(1870156u32, -2i64);
+        let mut worker = ProtoDecoderWorker::new(schema, dict.clone(), rules);
+
+        let mut create_boss = DynamicMessage::new(create_desc);
+        set_f(&mut create_boss, "name", Value::Bytes(b"Npc".to_vec().into()));
+        set_f(
+            &mut create_boss,
+            "id",
+            Value::Bytes(b"boss_opt_a".to_vec().into()),
+        );
+        set_f(&mut create_boss, "guid", Value::U64(95));
+        worker.decode_body(&encode_rpc(12, &create_boss)).unwrap();
+
+        let boss = hash_actor_id(b"boss_opt_a");
+        let healer = hash_actor_id(b"healer_opt_a");
+        let inst_a_key = hash_actor_id(b"inst_opt_a").to_hex_16();
+        let inst_unseen_key = hash_actor_id(b"inst_unseen").to_hex_16();
+
+        // 1. Apply buff 1870156 on boss_opt_a
+        let mut no_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut no_item, "name", pv_sindex("No"));
+        set_f(&mut no_item, "value", pv_i64(1870156));
+        let mut dur_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut dur_item, "name", pv_sindex("duration"));
+        set_f(&mut dur_item, "value", pv_f64(150.0));
+        let mut st_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut st_item, "name", pv_sindex("start_ts"));
+        set_f(&mut st_item, "value", pv_f64(5000.0));
+        let mut src_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut src_item, "name", pv_sindex("fromid"));
+        set_f(&mut src_item, "value", pv_bytes(b"healer_opt_a"));
+        let mut d1 = DynamicMessage::new(prop_dict_desc);
+        set_f(
+            &mut d1,
+            "item",
+            Value::List(vec![
+                Value::Message(no_item),
+                Value::Message(dur_item),
+                Value::Message(st_item),
+                Value::Message(src_item),
+            ]),
+        );
+        let mut apply_inst = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut apply_inst, "oper", Value::U32(11));
+        set_f(
+            &mut apply_inst,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut apply_inst, "name", pv_bytes(b"inst_opt_a"));
+        set_f(&mut apply_inst, "dict", Value::Message(d1));
+        let mut p_apply = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_apply, "guid", Value::U64(95));
+        set_f(
+            &mut p_apply,
+            "props",
+            Value::List(vec![Value::Message(apply_inst)]),
+        );
+        let out_apply = worker.decode_body(&encode_rpc(10, &p_apply)).unwrap();
+        assert_eq!(out_apply.buff_events.len(), 1);
+        assert_eq!(out_apply.buff_events[0].kind, "apply_candidate");
+
+        // 2. Legitimate active-buff direct field_patch on `duration` still emits normally
+        let mut dur_patch = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut dur_patch, "oper", Value::U32(7));
+        set_f(
+            &mut dur_patch,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("ac_buffs"),
+                pv_bytes(b"inst_opt_a"),
+                pv_sindex("duration"),
+            ]),
+        );
+        set_f(&mut dur_patch, "value", pv_f64(180.0));
+        let mut p_dur = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_dur, "guid", Value::U64(95));
+        set_f(
+            &mut p_dur,
+            "props",
+            Value::List(vec![Value::Message(dur_patch)]),
+        );
+        let out_dur = worker.decode_body(&encode_rpc(10, &p_dur)).unwrap();
+        assert_eq!(out_dur.buff_events.len(), 1);
+        assert_eq!(out_dur.buff_events[0].kind, "field_patch");
+        assert_eq!(out_dur.buff_events[0].duration_seconds, Some(18.0));
+        assert_eq!(out_dur.buff_events[0].raw_start_timestamp, Some(5000.0));
+        assert_eq!(out_dur.buff_events[0].start_ts_changed, Some(false));
+
+        // 3. Legitimate `res_changed_record` field_patch on active buff still emits normally
+        let mut res_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut res_item, "oper", Value::U32(7));
+        set_f(
+            &mut res_item,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("res_changed_record"),
+                pv_i64(-2),
+            ]),
+        );
+        set_f(&mut res_item, "value", pv_f64(0.0));
+        let mut p_res = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_res, "guid", Value::U64(95));
+        set_f(
+            &mut p_res,
+            "props",
+            Value::List(vec![Value::Message(res_item)]),
+        );
+        let out_res = worker.decode_body(&encode_rpc(10, &p_res)).unwrap();
+        assert_eq!(out_res.buff_events.len(), 1);
+        assert_eq!(out_res.buff_events[0].kind, "field_patch");
+        assert_eq!(out_res.buff_events[0].buff_no, Some(1870156));
+        assert_eq!(out_res.buff_events[0].resource_change_success, Some(true));
+
+        // 4. Buff removal preceded by untracked sub-field items (`ex`, `runtimes`, nested path)
+        // must emit ONLY `remove_candidate` (zero duplicate `field_patch`).
+        let mut ex_del = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut ex_del, "oper", Value::U32(4));
+        set_f(
+            &mut ex_del,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("ac_buffs"),
+                pv_bytes(b"inst_opt_a"),
+                pv_sindex("ex"),
+            ]),
+        );
+        let mut rt_patch = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut rt_patch, "oper", Value::U32(7));
+        set_f(
+            &mut rt_patch,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("ac_buffs"),
+                pv_bytes(b"inst_opt_a"),
+                pv_sindex("runtimes"),
+            ]),
+        );
+        set_f(&mut rt_patch, "value", pv_i64(0));
+        let mut nested_del = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut nested_del, "oper", Value::U32(4));
+        set_f(
+            &mut nested_del,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("ac_buffs"),
+                pv_bytes(b"inst_opt_a"),
+                pv_sindex("ex"),
+                pv_bytes(b"sub_key"),
+            ]),
+        );
+        let mut rem_inst = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut rem_inst, "oper", Value::U32(4));
+        set_f(
+            &mut rem_inst,
+            "path",
+            Value::List(vec![pv_sindex("buffs_data"), pv_sindex("ac_buffs")]),
+        );
+        set_f(&mut rem_inst, "name", pv_bytes(b"inst_opt_a"));
+        let mut p_rem = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut p_rem, "guid", Value::U64(95));
+        set_f(
+            &mut p_rem,
+            "props",
+            Value::List(vec![
+                Value::Message(ex_del),
+                Value::Message(rt_patch),
+                Value::Message(nested_del),
+                Value::Message(rem_inst),
+            ]),
+        );
+        let out_rem = worker.decode_body(&encode_rpc(10, &p_rem)).unwrap();
+        assert_eq!(out_rem.buff_events.len(), 1);
+        assert_eq!(out_rem.buff_events[0].kind, "remove_candidate");
+        assert_eq!(out_rem.buff_events[0].buff_no, Some(1870156));
+        assert_eq!(out_rem.buff_events[0].duration_seconds, Some(18.0));
+        assert_eq!(out_rem.buff_events[0].source_actor_hash, Some(healer));
+        assert_eq!(
+            out_rem
+                .monitor_events
+                .iter()
+                .filter(|e| matches!(e, MonitorControlEvent::Buff(b) if b.kind == "field_patch"))
+                .count(),
+            0
+        );
+        assert!(!worker.has_buff_state(boss, "ac_buffs", &inst_a_key));
+
+        // 5. Untracked sub-field on an unseen instance emits nothing and inserts no ghost state.
+        let mut unseen_ex = DynamicMessage::new(prop_item_desc);
+        set_f(&mut unseen_ex, "oper", Value::U32(4));
+        set_f(
+            &mut unseen_ex,
+            "path",
+            Value::List(vec![
+                pv_sindex("buffs_data"),
+                pv_sindex("ac_buffs"),
+                pv_bytes(b"inst_unseen"),
+                pv_sindex("ex"),
+            ]),
+        );
+        let mut p_unseen = DynamicMessage::new(aoi_prop_desc);
+        set_f(&mut p_unseen, "guid", Value::U64(95));
+        set_f(
+            &mut p_unseen,
+            "props",
+            Value::List(vec![Value::Message(unseen_ex)]),
+        );
+        let out_unseen = worker.decode_body(&encode_rpc(10, &p_unseen)).unwrap();
+        assert!(out_unseen.buff_events.is_empty());
+        assert!(!worker.has_buff_state(boss, "ac_buffs", &inst_unseen_key));
+    }
 }

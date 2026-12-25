@@ -183,6 +183,7 @@ pub struct SimpleRdpsStream {
     resynced: Option<FxHashSet<ActorId>>,
     uncertain_targets: FxHashSet<ActorId>,
     just_removed: Option<(i64, Option<u64>, LiveBuff)>,
+    snapshot_priors: FxHashMap<(ActorId, String), (i64, LiveBuff)>,
     current: Option<CurrentEncounter>,
     pending: Vec<RecordedHit>,
     last_time_ms: i64,
@@ -216,6 +217,7 @@ impl SimpleRdpsStream {
             resynced: None,
             uncertain_targets: FxHashSet::default(),
             just_removed: None,
+            snapshot_priors: FxHashMap::default(),
             current: None,
             pending: Vec::new(),
             last_time_ms: 0,
@@ -244,6 +246,7 @@ impl SimpleRdpsStream {
 
     pub fn mark_gap(&mut self) {
         self.just_removed = None;
+        self.snapshot_priors.clear();
         let t = self.last_time_ms;
         for (_, idx) in self.open_history.drain() {
             if let Some(iv) = self.buff_history.get_mut(idx) {
@@ -317,16 +320,28 @@ impl SimpleRdpsStream {
     ) {
         self.last_time_ms = self.last_time_ms.max(obs_ms);
         self.just_removed = None;
-        if reason != Some("bag_snapshot") {
+        self.snapshot_priors.retain(|_, (st_ms, _)| *st_ms == obs_ms);
+        if reason == Some("bag_snapshot") {
             if let Some(actor) = target {
-                self.uncertain_targets.insert(actor);
-                if let Some(rs_set) = self.resynced.as_mut() {
-                    rs_set.remove(&actor);
+                if bag == Some("ac_buffs") || bag.is_none() {
+                    self.uncertain_targets.remove(&actor);
+                    if let Some(rs_set) = self.resynced.as_mut() {
+                        rs_set.insert(actor);
+                    }
                 }
-            } else {
-                self.resynced = Some(FxHashSet::default());
-                self.uncertain_targets.clear();
             }
+        } else if let Some(actor) = target {
+            self.snapshot_priors.retain(|(a, _), (_, b)| {
+                !(*a == actor && (bag.is_none() || b.bag.as_deref() == bag))
+            });
+            self.uncertain_targets.insert(actor);
+            if let Some(rs_set) = self.resynced.as_mut() {
+                rs_set.remove(&actor);
+            }
+        } else {
+            self.snapshot_priors.clear();
+            self.resynced = Some(FxHashSet::default());
+            self.uncertain_targets.clear();
         }
         let keys: Vec<(ActorId, String)> = self
             .buffs
@@ -345,6 +360,9 @@ impl SimpleRdpsStream {
                         .buff_revisions
                         .entry(b.effect.target_actor_hash)
                         .or_insert(0) += 1;
+                }
+                if reason == Some("bag_snapshot") {
+                    self.snapshot_priors.insert(k, (obs_ms, b));
                 }
             }
         }
@@ -484,6 +502,7 @@ impl SimpleRdpsStream {
 
     pub fn observe_buff_with_ordinal(&mut self, e: &BuffEvent, t_ms: i64, ordinal: Option<u64>) {
         self.last_time_ms = self.last_time_ms.max(t_ms);
+        self.snapshot_priors.retain(|_, (st_ms, _)| *st_ms >= t_ms);
         let domain = Arc::clone(&self.domain);
         let rs = domain.ruleset_for(&self.game_data_identity);
 
@@ -513,11 +532,13 @@ impl SimpleRdpsStream {
         if is_clear || is_unknown_op {
             self.just_removed = None;
             if let Some(actor) = e.target_actor_hash {
+                self.snapshot_priors.retain(|(a, _), _| *a != actor);
                 self.uncertain_targets.insert(actor);
                 if let Some(resynced) = self.resynced.as_mut() {
                     resynced.remove(&actor);
                 }
             } else {
+                self.snapshot_priors.clear();
                 self.resynced = Some(FxHashSet::default());
                 self.uncertain_targets.clear();
             }
@@ -562,6 +583,9 @@ impl SimpleRdpsStream {
         let Some(actor) = e.target_actor_hash else {
             return;
         };
+        if e.kind != "snapshot" {
+            self.snapshot_priors.retain(|(a, _), _| *a != actor);
+        }
         let Some(inst) = &e.buff_instance_hash else {
             if is_clear {
                 let keys: Vec<_> = self
@@ -616,11 +640,25 @@ impl SimpleRdpsStream {
             return;
         }
 
-        let prior: Option<LiveBuff> = if rs.is_20261225 {
-            self.buffs.get(&key).filter(|b| b.expires_ms > t_ms).cloned()
-        } else {
-            self.buffs.get(&key).cloned()
-        };
+        let (prior, restored_from_snapshot): (Option<LiveBuff>, bool) =
+            if let Some(existing) = self.buffs.get(&key) {
+                let p = if rs.is_20261225 {
+                    (existing.expires_ms > t_ms).then(|| existing.clone())
+                } else {
+                    Some(existing.clone())
+                };
+                (p, false)
+            } else if e.kind == "snapshot" {
+                let p = self
+                    .snapshot_priors
+                    .remove(&key)
+                    .filter(|(st_ms, b)| *st_ms == t_ms && b.expires_ms > t_ms)
+                    .map(|(_, b)| b);
+                let restored = p.is_some();
+                (p, restored)
+            } else {
+                (None, false)
+            };
 
         if rs.is_20261225
             && prior.is_none()
@@ -919,7 +957,7 @@ impl SimpleRdpsStream {
             }
         }
 
-        if changed {
+        if changed || restored_from_snapshot {
             *self.buff_revisions.entry(actor).or_insert(0) += 1;
             let idx = self.buff_history.len();
             self.buff_history.push(BuffInterval {
@@ -1005,6 +1043,7 @@ impl SimpleRdpsStream {
 
     pub fn observe_encounter(&mut self, ev: &EncounterEvent, observed_at: &str, t_ms: i64) {
         self.last_time_ms = self.last_time_ms.max(t_ms);
+        self.snapshot_priors.retain(|_, (st_ms, _)| *st_ms >= t_ms);
         match ev {
             EncounterEvent::TargetQiState {
                 target_actor_hash,
@@ -1068,8 +1107,10 @@ impl SimpleRdpsStream {
 
     fn apply_identity_context(&mut self, ctx: &EncounterIdentityContext, initial: bool, t_ms: i64) {
         if initial && self.space_hash != Some(ctx.space_hash) {
+            self.resynced = None;
             self.uncertain_targets.clear();
             self.just_removed = None;
+            self.snapshot_priors.clear();
             if let Some(c) = self.current.as_mut() {
                 if c.end_ms.is_none() {
                     c.end_ms = Some(t_ms);
@@ -1159,6 +1200,30 @@ impl SimpleRdpsStream {
         self.current.as_ref().is_some_and(|c| c.end_ms.is_none())
     }
 
+    pub fn reanchor_active_encounter(
+        &mut self,
+        start_iso: &str,
+        start_ms: i64,
+        space_hash: ActorId,
+    ) -> bool {
+        let Some(c) = self.current.as_mut() else {
+            return false;
+        };
+        if c.end_ms.is_some() {
+            return false;
+        }
+        self.last_time_ms = self.last_time_ms.max(start_ms);
+        c.start_observed_at = start_iso.to_string();
+        c.start_ms = start_ms;
+        if space_hash != ActorId(0) {
+            c.space_hash = space_hash;
+            if self.space_hash.is_none() || self.space_hash == Some(ActorId(0)) {
+                self.space_hash = Some(space_hash);
+            }
+        }
+        true
+    }
+
     /// True if an encounter already exists for `npc_no` (including one just closed by
     /// `BossBattleState(false)` so post-kill final settlement `StatisticRpc` packets merge into
     /// the real encounter instead of wiping accumulated rDPS with an empty fallback).
@@ -1210,6 +1275,7 @@ impl SimpleRdpsStream {
             return;
         }
         self.last_time_ms = self.last_time_ms.max(t_ms);
+        self.snapshot_priors.retain(|_, (st_ms, _)| *st_ms >= t_ms);
         let allow_mid_instance_target = self.npcs.is_empty();
         if hit.source_actor_hash == hit.target_actor_hash
             || (!allow_mid_instance_target && !self.npcs.contains(&hit.target_actor_hash))
@@ -1337,6 +1403,7 @@ impl SimpleRdpsStream {
         t_ms: i64,
         ordinal: Option<u64>,
     ) {
+        self.snapshot_priors.retain(|_, (st_ms, _)| *st_ms >= t_ms);
         let Some(c) = self.current.as_mut() else {
             return;
         };
@@ -1379,7 +1446,8 @@ impl SimpleRdpsStream {
         let jump = Arc::new(FrozenJumpSnapshot {
             game_data: self.game_data_identity.clone(),
             schema_preset: self.schema_preset,
-            target_state_known: self.resynced.is_none() && self.uncertain_targets.is_empty(),
+            uncertain_targets: self.uncertain_targets.clone(),
+            resynced: self.resynced.clone(),
             effects: Arc::new(live_effects),
             revisions: Arc::new(self.buff_revisions.clone()),
             attributes: Arc::new(self.attrs.clone()),

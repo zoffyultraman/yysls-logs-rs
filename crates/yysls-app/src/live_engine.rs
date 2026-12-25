@@ -22,7 +22,7 @@ use yysls_domain::policy::{
     DomainContext, EncounterDifficultyInfo, format_difficulty_label,
 };
 use yysls_domain::rdps_stream::{RdpsSnapshot, SimpleRdpsStream};
-use yysls_proto::msgpack_rpc::StatisticRpc;
+use yysls_proto::msgpack_rpc::{SettlementActor, StatisticRpc};
 use yysls_proto::schema_dict::SchemaSource;
 use yysls_proto::streams::{
     BuffEvent, DecodedRpcOutput, EncounterEvent, EncounterIdentityContext, MonitorControlEvent,
@@ -30,6 +30,7 @@ use yysls_proto::streams::{
 };
 use yysls_storage::session_store::{
     IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, portable_logs_dir,
+    prune_old_completed_sessions,
 };
 use yysls_types::ActorId;
 
@@ -196,7 +197,6 @@ struct CooldownEstimateState {
     expires_ms: i64,
     label: String,
     duration_secs: f64,
-    last_raw_start_ts: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -314,11 +314,14 @@ pub struct LiveOverlayEngine {
 
     // Per-fight school display (display-only!)
     actor_school_totals: FxHashMap<ActorId, FxHashMap<u32, (SchoolPresentation, f64, u64)>>,
+    actor_heal_school_totals: FxHashMap<ActorId, FxHashMap<String, (SchoolPresentation, f64, u64)>>,
     current_fight_has_xueji: bool,
     archived_fights: Vec<ArchivedFightSnapshot>,
 
     // Boss HP & Qi
     boss_qi: BossQiTracker,
+    last_persisted_qi: FxHashMap<ActorId, (i64, bool, f64)>,
+    actor_qi_peak: FxHashMap<ActorId, f64>,
     actor_hp: FxHashMap<ActorId, ActorHpState>,
     next_actor_spawn_seq: u64,
     dynamic_npcs: FxHashMap<ActorId, NpcIdentityRow>,
@@ -332,6 +335,7 @@ pub struct LiveOverlayEngine {
     monitor_selection: Vec<MonitorTargetItem>,
     live_buffs: FxHashMap<(ActorId, String), TrackedBuffInstance>,
     cooldown_estimates: FxHashMap<(ActorId, u32), CooldownEstimateState>,
+    seen_cooldown_triggers: FxHashMap<(ActorId, u32), (f64, i64)>,
     self_actor_candidates: Vec<ActorId>,
     pinned_self_actor: Option<ActorId>,
 }
@@ -385,9 +389,12 @@ impl LiveOverlayEngine {
             active_battle_ledger: None,
             last_finalized_battle: None,
             actor_school_totals: FxHashMap::default(),
+            actor_heal_school_totals: FxHashMap::default(),
             current_fight_has_xueji: false,
             archived_fights: Vec::new(),
             boss_qi: BossQiTracker::default(),
+            last_persisted_qi: FxHashMap::default(),
+            actor_qi_peak: FxHashMap::default(),
             actor_hp: FxHashMap::default(),
             next_actor_spawn_seq: 0,
             dynamic_npcs: FxHashMap::default(),
@@ -399,6 +406,7 @@ impl LiveOverlayEngine {
             monitor_selection,
             live_buffs: FxHashMap::default(),
             cooldown_estimates: FxHashMap::default(),
+            seen_cooldown_triggers: FxHashMap::default(),
             self_actor_candidates: Vec::new(),
             pinned_self_actor: None,
         })
@@ -453,10 +461,108 @@ impl LiveOverlayEngine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn has_active_countdowns(&self, now_ms: i64) -> bool {
         self.boss_qi.remaining_weak_secs(now_ms).is_some()
             || self.live_buffs.values().any(|b| b.expires_ms > now_ms)
             || self.cooldown_estimates.values().any(|e| e.expires_ms > now_ms)
+    }
+
+    fn is_local_only_session(&self) -> bool {
+        self.session_meta
+            .as_ref()
+            .is_some_and(|m| m.schema_source == SchemaSource::LocalRuntime)
+    }
+
+    fn is_user_monitored_buff(&self, buff_no: u32) -> bool {
+        let overlay_buffs = self.active_overlay_buffs();
+        let id_str = buff_no.to_string();
+        let overlay_slot = overlay_buffs.buffs.get(&id_str).map(|s| s.slot.as_str());
+        let catalog_name = self.buff_catalog.name_of(buff_no);
+        for item in &self.monitor_selection {
+            if let Some(slot) = item.key.strip_prefix("group:") {
+                if overlay_slot == Some(slot) {
+                    return true;
+                }
+            } else if let Some(name) = item.key.strip_prefix("name:") {
+                if catalog_name == Some(name) {
+                    return true;
+                }
+            } else if item.key == id_str {
+                return true;
+            }
+        }
+        for rule in &self.overlay_buffs.cooldown_estimates {
+            if rule.id == buff_no
+                || rule.parent_buff_ids.contains(&buff_no)
+                || rule.trigger_buff_ids.contains(&buff_no)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn should_persist_buff_event(&self, b: &BuffEvent) -> bool {
+        if !self.is_local_only_session() {
+            return true;
+        }
+        if b.kind == "remove_candidate"
+            || b.kind == "unknown_operation"
+            || b.kind.contains("clear")
+            || b.kind.contains("aoi")
+            || b.kind.contains("leave")
+        {
+            return true;
+        }
+        let Some(bno) = b.buff_no else {
+            return true;
+        };
+        let rs = self.domain.ruleset_for(self.rdps.game_data_identity());
+        rs.is_buff_relevant(bno)
+            || is_tracked_mechanic_buff(bno)
+            || matches!(bno, 200172 | 200173)
+            || self.is_user_monitored_buff(bno)
+    }
+
+    fn should_persist_target_qi(
+        &mut self,
+        actor: ActorId,
+        obs_ms: i64,
+        current_qi: Option<f64>,
+        weak: Option<bool>,
+        initial: bool,
+    ) -> bool {
+        let weak_bool = weak.unwrap_or(false);
+        let Some(qi_val) = current_qi.filter(|v| v.is_finite() && *v >= 0.0) else {
+            self.last_persisted_qi.remove(&actor);
+            self.actor_qi_peak.remove(&actor);
+            return true;
+        };
+        let peak_entry = self.actor_qi_peak.entry(actor).or_insert(0.0);
+        if qi_val > *peak_entry {
+            *peak_entry = qi_val;
+        }
+        let peak = *peak_entry;
+        let qi_pct = if peak > 0.0 {
+            (qi_val / peak).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let should_write = if initial {
+            true
+        } else if let Some(&(prev_ms, prev_weak, prev_pct)) = self.last_persisted_qi.get(&actor) {
+            prev_weak != weak_bool
+                || obs_ms.saturating_sub(prev_ms) >= 500
+                || (qi_pct - prev_pct).abs() >= 0.02
+        } else {
+            true
+        };
+        if should_write {
+            self.last_persisted_qi
+                .insert(actor, (obs_ms, weak_bool, qi_pct));
+        }
+        should_write
     }
 
     fn current_real_space(&self) -> Option<ActorId> {
@@ -613,7 +719,10 @@ impl LiveOverlayEngine {
                 self.boss_qi.clear_extension_buffs();
                 self.live_buffs.clear();
                 self.cooldown_estimates.clear();
+                self.seen_cooldown_triggers.clear();
                 self.actor_mechanic_flags.clear();
+                self.last_persisted_qi.clear();
+                self.actor_qi_peak.clear();
             }
             CaptureServiceEvent::Decoded {
                 ordinal,
@@ -670,12 +779,17 @@ impl LiveOverlayEngine {
         self.rdps.set_initial_schema_preset(Some(meta.schema_preset));
         self.live_buffs.clear();
         self.cooldown_estimates.clear();
+        self.seen_cooldown_triggers.clear();
+        self.actor_school_totals.clear();
+        self.actor_heal_school_totals.clear();
         self.actor_hp.clear();
         self.next_actor_spawn_seq = 0;
         self.dynamic_npcs.clear();
         self.actor_dmg_received.clear();
         self.actor_mechanic_flags.clear();
         self.boss_qi = BossQiTracker::default();
+        self.last_persisted_qi.clear();
+        self.actor_qi_peak.clear();
         self.current_context = None;
         self.battle_active = false;
         self.last_boss_battle_end = None;
@@ -735,6 +849,20 @@ impl LiveOverlayEngine {
                 }),
             );
             self.session_capture_dir = Some(capture_dir);
+            const SESSION_RETENTION_MAX_BYTES: u64 = 1_500_000_000;
+            const SESSION_RETENTION_KEEP_RECENT: usize = 5;
+            let (pruned_count, pruned_bytes) = prune_old_completed_sessions(
+                &logs_root,
+                SESSION_RETENTION_MAX_BYTES,
+                SESSION_RETENTION_KEEP_RECENT,
+                Some(session_dir.as_path()),
+            );
+            if pruned_count > 0 {
+                crate::logging::log_line(&format!(
+                    "Session retention pruned {pruned_count} old completed session(s), freed {:.1} MiB",
+                    pruned_bytes as f64 / (1024.0 * 1024.0),
+                ));
+            }
         }
         self.session_meta = Some(meta);
     }
@@ -806,6 +934,8 @@ impl LiveOverlayEngine {
                         self.dynamic_npcs.remove(&actor);
                         self.actor_mechanic_flags.remove(&actor);
                         self.actor_dmg_received.remove(&actor);
+                        self.last_persisted_qi.remove(&actor);
+                        self.actor_qi_peak.remove(&actor);
                     } else if let Some(st) = self.actor_hp.get_mut(&actor) {
                         st.clear_shield();
                     }
@@ -818,7 +948,8 @@ impl LiveOverlayEngine {
                 (attr.target_actor_hash, attr.attribute.as_deref(), attr.value)
             {
                 if attr.status == "decoded-observation" && val.is_finite() {
-                    let is_avatar = attr.target_class.as_deref() == Some("Avatar");
+                    let is_avatar =
+                        matches!(attr.target_class.as_deref(), Some("Avatar" | "MainPlayer"));
                     if attr_name == "HP" {
                         let st = self.actor_hp_entry_mut(actor);
                         st.hp = Some(val);
@@ -900,6 +1031,17 @@ impl LiveOverlayEngine {
                     {
                         self.boss_qi.clear_extension_buffs();
                     }
+                    // Mirror upstream `buff-monitor-feed.cjs:61` + `buff-cooldown-estimates.cjs:12`:
+                    // every `monitor_invalidate` clears cooldown estimates and dedup cache for the
+                    // target actor (or all actors when `None`), regardless of `bag`.
+                    if let Some(a) = target_actor {
+                        self.cooldown_estimates.retain(|(actor, _), _| *actor != a);
+                        self.seen_cooldown_triggers
+                            .retain(|(actor, _), _| *actor != a);
+                    } else {
+                        self.cooldown_estimates.clear();
+                        self.seen_cooldown_triggers.clear();
+                    }
                     match (target_actor, bag.as_deref()) {
                         (Some(a), Some(bag_name)) => {
                             self.live_buffs
@@ -913,7 +1055,6 @@ impl LiveOverlayEngine {
                         }
                         (Some(a), None) => {
                             self.live_buffs.retain(|(actor, _), _| *actor != a);
-                            self.cooldown_estimates.retain(|(actor, _), _| *actor != a);
                             self.actor_mechanic_flags.remove(&a);
                             if reason == "observed_aoi_leave"
                                 || reason.starts_with("observed_aoi_")
@@ -922,6 +1063,8 @@ impl LiveOverlayEngine {
                                 self.actor_hp.remove(&a);
                                 self.dynamic_npcs.remove(&a);
                                 self.actor_dmg_received.remove(&a);
+                                self.last_persisted_qi.remove(&a);
+                                self.actor_qi_peak.remove(&a);
                             }
                         }
                         (None, Some(bag_name)) => {
@@ -933,7 +1076,6 @@ impl LiveOverlayEngine {
                         }
                         (None, None) => {
                             self.live_buffs.clear();
-                            self.cooldown_estimates.clear();
                             self.actor_mechanic_flags.clear();
                         }
                     }
@@ -953,36 +1095,38 @@ impl LiveOverlayEngine {
                 self.observe_live_buff_state(b, obs_ms, Some(ordinal));
             }
             if let Some(ref dir) = cap_dir {
-                let changes = if b.start_ts_changed == Some(true) {
-                    json!({ "start_ts": b.raw_start_timestamp })
-                } else {
-                    json!({})
-                };
-                let _ = self.ledger.append_json(
-                    &dir.join("buff-events.jsonl"),
-                    &json!({
-                        "source": src_json,
-                        "observedAt": obs_iso,
-                        "transportRecordOrdinal": ordinal,
-                        "kind": b.kind,
-                        "bag": b.bag,
-                        "targetActorHash": b.target_actor_hash,
-                        "targetClass": b.target_class,
-                        "buffInstanceHash": b.buff_instance_hash,
-                        "buffNo": b.buff_no,
-                        "level": b.level,
-                        "charge_level": b.charge_level,
-                        "sourceActorHash": b.source_actor_hash,
-                        "duration": b.duration,
-                        "durationSeconds": b.duration_seconds,
-                        "rawStartTimestamp": b.raw_start_timestamp,
-                        "startTimestampSeconds": b.start_timestamp_seconds,
-                        "changes": changes,
-                        "initial": b.initial,
-                        "sourceChanged": b.source_changed,
-                        "resourceChangeSuccess": b.resource_change_success,
-                    }),
-                );
+                if self.should_persist_buff_event(b) {
+                    let changes = if b.start_ts_changed == Some(true) {
+                        json!({ "start_ts": b.raw_start_timestamp })
+                    } else {
+                        json!({})
+                    };
+                    let _ = self.ledger.append_json(
+                        &dir.join("buff-events.jsonl"),
+                        &json!({
+                            "source": src_json,
+                            "observedAt": obs_iso,
+                            "transportRecordOrdinal": ordinal,
+                            "kind": b.kind,
+                            "bag": b.bag,
+                            "targetActorHash": b.target_actor_hash,
+                            "targetClass": b.target_class,
+                            "buffInstanceHash": b.buff_instance_hash,
+                            "buffNo": b.buff_no,
+                            "level": b.level,
+                            "charge_level": b.charge_level,
+                            "sourceActorHash": b.source_actor_hash,
+                            "duration": b.duration,
+                            "durationSeconds": b.duration_seconds,
+                            "rawStartTimestamp": b.raw_start_timestamp,
+                            "startTimestampSeconds": b.start_timestamp_seconds,
+                            "changes": changes,
+                            "initial": b.initial,
+                            "sourceChanged": b.source_changed,
+                            "resourceChangeSuccess": b.resource_change_success,
+                        }),
+                    );
+                }
             }
         }
 
@@ -1004,6 +1148,8 @@ impl LiveOverlayEngine {
                         self.last_finalized_battle = None;
                         self.last_stat_npc_no = None;
                         self.boss_qi = BossQiTracker::default();
+                        self.last_persisted_qi.clear();
+                        self.actor_qi_peak.clear();
                         for st in self.actor_hp.values_mut() {
                             st.clear_shield();
                         }
@@ -1076,6 +1222,13 @@ impl LiveOverlayEngine {
                                         obs_iso,
                                         obs_ms,
                                     );
+                                    if self
+                                        .rdps
+                                        .reanchor_active_encounter(obs_iso, obs_ms, *space_hash)
+                                        && self.last_rdps_snapshot.is_some()
+                                    {
+                                        self.last_rdps_snapshot = Some(self.rdps.snapshot());
+                                    }
                                 } else {
                                     self.rdps.observe_encounter(ev, obs_iso, obs_ms);
                                     self.last_rdps_snapshot = None;
@@ -1112,8 +1265,11 @@ impl LiveOverlayEngine {
                                 self.last_boss_battle_end = None;
                                 self.last_finalized_battle = None;
                                 self.actor_school_totals.clear();
+                                self.actor_heal_school_totals.clear();
                                 self.actor_dmg_received.clear();
                                 self.boss_qi = BossQiTracker::default();
+                                self.last_persisted_qi.clear();
+                                self.actor_qi_peak.clear();
                                 for st in self.actor_hp.values_mut() {
                                     st.clear_shield();
                                 }
@@ -1148,6 +1304,8 @@ impl LiveOverlayEngine {
                                 let _ = self.ledger.flush();
                             }
                             if space_changed {
+                                self.last_persisted_qi.clear();
+                                self.actor_qi_peak.clear();
                                 self.actor_hp.retain(|actor, _| {
                                     context.npcs.iter().any(|npc| npc.actor_hash == *actor)
                                         || out
@@ -1188,6 +1346,8 @@ impl LiveOverlayEngine {
                             self.last_boss_battle_end = None;
                             self.last_stat_npc_no = None;
                             self.boss_qi = BossQiTracker::default();
+                            self.last_persisted_qi.clear();
+                            self.actor_qi_peak.clear();
                             for st in self.actor_hp.values_mut() {
                                 st.clear_shield();
                             }
@@ -1271,19 +1431,27 @@ impl LiveOverlayEngine {
                         self.boss_qi.observe_qi(*current_qi, *weak, obs_ms);
                     }
                     if let Some(ref dir) = cap_dir {
-                        let _ = self.ledger.append_json(
-                            &dir.join("encounter-events.jsonl"),
-                            &json!({
-                                "source": src_json,
-                                "observedAt": obs_iso,
-                                "transportRecordOrdinal": ordinal,
-                                "kind": "target-qi-state",
-                                "targetActorHash": target_actor_hash,
-                                "currentQi": current_qi,
-                                "weak": weak.unwrap_or(false),
-                                "initial": initial,
-                            }),
-                        );
+                        if self.should_persist_target_qi(
+                            *target_actor_hash,
+                            obs_ms,
+                            *current_qi,
+                            *weak,
+                            *initial,
+                        ) {
+                            let _ = self.ledger.append_json(
+                                &dir.join("encounter-events.jsonl"),
+                                &json!({
+                                    "source": src_json,
+                                    "observedAt": obs_iso,
+                                    "transportRecordOrdinal": ordinal,
+                                    "kind": "target-qi-state",
+                                    "targetActorHash": target_actor_hash,
+                                    "currentQi": current_qi,
+                                    "weak": weak.unwrap_or(false),
+                                    "initial": initial,
+                                }),
+                            );
+                        }
                     }
                 }
             }
@@ -1298,6 +1466,21 @@ impl LiveOverlayEngine {
                     .actor_dmg_received
                     .entry(hit.target_actor_hash)
                     .or_insert(0.0) += hit.amount;
+                if let Some(heal_school) = self
+                    .schools_catalog
+                    .lookup_heal_school(hit.raw_skill_id, hit.raw_calcpoint_id)
+                {
+                    let key = heal_school.id.to_string();
+                    let per_actor = self
+                        .actor_heal_school_totals
+                        .entry(hit.source_actor_hash)
+                        .or_default();
+                    let entry = per_actor
+                        .entry(key)
+                        .or_insert_with(|| (heal_school, 0.0, 0));
+                    entry.1 += hit.amount;
+                    entry.2 += 1;
+                }
             }
             if hit.source_actor_hash != hit.target_actor_hash {
                 if hit.amount.is_finite() && hit.amount > 0.0 {
@@ -1348,19 +1531,46 @@ impl LiveOverlayEngine {
 
         // 7. Auxiliary number tips (heals)
         for tip in &out.number_tips {
+            let parsed_raw_skill_id = tip
+                .raw_skill_id
+                .as_deref()
+                .and_then(|s| s.trim().parse::<i64>().ok());
+            if tip.amount.is_finite() && tip.amount > 0.0 {
+                if let Some(src) = tip.source_actor_hash {
+                    if let Some(heal_school) = self
+                        .schools_catalog
+                        .lookup_heal_school(parsed_raw_skill_id, None)
+                    {
+                        let key = heal_school.id.to_string();
+                        let per_actor = self.actor_heal_school_totals.entry(src).or_default();
+                        let entry = per_actor
+                            .entry(key)
+                            .or_insert_with(|| (heal_school, 0.0, 0));
+                        entry.1 += tip.amount;
+                        entry.2 += 1;
+                    }
+                }
+            }
             if let Some(ref dir) = cap_dir {
+                let raw_skill_id_json = match (parsed_raw_skill_id, tip.raw_skill_id.as_deref()) {
+                    (Some(id), _) => json!(id),
+                    (None, Some(s)) => json!(s),
+                    (None, None) => Value::Null,
+                };
                 let _ = self.ledger.append_json(
                     &dir.join("auxiliary-number-tips.jsonl"),
                     &json!({
                         "source": src_json,
                         "observedAt": obs_iso,
                         "transportRecordOrdinal": ordinal,
+                        "resource": "hp",
                         "kind": tip.kind,
                         "reason": tip.reason,
                         "syncId": tip.sync_id,
+                        "syncSubIndex": tip.sync_sub_index,
                         "sourceActorHash": tip.source_actor_hash,
                         "targetActorHash": tip.target_actor_hash,
-                        "rawSkillId": tip.raw_skill_id,
+                        "rawSkillId": raw_skill_id_json,
                         "amount": tip.amount,
                     }),
                 );
@@ -1429,6 +1639,7 @@ impl LiveOverlayEngine {
                         self.finalize_active_battle_ledger();
                         self.last_finalized_battle = None;
                         self.actor_school_totals.clear();
+                        self.actor_heal_school_totals.clear();
                         self.actor_dmg_received.clear();
                         self.boss_qi = BossQiTracker::default();
                         for st in self.actor_hp.values_mut() {
@@ -1507,9 +1718,14 @@ impl LiveOverlayEngine {
                             "timeCostSeconds": live.time_cost_seconds,
                             "actors": enriched_actors,
                         });
+                        let local_only = self.is_local_only_session();
                         let mut snap_val = serde_json::to_value(&snap).unwrap_or(Value::Null);
                         if let Some(obj) = snap_val.as_object_mut() {
                             obj.insert("source".to_string(), src_json.clone());
+                            if local_only {
+                                obj.insert("transfers".to_string(), json!([]));
+                                obj.insert("reasons".to_string(), json!([]));
+                            }
                         }
                         if let Some(ref mut bl) = self.active_battle_ledger {
                             if bl.npc_no == 0 {
@@ -1570,17 +1786,38 @@ impl LiveOverlayEngine {
                             .active_battle_ledger
                             .as_ref()
                             .or(self.last_finalized_battle.as_ref())
-                            .map(|b| (b.start_iso.clone(), b.npc_no));
+                            .map(|b| (b.start_iso.clone(), b.npc_no, b.space_hash));
+                        let serialized_actors: Vec<Value> = detail
+                            .actors
+                            .iter()
+                            .map(serialize_settlement_actor)
+                            .collect();
                         let _ = self.ledger.append_json(
                             &dir.join("settlement-details.jsonl"),
                             &json!({
+                                "schemaVersion": 1,
                                 "source": src_json,
                                 "observedAt": obs_iso,
                                 "transportRecordOrdinal": ordinal,
                                 "kind": "server-detailed-settlement",
+                                "statType": detail.stat_type,
                                 "timeCostSeconds": detail.time_cost_seconds,
-                                "actors": detail.actors,
-                                "encounterContext": anchor.map(|(s, n)| json!({ "startObservedAt": s, "npcNo": n })),
+                                "actors": serialized_actors,
+                                "resource": "HP-statistic-categories",
+                                "perHit": false,
+                                "limits": [
+                                    "End settlement has no per-hit timestamp or buff snapshot.",
+                                    "Numeric skill totals and hit-result breakdowns are alternative views, not additive.",
+                                    "Damage totals may include self/friendly damage; target hostility must be established separately.",
+                                    "absorb_dmg retains server naming; not treated as qi output.",
+                                    "Boss identity is contextual unless explicitly present in the payload.",
+                                ],
+                                "encounterContext": anchor.map(|(s, n, sp)| json!({
+                                    "association": "unverified-receive-order-context",
+                                    "startObservedAt": s,
+                                    "npcNo": n,
+                                    "spaceHash": sp,
+                                })),
                             }),
                         );
                     }
@@ -1671,20 +1908,25 @@ impl LiveOverlayEngine {
 
         // Check cooldown estimate triggers (e.g., 四时无常调息 10208233 -> 30s)
         if matches!(bag.as_str(), "ac_buffs" | "oc_buffs") {
+            let is_trigger_event = b.kind == "apply_candidate"
+                || (b.kind == "update" && b.start_ts_changed == Some(true));
             for rule in &self.overlay_buffs.cooldown_estimates {
                 if rule.trigger_buff_ids.contains(&buff_no)
                     && !b.initial
-                    && matches!(b.kind.as_str(), "apply_candidate" | "update")
+                    && is_trigger_event
                     && b.duration_seconds.is_some_and(|d| d.is_finite() && d > 0.0)
                     && b.source_actor_hash.is_none_or(|s| s == target)
                 {
                     if let Some(raw_st) = b.raw_start_timestamp.filter(|v| v.is_finite()) {
                         let ck = (target, rule.id);
-                        let dup = self.cooldown_estimates.get(&ck).is_some_and(|prev| {
-                            (prev.last_raw_start_ts - raw_st).abs() < 1e-6
-                                || obs_ms <= prev.started_ms
-                        });
+                        let dup = self
+                            .seen_cooldown_triggers
+                            .get(&ck)
+                            .is_some_and(|&(prev_raw_st, prev_started_ms)| {
+                                (prev_raw_st - raw_st).abs() < 1e-6 || obs_ms <= prev_started_ms
+                            });
                         if !dup {
+                            self.seen_cooldown_triggers.insert(ck, (raw_st, obs_ms));
                             let expires_ms = obs_ms
                                 .saturating_add((rule.cooldown_seconds * 1000.0).round() as i64);
                             self.cooldown_estimates.insert(
@@ -1696,7 +1938,6 @@ impl LiveOverlayEngine {
                                     expires_ms,
                                     label: rule.label.clone(),
                                     duration_secs: rule.cooldown_seconds,
-                                    last_raw_start_ts: raw_st,
                                 },
                             );
                         }
@@ -1796,13 +2037,34 @@ impl LiveOverlayEngine {
         );
     }
 
-    fn encounter_schools_json(&self) -> Value {
+    fn encounter_schools_json(&self, stats_val: Option<&Value>) -> Value {
+        let mut actor_stats: FxHashMap<ActorId, (f64, f64)> = FxHashMap::default();
+        if let Some(c) = self.combat.current.as_ref() {
+            for (&aid, row) in &c.actors {
+                actor_stats.insert(aid, (row.damage, row.heal));
+            }
+        }
+        if let Some(arr) = stats_val.and_then(|v| v.get("actors")).and_then(Value::as_array) {
+            for row in arr {
+                if let Some(aid) = row
+                    .get("idHash")
+                    .and_then(Value::as_str)
+                    .and_then(ActorId::from_hex_16)
+                {
+                    let dmg = row.get("damage").and_then(Value::as_f64).unwrap_or(0.0);
+                    let heal = row.get("heal").and_then(Value::as_f64).unwrap_or(0.0);
+                    actor_stats.insert(aid, (dmg, heal));
+                }
+            }
+        }
+
+        let mut all_actors: FxHashSet<ActorId> = self.actor_school_totals.keys().copied().collect();
+        all_actors.extend(self.actor_heal_school_totals.keys().copied());
+
         let mut map = serde_json::Map::new();
-        for (&aid, by_school) in &self.actor_school_totals {
-            if let Some((school, _, _)) = by_school
-                .values()
-                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
-            {
+        for aid in all_actors {
+            let (dmg, heal) = actor_stats.get(&aid).copied().unwrap_or((0.0, 0.0));
+            if let Some(school) = self.resolve_actor_school_with_stats(aid, dmg, heal) {
                 map.insert(
                     aid.to_hex_16(),
                     json!({
@@ -1828,7 +2090,7 @@ impl LiveOverlayEngine {
             .as_ref()
             .and_then(|s| serde_json::to_value(s).ok())
             .unwrap_or(Value::Null);
-        let schools_map = self.encounter_schools_json();
+        let schools_map = self.encounter_schools_json(Some(stats));
         if let Some(obj) = attribution_val.as_object_mut() {
             obj.insert("source".to_string(), src_json.clone());
             obj.insert(
@@ -1867,59 +2129,64 @@ impl LiveOverlayEngine {
         }
     }
 
-    fn resolve_current_boss(
-        &self,
-    ) -> Option<(String, ActorId, Option<ActorId>, Option<EncounterDifficultyInfo>)> {
-        let ctx = self.current_context.as_ref()?;
-        let ctx_space = non_zero_space(ctx.space_hash);
-        let stat_npc = self
-            .combat
-            .current
-            .as_ref()
-            .filter(|c| match (c.space_hash.filter(|&s| s != ActorId(0)), ctx_space) {
-                (Some(fs), Some(cs)) => fs == cs,
-                _ => true,
-            })
-            .map(|c| c.npc_no)
-            .or(self.last_stat_npc_no);
-        let gd_sha = self.current_game_data_sha();
+    fn is_actor_alive_or_unobserved(&self, actor: ActorId) -> bool {
+        self.actor_hp
+            .get(&actor)
+            .and_then(|st| st.hp)
+            .is_none_or(|hp| hp.is_finite() && hp > 0.0)
+    }
 
+    fn resolve_boss_in_context(
+        &self,
+        ctx: &EncounterIdentityContext,
+        stat_npc: Option<i64>,
+        gd_sha: Option<&str>,
+        allow_dead_fallback: bool,
+    ) -> Option<(String, ActorId, Option<ActorId>, Option<EncounterDifficultyInfo>)> {
         // Check Choulingke splitHp (legacy) & 2026-12-25 splitPeer first
         if let Some((real_id, fake_tuple)) =
             self.domain.resolve_split_hp_rule(ctx, stat_npc, gd_sha)
         {
-            let fake_matches: Vec<ActorId> = ctx
-                .npcs
-                .iter()
-                .filter(|n| {
-                    n.actor_hash != real_id.boss_actor_hash
-                        && (n.entity_class.is_empty() || n.entity_class == "Npc")
-                        && n.npc_template_no == Some(fake_tuple.npc_template_no)
-                        && n.custom_value_id == fake_tuple.custom_value_id
-                        && n.serial_id == Some(fake_tuple.serial_id)
-                        && n.dungeon_serial_id == fake_tuple.dungeon_serial_id
-                })
-                .map(|n| n.actor_hash)
-                .collect();
-            let fake_actor = if self.battle_active && fake_matches.len() == 1 {
-                Some(fake_matches[0])
-            } else {
-                None
-            };
-            return Some((
-                real_id.boss_name,
-                real_id.boss_actor_hash,
-                fake_actor,
-                real_id.difficulty,
-            ));
+            if allow_dead_fallback || self.is_actor_alive_or_unobserved(real_id.boss_actor_hash) {
+                let fake_matches: Vec<ActorId> = ctx
+                    .npcs
+                    .iter()
+                    .filter(|n| {
+                        n.actor_hash != real_id.boss_actor_hash
+                            && (n.entity_class.is_empty() || n.entity_class == "Npc")
+                            && n.npc_template_no == Some(fake_tuple.npc_template_no)
+                            && n.custom_value_id == fake_tuple.custom_value_id
+                            && n.serial_id == Some(fake_tuple.serial_id)
+                            && n.dungeon_serial_id == fake_tuple.dungeon_serial_id
+                    })
+                    .map(|n| n.actor_hash)
+                    .collect();
+                let fake_actor = if self.battle_active && fake_matches.len() == 1 {
+                    Some(fake_matches[0])
+                } else {
+                    None
+                };
+                return Some((
+                    real_id.boss_name,
+                    real_id.boss_actor_hash,
+                    fake_actor,
+                    real_id.difficulty,
+                ));
+            }
         }
 
         if let Some(npc_no) = stat_npc {
             if let Some(id) = self.domain.resolve_display_identity(ctx, npc_no, gd_sha) {
+                if allow_dead_fallback || self.is_actor_alive_or_unobserved(id.boss_actor_hash) {
+                    return Some((id.boss_name, id.boss_actor_hash, None, id.difficulty));
+                }
+            }
+        }
+
+        if let Some(id) = self.domain.resolve_pre_pull_boss_candidates(ctx, gd_sha) {
+            if allow_dead_fallback || self.is_actor_alive_or_unobserved(id.boss_actor_hash) {
                 return Some((id.boss_name, id.boss_actor_hash, None, id.difficulty));
             }
-        } else if let Some(id) = self.domain.resolve_pre_pull_boss_candidates(ctx, gd_sha) {
-            return Some((id.boss_name, id.boss_actor_hash, None, id.difficulty));
         }
 
         // Hardened display-only fallback for pre-pull or uncatalogued dungeon bosses:
@@ -1932,6 +2199,7 @@ impl LiveOverlayEngine {
             .filter(|n| n.entity_class.is_empty() || n.entity_class == "Npc")
             .filter(|n| !is_dummy_npc_template(n.npc_template_no))
             .filter(|n| !self.actor_has_any_mechanic_flag(n.actor_hash))
+            .filter(|n| allow_dead_fallback || self.is_actor_alive_or_unobserved(n.actor_hash))
             .filter_map(|n| {
                 let st = self.actor_hp.get(&n.actor_hash)?;
                 let max_hp = st.hp_max.filter(|&m| m > 0.0)?;
@@ -1958,6 +2226,78 @@ impl LiveOverlayEngine {
         None
     }
 
+    fn resolve_current_boss(
+        &self,
+    ) -> Option<(String, ActorId, Option<ActorId>, Option<EncounterDifficultyInfo>)> {
+        let ctx = self.current_context.as_ref()?;
+        let ctx_space = non_zero_space(ctx.space_hash);
+        let stat_npc = if self.battle_active {
+            self.combat
+                .current
+                .as_ref()
+                .filter(|c| match (c.space_hash.filter(|&s| s != ActorId(0)), ctx_space) {
+                    (Some(fs), Some(cs)) => fs == cs,
+                    _ => true,
+                })
+                .map(|c| c.npc_no)
+                .or(self.last_stat_npc_no)
+        } else {
+            self.combat
+                .current
+                .as_ref()
+                .filter(|c| {
+                    !c.finalized
+                        && c.ended_at_ms.is_none()
+                        && match (c.space_hash.filter(|&s| s != ActorId(0)), ctx_space) {
+                            (Some(fs), Some(cs)) => fs == cs,
+                            _ => true,
+                        }
+                })
+                .map(|c| c.npc_no)
+        };
+        let gd_sha = self.current_game_data_sha();
+
+        if !self.battle_active
+            && ctx
+                .npcs
+                .iter()
+                .any(|n| !self.is_actor_alive_or_unobserved(n.actor_hash))
+        {
+            let mut live_ctx = ctx.clone();
+            live_ctx
+                .npcs
+                .retain(|n| self.is_actor_alive_or_unobserved(n.actor_hash));
+            if !live_ctx.npcs.is_empty() {
+                if let Some(res) =
+                    self.resolve_boss_in_context(&live_ctx, stat_npc, gd_sha, false)
+                {
+                    return Some(res);
+                }
+            }
+        }
+
+        if let Some(res) = self.resolve_boss_in_context(ctx, stat_npc, gd_sha, self.battle_active) {
+            return Some(res);
+        }
+
+        // If every boss in context is defeated (`hp == 0`) after a kill, keep displaying the
+        // defeated boss cleanly until the next boss spawns or the space changes.
+        if !self.battle_active {
+            let dead_stat_npc = self
+                .combat
+                .current
+                .as_ref()
+                .filter(|c| match (c.space_hash.filter(|&s| s != ActorId(0)), ctx_space) {
+                    (Some(fs), Some(cs)) => fs == cs,
+                    _ => true,
+                })
+                .map(|c| c.npc_no)
+                .or(self.last_stat_npc_no);
+            return self.resolve_boss_in_context(ctx, dead_stat_npc, gd_sha, true);
+        }
+        None
+    }
+
     fn is_current_boss(&self, actor: ActorId) -> bool {
         if let Some((_, main, fake, _)) = self.resolve_current_boss() {
             actor == main || fake == Some(actor)
@@ -1966,16 +2306,51 @@ impl LiveOverlayEngine {
         }
     }
 
-    fn primary_school_for(&self, actor: ActorId) -> (String, u32) {
-        if let Some(map) = self.actor_school_totals.get(&actor) {
-            if let Some((pres, _, _)) = map
-                .values()
-                .max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)))
-            {
-                return (pres.name.clone(), pres.color_rgb);
+    fn resolve_actor_school_with_stats(
+        &self,
+        actor: ActorId,
+        dmg: f64,
+        heal: f64,
+    ) -> Option<SchoolPresentation> {
+        let best_heal = self.actor_heal_school_totals.get(&actor).and_then(|map| {
+            map.values()
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
+                .map(|(pres, _, _)| pres.clone())
+        });
+        let has_non_healer_dmg_school =
+            self.actor_school_totals.get(&actor).is_some_and(|map| {
+                map.keys()
+                    .any(|id| !OverlaySchoolsCatalog::is_healer_school_key(&id.to_string()))
+            });
+        if let Some(heal_pres) = best_heal {
+            if heal > dmg || !has_non_healer_dmg_school {
+                return Some(heal_pres);
             }
         }
+        self.actor_school_totals.get(&actor).and_then(|map| {
+            map.values()
+                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
+                .map(|(pres, _, _)| pres.clone())
+        })
+    }
+
+    fn primary_school_for_with_stats(&self, actor: ActorId, dmg: f64, heal: f64) -> (String, u32) {
+        if let Some(pres) = self.resolve_actor_school_with_stats(actor, dmg, heal) {
+            return (pres.name, pres.color_rgb);
+        }
         ("未知武学".to_string(), 0x7c96b4)
+    }
+
+    #[allow(dead_code)]
+    fn primary_school_for(&self, actor: ActorId) -> (String, u32) {
+        let (dmg, heal) = self
+            .combat
+            .current
+            .as_ref()
+            .and_then(|c| c.actors.get(&actor))
+            .map(|row| (row.damage, row.heal))
+            .unwrap_or((0.0, 0.0));
+        self.primary_school_for_with_stats(actor, dmg, heal)
     }
 
     fn actor_name(&self, actor: ActorId) -> String {
@@ -2010,7 +2385,21 @@ impl LiveOverlayEngine {
             .last_rdps_snapshot
             .as_ref()
             .filter(|s| s.status == "estimated");
-        let resolved_boss = self.resolve_current_boss();
+        let resolved_boss = if !self.battle_active && fight.finalized {
+            self.current_context
+                .as_ref()
+                .filter(|ctx| {
+                    let cs = non_zero_space(ctx.space_hash);
+                    fight_space.is_none() || cs.is_none() || fight_space == cs
+                })
+                .and_then(|ctx| {
+                    self.domain
+                        .resolve_display_identity(ctx, fight.npc_no, self.current_game_data_sha())
+                        .map(|id| (id.boss_name, id.boss_actor_hash, None, id.difficulty))
+                })
+        } else {
+            self.resolve_current_boss()
+        };
         let id_diff = resolved_boss.as_ref().and_then(|(_, _, _, d)| d.as_ref());
         let observed_challenge =
             rdps_snap.is_some_and(|s| s.difficulty == "challenge") || self.current_fight_has_xueji;
@@ -2058,7 +2447,8 @@ impl LiveOverlayEngine {
             .actors
             .values()
             .map(|a| {
-                let (school_name, school_rgb) = self.primary_school_for(a.id_hash);
+                let (school_name, school_rgb) =
+                    self.primary_school_for_with_stats(a.id_hash, a.damage, a.heal);
                 let (given, gain) = rdps_by_actor.get(&a.id_hash).copied().unwrap_or((0.0, 0.0));
                 let rdps_total = (a.damage - gain + given).max(0.0);
                 let (dps, rdps_val, rdps_delta) = match duration_secs {
@@ -2386,11 +2776,12 @@ impl LiveOverlayEngine {
                 || self
                     .dynamic_npcs
                     .get(&actor)
-                    .is_some_and(|n| n.entity_class == "Avatar")
+                    .is_some_and(|n| matches!(n.entity_class.as_str(), "Avatar" | "MainPlayer"))
                 || self.current_context.as_ref().is_some_and(|ctx| {
-                    ctx.npcs
-                        .iter()
-                        .any(|n| n.actor_hash == actor && n.entity_class == "Avatar")
+                    ctx.npcs.iter().any(|n| {
+                        n.actor_hash == actor
+                            && matches!(n.entity_class.as_str(), "Avatar" | "MainPlayer")
+                    })
                 })
             {
                 continue;
@@ -2595,6 +2986,75 @@ impl LiveOverlayEngine {
             secondary_bars,
         }
     }
+}
+
+fn serialize_settlement_actor(a: &SettlementActor) -> Value {
+    let mut dmg_skill_sum = 0.0_f64;
+    let mut heal_skill_sum = 0.0_f64;
+    let mut absorb_skill_sum = 0.0_f64;
+
+    let targets: Vec<Value> = a
+        .targets
+        .iter()
+        .map(|t| {
+            let mut categories = serde_json::Map::new();
+            for kind in ["damage", "heal", "absorb_dmg"] {
+                if let Some(cat) = t.categories.get(kind) {
+                    match kind {
+                        "damage" => dmg_skill_sum += cat.skill_total,
+                        "heal" => heal_skill_sum += cat.skill_total,
+                        "absorb_dmg" => absorb_skill_sum += cat.skill_total,
+                        _ => {}
+                    }
+                    categories.insert(
+                        kind.to_string(),
+                        json!({
+                            "skills": cat.skills,
+                            "skillTotal": cat.skill_total,
+                            "breakdown": cat.breakdown,
+                            "breakdownPolicy": "Alternative breakdown of the same output; never added to skillTotal",
+                        }),
+                    );
+                }
+            }
+            json!({
+                "targetActorHash": t.target_actor_hash,
+                "categories": Value::Object(categories),
+            })
+        })
+        .collect();
+
+    let skill_counters: Vec<Value> = a
+        .own_skill_counters
+        .iter()
+        .map(|(skill_id, &count)| {
+            json!({
+                "skillId": skill_id,
+                "count": count,
+            })
+        })
+        .collect();
+
+    json!({
+        "actorHash": a.actor_hash,
+        "totals": {
+            "damage": a.damage,
+            "heal": a.heal,
+            "absorb_dmg": a.absorb_dmg,
+        },
+        "targets": targets,
+        "targetSumResiduals": {
+            "damage": a.damage - dmg_skill_sum,
+            "heal": a.heal - heal_skill_sum,
+            "absorb_dmg": a.absorb_dmg - absorb_skill_sum,
+        },
+        "ownSkillDetails": {
+            "targets": a.own_skill_targets,
+            "skillCounters": skill_counters,
+            "perHit": false,
+            "meaning": "Server per-skill min/max/count summary; counters retain server naming, not inferred casts or execution timestamps.",
+        },
+    })
 }
 
 fn is_tracked_mechanic_buff(buff_no: u32) -> bool {
@@ -5965,6 +6425,1366 @@ mod tests {
             .push(mk_attr(mech_drain, "HP", 0.0));
         engine.ingest_decoded(12, 65_000, "2026-12-25T15:25:15.000Z", mech_done);
         assert!(engine.snapshot_boss_hp(65_000).secondary_bars.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bug_4_auxiliary_number_tips_emit_hp_resource_and_numeric_raw_skill_id() {
+        use yysls_proto::msgpack_rpc::NumberTipEvent;
+
+        let (mut engine, tmp) = new_test_engine("bug4_number_tips");
+        let cap_dir = tmp.join("session_tips").join("capture");
+        fs::create_dir_all(&cap_dir).unwrap();
+        engine.session_capture_dir = Some(cap_dir.clone());
+
+        let healer = ActorId(0x5001);
+        let ally = ActorId(0x5002);
+
+        let mut out = DecodedRpcOutput::default();
+        out.number_tips.push(NumberTipEvent {
+            kind: "hp-heal-number-tip".to_string(),
+            source_actor_hash: Some(healer),
+            target_actor_hash: Some(ally),
+            amount: 125_000.0,
+            raw_skill_id: Some("20301126".to_string()),
+            reason: Some(1),
+            sync_id: 880_462_235,
+            sync_sub_index: Some(0),
+        });
+        out.number_tips.push(NumberTipEvent {
+            kind: "hp-heal-number-tip".to_string(),
+            source_actor_hash: Some(healer),
+            target_actor_hash: Some(ally),
+            amount: 40_000.0,
+            raw_skill_id: None,
+            reason: None,
+            sync_id: 880_462_235,
+            sync_sub_index: Some(1),
+        });
+        out.number_tips.push(NumberTipEvent {
+            kind: "hp-harm-number-tip".to_string(),
+            source_actor_hash: Some(healer),
+            target_actor_hash: Some(ally),
+            amount: 10_000.0,
+            raw_skill_id: Some("non_numeric_fallback".to_string()),
+            reason: None,
+            sync_id: 1_480_632_566,
+            sync_sub_index: None,
+        });
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", out);
+        let _ = engine.ledger.close();
+
+        let raw = fs::read_to_string(cap_dir.join("auxiliary-number-tips.jsonl")).unwrap();
+        let rows: Vec<Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for r in &rows {
+            assert_eq!(r.get("resource").and_then(Value::as_str), Some("hp"));
+        }
+        assert_eq!(rows[0].get("rawSkillId").and_then(Value::as_i64), Some(20301126));
+        assert_eq!(rows[0].get("syncSubIndex").and_then(Value::as_u64), Some(0));
+        assert!(rows[1].get("rawSkillId").is_some_and(Value::is_null));
+        assert_eq!(
+            rows[2].get("rawSkillId").and_then(Value::as_str),
+            Some("non_numeric_fallback")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bug_6_early_pull_attach_reanchors_rdps_encounter_and_space_hash() {
+        use yysls_proto::msgpack_rpc::{ActorStatisticRow, DamageHitEvent, LiveStatisticPayload};
+        use yysls_proto::streams::NpcIdentityRow;
+
+        let (mut engine, tmp) = new_test_engine("bug6_reanchor");
+        let cap_dir = tmp.join("session_reanchor").join("capture");
+        fs::create_dir_all(cap_dir.join("battles")).unwrap();
+        engine.session_capture_dir = Some(cap_dir.clone());
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+        engine.rdps = SimpleRdpsStream::new(Arc::clone(&engine.domain), None);
+        engine.rdps.set_initial_schema_preset(Some(10487));
+        engine.capture_live = true;
+
+        let s1 = ActorId(0xE601);
+        let boss = ActorId(0x9601);
+        let p1 = ActorId(0x3601);
+        let ctx = EncounterIdentityContext {
+            space_hash: s1,
+            dungeon_sid: Some(262),
+            dungeon_game_id: Some(603),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(117000001),
+                custom_value_id: None,
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+
+        // 1. Early pull hit + StatisticRpc arrives BEFORE SpaceData / BossBattleState(true)
+        let mut early = DecodedRpcOutput::default();
+        early.damage_events.push(DamageHitEvent {
+            source_actor_hash: p1,
+            target_actor_hash: boss,
+            amount: 250_000.0,
+            hurt: 250_000.0,
+            raw_skill_id: Some(20802001),
+            raw_calcpoint_id: Some(2080200101),
+            strength: None,
+            absorbed_heal: None,
+            damage_flags: 0,
+            behit_param: String::new(),
+            sync_sub_index: None,
+            envelope_method: 0,
+        });
+        early.statistics.push(StatisticRpc::Live(LiveStatisticPayload {
+            npc_no: 152,
+            stat_type: 1,
+            time_cost_seconds: 0.0,
+            actors: vec![ActorStatisticRow {
+                id_hash: p1,
+                damage: 250_000.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+        }));
+        engine.ingest_decoded(1, 60_000, "2026-12-25T12:01:00.000Z", early);
+        assert_eq!(
+            engine
+                .last_rdps_snapshot
+                .as_ref()
+                .and_then(|s| s.encounter_anchor.as_deref()),
+            Some("2026-12-25T12:01:00.000Z")
+        );
+
+        // 2. +80ms later: BossBattleState(true) with real space_hash s1 attaches & reanchors!
+        let mut bbs_start = DecodedRpcOutput::default();
+        bbs_start
+            .encounter_events
+            .push(EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: s1,
+                context: ctx.clone(),
+            });
+        engine.ingest_decoded(2, 60_080, "2026-12-25T12:01:00.080Z", bbs_start);
+
+        assert_eq!(
+            engine
+                .last_rdps_snapshot
+                .as_ref()
+                .and_then(|s| s.encounter_anchor.as_deref()),
+            Some("2026-12-25T12:01:00.080Z")
+        );
+        assert_eq!(
+            engine.rdps.current_encounter_anchor(),
+            Some("2026-12-25T12:01:00.080Z")
+        );
+
+        // 3. Mid-fight stat + BossBattleState(false) -> closes rdps (proving space_hash updated!)
+        // and writes battle.json with matching clock.startObservedAt == attribution.encounterAnchor!
+        let mut mid = DecodedRpcOutput::default();
+        mid.statistics.push(StatisticRpc::Live(LiveStatisticPayload {
+            npc_no: 152,
+            stat_type: 1,
+            time_cost_seconds: 0.0,
+            actors: vec![ActorStatisticRow {
+                id_hash: p1,
+                damage: 1_250_000.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+        }));
+        engine.ingest_decoded(3, 65_080, "2026-12-25T12:01:05.080Z", mid);
+
+        let mut bbs_end = DecodedRpcOutput::default();
+        bbs_end
+            .encounter_events
+            .push(EncounterEvent::BossBattleState {
+                active: false,
+                initial: false,
+                previous_active: Some(true),
+                state_changed: true,
+                space_hash: s1,
+                context: ctx,
+            });
+        engine.ingest_decoded(4, 70_080, "2026-12-25T12:01:10.080Z", bbs_end);
+
+        assert!(engine.rdps.current_encounter_ended());
+        let _ = engine.ledger.close();
+        let battle_doc: Value = serde_json::from_slice(
+            &fs::read(cap_dir.join("battles/sess-hd-20261225-001/battle.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            battle_doc.pointer("/clock/startObservedAt").and_then(Value::as_str),
+            Some("2026-12-25T12:01:00.080Z")
+        );
+        assert_eq!(
+            battle_doc
+                .pointer("/attribution/encounterAnchor")
+                .and_then(Value::as_str),
+            Some("2026-12-25T12:01:00.080Z")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bug_7_detailed_settlement_serializes_exact_upstream_p1_schema() {
+        use yysls_proto::msgpack_rpc::{
+            OwnSkillStat, OwnSkillTarget, SettlementActor, SettlementCategory,
+            SettlementDetailPayload, SettlementSkillRow, SettlementTarget,
+        };
+
+        let (mut engine, tmp) = new_test_engine("bug7_settlement_schema");
+        let cap_dir = tmp.join("session_settle").join("capture");
+        fs::create_dir_all(cap_dir.join("battles")).unwrap();
+        engine.session_capture_dir = Some(cap_dir.clone());
+
+        let space = ActorId(0x7001);
+        let boss = ActorId(0x7999);
+        let p1 = ActorId(0x7101);
+
+        let mut pull = DecodedRpcOutput::default();
+        pull.encounter_events.push(EncounterEvent::BossBattleState {
+            active: true,
+            initial: false,
+            previous_active: Some(false),
+            state_changed: true,
+            space_hash: space,
+            context: EncounterIdentityContext {
+                space_hash: space,
+                dungeon_sid: Some(284),
+                dungeon_game_id: Some(623),
+                npcs: Vec::new(),
+                preset: 10487,
+                decoder_proof: None,
+            },
+        });
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", pull);
+
+        let mut target_cats = BTreeMap::new();
+        let mut dmg_breakdown = BTreeMap::new();
+        dmg_breakdown.insert("crit".to_string(), 600_000.0);
+        target_cats.insert(
+            "damage".to_string(),
+            SettlementCategory {
+                skills: vec![SettlementSkillRow {
+                    skill_id: "20802001".to_string(),
+                    amount: 950_000.0,
+                }],
+                skill_total: 950_000.0,
+                breakdown: dmg_breakdown,
+            },
+        );
+        target_cats.insert(
+            "heal".to_string(),
+            SettlementCategory {
+                skills: vec![SettlementSkillRow {
+                    skill_id: "20301126".to_string(),
+                    amount: 200_000.0,
+                }],
+                skill_total: 200_000.0,
+                breakdown: BTreeMap::new(),
+            },
+        );
+
+        let mut own_cats = BTreeMap::new();
+        own_cats.insert(
+            "damage".to_string(),
+            vec![OwnSkillStat {
+                skill_id: "20802001".to_string(),
+                count: 10,
+                min: 80_000.0,
+                max: 110_000.0,
+            }],
+        );
+        let mut own_counters = BTreeMap::new();
+        own_counters.insert("20802001".to_string(), 10);
+
+        let mut detail_out = DecodedRpcOutput::default();
+        detail_out
+            .statistics
+            .push(StatisticRpc::DetailedSettlement(SettlementDetailPayload {
+                stat_type: 2,
+                time_cost_seconds: 123.45,
+                actors: vec![SettlementActor {
+                    actor_hash: p1,
+                    damage: 1_000_000.0,
+                    heal: 200_000.0,
+                    absorb_dmg: 50_000.0,
+                    targets: vec![SettlementTarget {
+                        target_actor_hash: boss,
+                        categories: target_cats,
+                    }],
+                    own_skill_targets: vec![OwnSkillTarget {
+                        target_actor_hash: boss,
+                        categories: own_cats,
+                    }],
+                    own_skill_counters: own_counters,
+                }],
+            }));
+        engine.ingest_decoded(2, 20_000, "2026-12-25T10:00:20.000Z", detail_out);
+        let _ = engine.ledger.close();
+
+        let raw = fs::read_to_string(cap_dir.join("settlement-details.jsonl")).unwrap();
+        let row: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(row.get("schemaVersion").and_then(Value::as_u64), Some(1));
+        assert_eq!(row.get("statType").and_then(Value::as_i64), Some(2));
+        assert_eq!(
+            row.get("kind").and_then(Value::as_str),
+            Some("server-detailed-settlement")
+        );
+        assert_eq!(
+            row.get("resource").and_then(Value::as_str),
+            Some("HP-statistic-categories")
+        );
+        assert_eq!(row.get("perHit").and_then(Value::as_bool), Some(false));
+
+        let actor = &row["actors"][0];
+        assert_eq!(
+            actor.get("actorHash").and_then(Value::as_str),
+            Some(p1.to_hex_16().as_str())
+        );
+        assert!(actor.get("damage").is_none());
+        assert_eq!(actor.pointer("/totals/damage").and_then(Value::as_f64), Some(1_000_000.0));
+        assert_eq!(actor.pointer("/totals/heal").and_then(Value::as_f64), Some(200_000.0));
+        assert_eq!(actor.pointer("/totals/absorb_dmg").and_then(Value::as_f64), Some(50_000.0));
+        assert_eq!(
+            actor
+                .pointer("/targetSumResiduals/damage")
+                .and_then(Value::as_f64),
+            Some(50_000.0)
+        );
+        assert_eq!(
+            actor
+                .pointer("/targetSumResiduals/heal")
+                .and_then(Value::as_f64),
+            Some(0.0)
+        );
+        assert_eq!(
+            actor
+                .pointer("/targetSumResiduals/absorb_dmg")
+                .and_then(Value::as_f64),
+            Some(50_000.0)
+        );
+        assert_eq!(
+            actor
+                .pointer("/targets/0/targetActorHash")
+                .and_then(Value::as_str),
+            Some(boss.to_hex_16().as_str())
+        );
+        assert_eq!(
+            actor
+                .pointer("/targets/0/categories/damage/skillTotal")
+                .and_then(Value::as_f64),
+            Some(950_000.0)
+        );
+        assert!(actor
+            .pointer("/targets/0/categories/damage/breakdownPolicy")
+            .and_then(Value::as_str)
+            .is_some());
+        assert_eq!(
+            actor
+                .pointer("/ownSkillDetails/perHit")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            actor
+                .pointer("/ownSkillDetails/targets/0/categories/damage/0/skillId")
+                .and_then(Value::as_str),
+            Some("20802001")
+        );
+        assert_eq!(
+            actor
+                .pointer("/ownSkillDetails/targets/0/categories/damage/0/count")
+                .and_then(Value::as_u64),
+            Some(10)
+        );
+        assert_eq!(
+            actor
+                .pointer("/ownSkillDetails/skillCounters/0/skillId")
+                .and_then(Value::as_str),
+            Some("20802001")
+        );
+        assert_eq!(
+            actor
+                .pointer("/ownSkillDetails/skillCounters/0/count")
+                .and_then(Value::as_u64),
+            Some(10)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bug_10_same_space_boss1_to_boss2_pre_pull_never_locks_on_finalized_boss1() {
+        use yysls_proto::msgpack_rpc::{ActorStatisticRow, LiveStatisticPayload};
+        use yysls_proto::streams::{AttributeEvent, NpcIdentityRow};
+
+        let (mut engine, tmp) = new_test_engine("bug10_same_space_boss2");
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+        engine.capture_live = true;
+
+        let shared_space = ActorId(0x6480);
+        let boss1 = ActorId(0xB148);
+        let boss2_real = ActorId(0xB149);
+        let boss2_fake = ActorId(0xB14A);
+        let p1 = ActorId(0x1010);
+
+        let mk_attr = |actor: ActorId, name: &str, val: f64| AttributeEvent {
+            target_actor_hash: Some(actor),
+            target_class: Some("Npc".to_string()),
+            attribute: Some(name.to_string()),
+            initial: false,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(val),
+            reason: None,
+        };
+
+        let npc_boss1 = NpcIdentityRow {
+            actor_hash: boss1,
+            entity_class: "Npc".to_string(),
+            npc_template_no: Some(24800009),
+            custom_value_id: Some(248000099),
+            serial_id: Some(2),
+            dungeon_serial_id: 2,
+        };
+        let npc_boss2_real = NpcIdentityRow {
+            actor_hash: boss2_real,
+            entity_class: "Npc".to_string(),
+            npc_template_no: Some(22800004),
+            custom_value_id: Some(228000049),
+            serial_id: Some(2),
+            dungeon_serial_id: 2,
+        };
+        let npc_boss2_fake = NpcIdentityRow {
+            actor_hash: boss2_fake,
+            entity_class: "Npc".to_string(),
+            npc_template_no: Some(22800007),
+            custom_value_id: Some(228000079),
+            serial_id: Some(4),
+            dungeon_serial_id: 4,
+        };
+
+        // 1. Fight & kill Boss 1 (茧中老人, npc_no=148) on shared_space
+        let ctx_boss1 = EncounterIdentityContext {
+            space_hash: shared_space,
+            dungeon_sid: Some(317),
+            dungeon_game_id: Some(648),
+            npcs: vec![npc_boss1.clone()],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        let mut pull1 = DecodedRpcOutput::default();
+        pull1.encounter_events.push(EncounterEvent::BossBattleState {
+            active: true,
+            initial: false,
+            previous_active: Some(false),
+            state_changed: true,
+            space_hash: shared_space,
+            context: ctx_boss1.clone(),
+        });
+        pull1
+            .attribute_events
+            .push(mk_attr(boss1, "HP_MAX", 120_000_000.0));
+        pull1
+            .attribute_events
+            .push(mk_attr(boss1, "HP", 50_000_000.0));
+        pull1.statistics.push(StatisticRpc::Live(LiveStatisticPayload {
+            npc_no: 148,
+            stat_type: 1,
+            time_cost_seconds: 0.0,
+            actors: vec![ActorStatisticRow {
+                id_hash: p1,
+                damage: 70_000_000.0,
+                heal: 0.0,
+                absorb_dmg: 0.0,
+            }],
+        }));
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", pull1);
+        assert_eq!(engine.snapshot_boss_hp(10_000).boss_name, "茧中老人（普通模式）");
+
+        let mut kill1 = DecodedRpcOutput::default();
+        kill1.attribute_events.push(mk_attr(boss1, "HP", 0.0));
+        kill1.encounter_events.push(EncounterEvent::BossBattleState {
+            active: false,
+            initial: false,
+            previous_active: Some(true),
+            state_changed: true,
+            space_hash: shared_space,
+            context: ctx_boss1,
+        });
+        engine.ingest_decoded(2, 20_000, "2026-12-25T10:00:20.000Z", kill1);
+        assert!(!engine.battle_active);
+        assert!(engine.combat.current.as_ref().unwrap().finalized);
+
+        // 2. Party approaches Boss 2 (愁铃客, splitPeer, sid=318, gid=648) in the SAME space_hash
+        // while dead Boss 1 (HP=0) is STILL present in ctx.npcs!
+        let ctx_boss2_with_dead_boss1 = EncounterIdentityContext {
+            space_hash: shared_space,
+            dungeon_sid: Some(318),
+            dungeon_game_id: Some(648),
+            npcs: vec![npc_boss1, npc_boss2_real.clone(), npc_boss2_fake.clone()],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        let mut approach = DecodedRpcOutput::default();
+        approach
+            .encounter_events
+            .push(EncounterEvent::Identity(ctx_boss2_with_dead_boss1));
+        approach
+            .attribute_events
+            .push(mk_attr(boss2_real, "HP_MAX", 100_000_000.0));
+        approach
+            .attribute_events
+            .push(mk_attr(boss2_real, "HP", 100_000_000.0));
+        approach
+            .attribute_events
+            .push(mk_attr(boss2_fake, "HP_MAX", 100_000_000.0));
+        approach
+            .attribute_events
+            .push(mk_attr(boss2_fake, "HP", 100_000_000.0));
+        engine.ingest_decoded(3, 30_000, "2026-12-25T10:00:30.000Z", approach);
+
+        let snap_pre = engine.snapshot_boss_hp(30_000);
+        assert_eq!(snap_pre.boss_name, "愁铃客（普通模式）");
+        assert!(snap_pre.has_live_boss);
+        assert!((snap_pre.real_pct - 100.0).abs() < 0.05);
+        assert!(engine.is_current_boss(boss2_real));
+        assert!(!engine.is_current_boss(boss1));
+
+        // 3. Even if Boss 1 already left AOI and Boss 2 is uncatalogued, Boss 1's name must NOT
+        // be stamped onto Boss 2!
+        let boss2_uncat = ActorId(0xB999);
+        let mut uncat = DecodedRpcOutput::default();
+        uncat
+            .encounter_events
+            .push(EncounterEvent::Identity(EncounterIdentityContext {
+                space_hash: shared_space,
+                dungeon_sid: Some(999),
+                dungeon_game_id: Some(999),
+                npcs: vec![NpcIdentityRow {
+                    actor_hash: boss2_uncat,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(99999999),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                }],
+                preset: 10487,
+                decoder_proof: None,
+            }));
+        uncat
+            .attribute_events
+            .push(mk_attr(boss2_uncat, "HP_MAX", 80_000_000.0));
+        uncat
+            .attribute_events
+            .push(mk_attr(boss2_uncat, "HP", 80_000_000.0));
+        engine.ingest_decoded(4, 35_000, "2026-12-25T10:00:35.000Z", uncat);
+
+        let snap_uncat = engine.snapshot_boss_hp(35_000);
+        assert_eq!(snap_uncat.boss_name, "首领目标");
+        assert!(engine.is_current_boss(boss2_uncat));
+
+        // 4. Even when `stat_npc` is Some(148) (old boss) during an active pull before the new
+        // boss's first StatisticRpc arrives, dropping the `else` means `resolve_pre_pull_boss_candidates`
+        // STILL resolves the new catalogued boss (虚妄身) instead of falling through to fallback!
+        let boss3_xws = ActorId(0xB158);
+        engine.battle_active = true;
+        engine.last_stat_npc_no = Some(148);
+        let mut xws_out = DecodedRpcOutput::default();
+        xws_out
+            .encounter_events
+            .push(EncounterEvent::Identity(EncounterIdentityContext {
+                space_hash: shared_space,
+                dungeon_sid: Some(286),
+                dungeon_game_id: Some(623),
+                npcs: vec![NpcIdentityRow {
+                    actor_hash: boss3_xws,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(18500041),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                }],
+                preset: 10487,
+                decoder_proof: None,
+            }));
+        xws_out
+            .attribute_events
+            .push(mk_attr(boss3_xws, "HP_MAX", 293_000_000.0));
+        xws_out
+            .attribute_events
+            .push(mk_attr(boss3_xws, "HP", 293_000_000.0));
+        engine.ingest_decoded(5, 40_000, "2026-12-25T10:00:40.000Z", xws_out);
+
+        let snap_xws = engine.snapshot_boss_hp(40_000);
+        assert_eq!(snap_xws.boss_name, "虚妄身（普通模式）");
+        assert!(engine.is_current_boss(boss3_xws));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bug_12_cooldown_estimate_ignores_non_refresh_updates_and_dedups_after_real_cooldown() {
+        let (mut engine, tmp) = new_test_engine("bug12_cooldown_dedup");
+        let self_actor = ActorId(0xC001);
+        engine.pin_self_actor(self_actor);
+        engine.set_monitor_selection(vec![MonitorTargetItem {
+            key: "10208233".to_string(),
+            target: "self".to_string(),
+        }]);
+
+        // 1. Non-refresh update (start_ts_changed = Some(false)) on trigger buff 10208223
+        // MUST NOT create a spurious 30s estimate!
+        let mut non_refresh = mk_buff_ev(
+            "update",
+            self_actor,
+            "inst_trig",
+            10208223,
+            Some(100.0),
+            Some(1000.0),
+            None,
+        );
+        non_refresh.start_ts_changed = Some(false);
+        engine.observe_monitor_buff(&non_refresh, 10_000);
+        assert!(engine.cooldown_estimates.is_empty());
+        assert!(engine.snapshot_buffs(10_000).cards.is_empty());
+
+        // 2. Genuine apply_candidate at t=11_000 creates the 30s estimate
+        let mut apply_trig = mk_buff_ev(
+            "apply_candidate",
+            self_actor,
+            "inst_trig",
+            10208223,
+            Some(100.0),
+            Some(1000.0),
+            None,
+        );
+        apply_trig.start_ts_changed = Some(true);
+        engine.observe_monitor_buff(&apply_trig, 11_000);
+        let snap1 = engine.snapshot_buffs(11_000);
+        assert_eq!(snap1.cards.len(), 1);
+        assert!(snap1.cards[0].estimated);
+        assert!((snap1.cards[0].remaining_secs - 30.0).abs() < 0.05);
+
+        // 3. Real timed cooldown 10208233 supersedes and removes the estimate
+        let real_cd = mk_buff_ev(
+            "apply_candidate",
+            self_actor,
+            "inst_real_cd",
+            10208233,
+            Some(250.0),
+            Some(1001.0),
+            None,
+        );
+        engine.observe_monitor_buff(&real_cd, 11_200);
+        assert!(engine.cooldown_estimates.is_empty());
+
+        // 4. Same trigger echoed via oc_buffs with identical raw_start_timestamp MUST NOT
+        // re-trigger a spurious 30s estimate (blocked by seen_cooldown_triggers)!
+        let mut echo_trig = mk_buff_ev(
+            "apply_candidate",
+            self_actor,
+            "inst_trig_oc",
+            10208223,
+            Some(100.0),
+            Some(1000.0),
+            None,
+        );
+        echo_trig.bag = Some("oc_buffs".to_string());
+        echo_trig.start_ts_changed = Some(true);
+        engine.observe_monitor_buff(&echo_trig, 11_250);
+        assert!(engine.cooldown_estimates.is_empty());
+
+        // 5. Genuine refresh update (start_ts_changed = Some(true) + new raw_start_ts) at t=50_000
+        // DOES create a fresh 30s estimate!
+        let mut genuine_refresh = mk_buff_ev(
+            "update",
+            self_actor,
+            "inst_trig",
+            10208223,
+            Some(100.0),
+            Some(5000.0),
+            None,
+        );
+        genuine_refresh.start_ts_changed = Some(true);
+        engine.observe_monitor_buff(&genuine_refresh, 50_000);
+        let snap2 = engine.snapshot_buffs(50_000);
+        assert_eq!(snap2.cards.len(), 1);
+        assert!(snap2.cards[0].estimated);
+        assert!((snap2.cards[0].remaining_secs - 30.0).abs() < 0.05);
+
+        // 6. Bag-scoped invalidation (`bag: Some("ac_buffs")`, e.g. unknown_instance_opcode_99)
+        // clears both cooldown_estimates and seen_cooldown_triggers for the target actor (matching
+        // upstream `buff-monitor-feed.cjs:61`), while leaving other actors intact!
+        let other_actor = ActorId(0xC002);
+        let mut other_trig = mk_buff_ev(
+            "apply_candidate",
+            other_actor,
+            "inst_trig_other",
+            10208223,
+            Some(100.0),
+            Some(6000.0),
+            None,
+        );
+        other_trig.start_ts_changed = Some(true);
+        engine.observe_monitor_buff(&other_trig, 50_500);
+        assert!(engine.cooldown_estimates.contains_key(&(self_actor, 10208233)));
+        assert!(engine.cooldown_estimates.contains_key(&(other_actor, 10208233)));
+
+        let mut bag_inv_out = DecodedRpcOutput::default();
+        bag_inv_out.monitor_events.push(MonitorControlEvent::Invalidate {
+            target_actor_hash: Some(self_actor),
+            bag: Some("ac_buffs".to_string()),
+            reason: "unknown_instance_opcode_99".to_string(),
+        });
+        engine.ingest_decoded(1, 51_000, "2026-12-25T10:00:51.000Z", bag_inv_out);
+        assert!(!engine.cooldown_estimates.contains_key(&(self_actor, 10208233)));
+        assert!(!engine.seen_cooldown_triggers.contains_key(&(self_actor, 10208233)));
+        assert!(engine.cooldown_estimates.contains_key(&(other_actor, 10208233)));
+        assert!(engine.seen_cooldown_triggers.contains_key(&(other_actor, 10208233)));
+
+        // 7. Global bag-scoped invalidation (`target_actor_hash: None, bag: Some("ac_buffs")`)
+        // clears remaining actors' cooldown_estimates and seen_cooldown_triggers.
+        let mut global_bag_inv = DecodedRpcOutput::default();
+        global_bag_inv
+            .monitor_events
+            .push(MonitorControlEvent::Invalidate {
+                target_actor_hash: None,
+                bag: Some("ac_buffs".to_string()),
+                reason: "bag_clear".to_string(),
+            });
+        engine.ingest_decoded(2, 52_000, "2026-12-25T10:00:52.000Z", global_bag_inv);
+        assert!(engine.cooldown_estimates.is_empty());
+        assert!(engine.seen_cooldown_triggers.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bug_14_main_player_excluded_from_secondary_hp_bars() {
+        use yysls_proto::msgpack_rpc::DamageHitEvent;
+        use yysls_proto::streams::{AttributeEvent, NpcIdentityRow};
+
+        let (mut engine, tmp) = new_test_engine("bug14_main_player");
+        let s1 = ActorId(0xE014);
+        let boss = ActorId(0xB014);
+        let mp_attr = ActorId(0x1401);
+        let mp_dyn = ActorId(0x1402);
+        let mp_ctx = ActorId(0x1403);
+        let real_add = ActorId(0xA014);
+
+        let mk_attr = |actor: ActorId, cls: &str, name: &str, val: f64| AttributeEvent {
+            target_actor_hash: Some(actor),
+            target_class: Some(cls.to_string()),
+            attribute: Some(name.to_string()),
+            initial: false,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(val),
+            reason: None,
+        };
+        let mk_hit = |src: ActorId, tgt: ActorId, amount: f64| DamageHitEvent {
+            source_actor_hash: src,
+            target_actor_hash: tgt,
+            amount,
+            hurt: amount,
+            raw_skill_id: None,
+            raw_calcpoint_id: None,
+            strength: None,
+            absorbed_heal: None,
+            damage_flags: 0,
+            behit_param: String::new(),
+            sync_sub_index: None,
+            envelope_method: 0,
+        };
+
+        let ctx = EncounterIdentityContext {
+            space_hash: s1,
+            dungeon_sid: Some(286),
+            dungeon_game_id: Some(623),
+            npcs: vec![
+                NpcIdentityRow {
+                    actor_hash: boss,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(18500041),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                },
+                NpcIdentityRow {
+                    actor_hash: mp_ctx,
+                    entity_class: "MainPlayer".to_string(),
+                    npc_template_no: None,
+                    custom_value_id: None,
+                    serial_id: None,
+                    dungeon_serial_id: -1,
+                },
+            ],
+            preset: 10487,
+            decoder_proof: None,
+        };
+
+        let mut out = DecodedRpcOutput::default();
+        out.encounter_events.push(EncounterEvent::BossBattleState {
+            active: true,
+            initial: false,
+            previous_active: Some(false),
+            state_changed: true,
+            space_hash: s1,
+            context: ctx,
+        });
+        out.dynamic_npc_spawns.push(NpcIdentityRow {
+            actor_hash: mp_dyn,
+            entity_class: "MainPlayer".to_string(),
+            npc_template_no: None,
+            custom_value_id: None,
+            serial_id: None,
+            dungeon_serial_id: -1,
+        });
+        out.attribute_events
+            .push(mk_attr(boss, "Npc", "HP_MAX", 200_000_000.0));
+        out.attribute_events
+            .push(mk_attr(boss, "Npc", "HP", 180_000_000.0));
+        for (aid, cls) in [
+            (mp_attr, "MainPlayer"),
+            (mp_dyn, "Npc"),
+            (mp_ctx, "Npc"),
+            (real_add, "Npc"),
+        ] {
+            out.attribute_events
+                .push(mk_attr(aid, cls, "HP_MAX", 900_000.0));
+            out.attribute_events
+                .push(mk_attr(aid, cls, "HP", 600_000.0));
+            out.damage_events.push(mk_hit(boss, aid, 300_000.0));
+        }
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", out);
+
+        let snap = engine.snapshot_boss_hp(10_000);
+        assert_eq!(snap.secondary_bars.len(), 1);
+        assert_eq!(snap.secondary_bars[0].actor_id, real_add);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn opt_a_target_qi_state_throttles_persistence_while_preserving_hud_and_weak_transitions() {
+        let (mut engine, tmp) = new_test_engine("opt_a_qi_throttle");
+        let cap_dir = tmp.join("session_qi").join("capture");
+        fs::create_dir_all(&cap_dir).unwrap();
+        engine.session_capture_dir = Some(cap_dir.clone());
+
+        let boss = ActorId(0x9A01);
+        let send_qi = |eng: &mut LiveOverlayEngine,
+                       ord: u64,
+                       ms: i64,
+                       qi: f64,
+                       weak: bool,
+                       initial: bool| {
+            let mut out = DecodedRpcOutput::default();
+            out.encounter_events.push(EncounterEvent::TargetQiState {
+                target_actor_hash: boss,
+                current_qi: Some(qi),
+                weak: Some(weak),
+                initial,
+            });
+            eng.ingest_decoded(ord, ms, "2026-12-25T10:00:00.000Z", out);
+        };
+
+        // 1. Initial (800.0) -> persisted
+        send_qi(&mut engine, 1, 10_000, 800.0, false, true);
+        // 2. +100ms, -0.5% (796.0) -> throttled on disk, live HUD updated!
+        send_qi(&mut engine, 2, 10_100, 796.0, false, false);
+        assert_eq!(engine.boss_qi.current_qi, Some(796.0));
+        // 3. +200ms, -1.0% (792.0) -> throttled on disk, live HUD updated!
+        send_qi(&mut engine, 3, 10_200, 792.0, false, false);
+        assert_eq!(engine.boss_qi.current_qi, Some(792.0));
+        // 4. +300ms, -2.5% (780.0, >= 2% delta) -> persisted
+        send_qi(&mut engine, 4, 10_300, 780.0, false, false);
+        // 5. +400ms, -0.25% since #4 (778.0) -> throttled
+        send_qi(&mut engine, 5, 10_400, 778.0, false, false);
+        // 6. +850ms (550ms >= 500ms since #4, 777.0) -> persisted
+        send_qi(&mut engine, 6, 10_850, 777.0, false, false);
+        // 7. +900ms (only 50ms since #6), weak transitions false -> true -> persisted immediately!
+        send_qi(&mut engine, 7, 10_900, 0.0, true, false);
+        assert!(engine.boss_qi.weak);
+        // 8. +1000ms, same weak=true & 0.0 -> throttled
+        send_qi(&mut engine, 8, 11_000, 0.0, true, false);
+        // 9. +1050ms, weak transitions true -> false -> persisted immediately!
+        send_qi(&mut engine, 9, 11_050, 800.0, false, false);
+        assert!(!engine.boss_qi.weak);
+
+        let _ = engine.ledger.close();
+        let raw = fs::read_to_string(cap_dir.join("encounter-events.jsonl")).unwrap();
+        let rows: Vec<Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 5);
+        let persisted_qis: Vec<f64> = rows
+            .iter()
+            .map(|r| r.get("currentQi").and_then(Value::as_f64).unwrap())
+            .collect();
+        assert_eq!(persisted_qis, vec![800.0, 780.0, 777.0, 0.0, 800.0]);
+        assert_eq!(rows[3].get("weak").and_then(Value::as_bool), Some(true));
+        assert_eq!(rows[4].get("weak").and_then(Value::as_bool), Some(false));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn opt_a_local_runtime_slims_snapshots_and_buff_events_while_keeping_battle_json_and_builtin_full() {
+        use yysls_memory::fingerprint::GameDataProfile;
+        use yysls_memory::state_reader::TransportProtocol;
+        use yysls_proto::msgpack_rpc::{ActorStatisticRow, DamageHitEvent, LiveStatisticPayload};
+        use yysls_proto::streams::NpcIdentityRow;
+
+        let run_scenario = |tag: &str, schema_source: SchemaSource| -> (Vec<Value>, Value, Value) {
+            let (mut engine, tmp) = new_test_engine(tag);
+            let cap_dir = tmp.join("session").join("capture");
+            fs::create_dir_all(cap_dir.join("battles")).unwrap();
+            engine.session_capture_dir = Some(cap_dir.clone());
+            engine.session_meta = Some(LiveSessionMetadata {
+                session_id: format!("sess-{tag}"),
+                pid: 993_001,
+                client_build_sha256: "a".repeat(64),
+                game_data: GameDataProfile {
+                    manifest_sha256: None,
+                },
+                transport: TransportProtocol::Tcp,
+                capture_interface: "test".to_string(),
+                schema_preset: 10487,
+                schema_profile_id: "schema-10487".to_string(),
+                schema_sha256: "0".repeat(64),
+                schema_source,
+                decoder_proof: None,
+            });
+            engine.rdps = SimpleRdpsStream::new(Arc::clone(&engine.domain), None);
+            engine.rdps.set_initial_schema_preset(Some(10487));
+            engine.set_monitor_selection(vec![MonitorTargetItem {
+                key: "999111".to_string(),
+                target: "self".to_string(),
+            }]);
+
+            let space = ActorId(0xAA01);
+            let boss = ActorId(0xBB01);
+            let dps = ActorId(0xCC01);
+            let healer = ActorId(0xCC02);
+            let ctx = EncounterIdentityContext {
+                space_hash: space,
+                dungeon_sid: Some(262),
+                dungeon_game_id: Some(603),
+                npcs: vec![NpcIdentityRow {
+                    actor_hash: boss,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(117000001),
+                    custom_value_id: None,
+                    serial_id: Some(2),
+                    dungeon_serial_id: 2,
+                }],
+                preset: 10487,
+                decoder_proof: None,
+            };
+
+            let mut pull = DecodedRpcOutput::default();
+            pull.encounter_events.push(EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: space,
+                context: ctx.clone(),
+            });
+            engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", pull);
+
+            let mut ev_lin =
+                mk_buff_ev("apply_candidate", dps, "inst_lin", 1058032, Some(150.0), Some(100.0), None);
+            ev_lin.source_actor_hash = Some(healer);
+            let ev_mech =
+                mk_buff_ev("apply_candidate", boss, "inst_mech", 1810063, Some(999.0), Some(100.0), None);
+            let ev_watched =
+                mk_buff_ev("apply_candidate", dps, "inst_watch", 999111, Some(100.0), Some(100.0), None);
+            let ev_noise =
+                mk_buff_ev("apply_candidate", dps, "inst_noise", 8888888, Some(100.0), Some(100.0), None);
+            let ev_remove =
+                mk_buff_ev("remove_candidate", dps, "inst_noise", 8888888, None, None, None);
+            let ev_unk =
+                mk_buff_ev("unknown_operation", dps, "inst_unk", 7777777, None, None, None);
+
+            let mut buffs_out = DecodedRpcOutput::default();
+            for ev in [&ev_lin, &ev_mech, &ev_watched, &ev_noise, &ev_remove] {
+                buffs_out.buff_events.push(ev.clone());
+                buffs_out
+                    .monitor_events
+                    .push(MonitorControlEvent::Buff(ev.clone()));
+            }
+            engine.ingest_decoded(2, 10_100, "2026-12-25T10:00:10.100Z", buffs_out);
+
+            let mut dmg_out = DecodedRpcOutput::default();
+            dmg_out.damage_events.push(DamageHitEvent {
+                source_actor_hash: dps,
+                target_actor_hash: boss,
+                amount: 1_000_000.0,
+                hurt: 1_000_000.0,
+                raw_skill_id: Some(20202006),
+                raw_calcpoint_id: None,
+                strength: None,
+                absorbed_heal: None,
+                damage_flags: 0,
+                behit_param: String::new(),
+                sync_sub_index: None,
+                envelope_method: 0,
+            });
+            dmg_out
+                .statistics
+                .push(StatisticRpc::Live(LiveStatisticPayload {
+                    npc_no: 152,
+                    stat_type: 1,
+                    time_cost_seconds: 0.0,
+                    actors: vec![
+                        ActorStatisticRow {
+                            id_hash: dps,
+                            damage: 1_000_000.0,
+                            heal: 0.0,
+                            absorb_dmg: 0.0,
+                        },
+                        ActorStatisticRow {
+                            id_hash: healer,
+                            damage: 0.0,
+                            heal: 0.0,
+                            absorb_dmg: 0.0,
+                        },
+                    ],
+                }));
+            engine.ingest_decoded(3, 15_000, "2026-12-25T10:00:15.000Z", dmg_out);
+
+            let mut unk_and_end = DecodedRpcOutput::default();
+            unk_and_end.buff_events.push(ev_unk.clone());
+            unk_and_end
+                .monitor_events
+                .push(MonitorControlEvent::Buff(ev_unk));
+            unk_and_end
+                .encounter_events
+                .push(EncounterEvent::BossBattleState {
+                    active: false,
+                    initial: false,
+                    previous_active: Some(true),
+                    state_changed: true,
+                    space_hash: space,
+                    context: ctx,
+                });
+            engine.ingest_decoded(4, 20_000, "2026-12-25T10:00:20.000Z", unk_and_end);
+            let _ = engine.ledger.close();
+
+            let buff_rows: Vec<Value> = fs::read_to_string(cap_dir.join("buff-events.jsonl"))
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let bdir = cap_dir.join("battles").join(format!("sess-{tag}-001"));
+            let snap_row: Value = serde_json::from_str(
+                fs::read_to_string(bdir.join("snapshots.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap(),
+            )
+            .unwrap();
+            let battle_doc: Value =
+                serde_json::from_slice(&fs::read(bdir.join("battle.json")).unwrap()).unwrap();
+            let _ = fs::remove_dir_all(&tmp);
+            (buff_rows, snap_row, battle_doc)
+        };
+
+        // LocalRuntime: noise apply_candidate (8888888) dropped; relevant buffs + remove + unknown kept;
+        // snapshots.jsonl slims transfers/reasons to [] while battle.json keeps full transfers!
+        let (local_buffs, local_snap, local_battle) =
+            run_scenario("local_slim", SchemaSource::LocalRuntime);
+        assert_eq!(local_buffs.len(), 5);
+        assert!(!local_buffs.iter().any(|r| {
+            r.get("kind").and_then(Value::as_str) == Some("apply_candidate")
+                && r.get("buffNo").and_then(Value::as_u64) == Some(8888888)
+        }));
+        assert!(local_buffs
+            .iter()
+            .any(|r| r.get("buffNo").and_then(Value::as_u64) == Some(1058032)));
+        assert!(local_buffs
+            .iter()
+            .any(|r| r.get("buffNo").and_then(Value::as_u64) == Some(1810063)));
+        assert!(local_buffs
+            .iter()
+            .any(|r| r.get("buffNo").and_then(Value::as_u64) == Some(999111)));
+        assert!(local_buffs
+            .iter()
+            .any(|r| r.get("kind").and_then(Value::as_str) == Some("remove_candidate")));
+        assert!(local_buffs
+            .iter()
+            .any(|r| r.get("kind").and_then(Value::as_str) == Some("unknown_operation")));
+        assert_eq!(
+            local_snap
+                .pointer("/attribution/transfers")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(
+            local_snap
+                .pointer("/attribution/reasons")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert!(
+            local_battle
+                .pointer("/attribution/transfers")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+        );
+
+        // Builtin (upload-eligible): 100% full fidelity (noise buff AND snapshot transfers preserved!)
+        let (builtin_buffs, builtin_snap, builtin_battle) =
+            run_scenario("builtin_full", SchemaSource::Builtin);
+        assert_eq!(builtin_buffs.len(), 6);
+        assert!(builtin_buffs.iter().any(|r| {
+            r.get("kind").and_then(Value::as_str) == Some("apply_candidate")
+                && r.get("buffNo").and_then(Value::as_u64) == Some(8888888)
+        }));
+        assert!(
+            builtin_snap
+                .pointer("/attribution/transfers")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+        );
+        assert!(
+            builtin_battle
+                .pointer("/attribution/transfers")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+        );
+    }
+
+    #[test]
+    fn opt_b_healer_school_classification_prefers_healer_when_heal_exceeds_damage() {
+        use yysls_proto::msgpack_rpc::{
+            ActorStatisticRow, DamageHitEvent, LiveStatisticPayload, NumberTipEvent,
+        };
+        use yysls_proto::streams::NpcIdentityRow;
+
+        let (mut engine, tmp) = new_test_engine("opt_b_healer_school");
+        let cap_dir = tmp.join("session_healer").join("capture");
+        fs::create_dir_all(cap_dir.join("battles")).unwrap();
+        engine.session_capture_dir = Some(cap_dir.clone());
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+        engine.capture_live = true;
+
+        let space = ActorId(0xB001);
+        let boss = ActorId(0xB900);
+        let p_healer = ActorId(0xB101); // 楚伯玉: 4.4M heal (明川药典) / 0.95M dmg (积矩九剑)
+        let p_dps = ActorId(0xB102); // DPS: 30M dmg (积矩九剑) / 0.3M self-heal
+        let p_pure_healer = ActorId(0xB103); // 0 dmg / 2M heal (千香引魂蛊 via number_tips)
+        let p_behit_healer = ActorId(0xB104); // heal skill via damage_events (Behit)
+
+        let ctx = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(284),
+            dungeon_game_id: Some(623),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800014),
+                custom_value_id: None,
+                serial_id: Some(1),
+                dungeon_serial_id: 1,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+
+        let mut pull = DecodedRpcOutput::default();
+        pull.encounter_events.push(EncounterEvent::BossBattleState {
+            active: true,
+            initial: false,
+            previous_active: Some(false),
+            state_changed: true,
+            space_hash: space,
+            context: ctx.clone(),
+        });
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", pull);
+
+        let mk_hit = |src: ActorId, tgt: ActorId, skill_id: i64, amount: f64| DamageHitEvent {
+            source_actor_hash: src,
+            target_actor_hash: tgt,
+            amount,
+            hurt: amount,
+            raw_skill_id: Some(skill_id),
+            raw_calcpoint_id: None,
+            strength: None,
+            absorbed_heal: None,
+            damage_flags: 0,
+            behit_param: String::new(),
+            sync_sub_index: None,
+            envelope_method: 0,
+        };
+
+        let mut combat_out = DecodedRpcOutput::default();
+        // Both p_healer and p_dps deal damage with 积矩九剑 (20202006)
+        combat_out
+            .damage_events
+            .push(mk_hit(p_healer, boss, 20202006, 950_000.0));
+        combat_out
+            .damage_events
+            .push(mk_hit(p_dps, boss, 20202006, 30_000_000.0));
+        // p_behit_healer heals via Behit damage_events (e.g. 婴母 heal target with 20602103)
+        combat_out
+            .damage_events
+            .push(mk_hit(p_behit_healer, p_dps, 20602103, 1_500_000.0));
+        // p_healer heals with 明川药典 (20301126), p_dps does small heal, p_pure_healer uses 千香引魂蛊 (20602103)
+        combat_out.number_tips.push(NumberTipEvent {
+            kind: "hp-heal-number-tip".to_string(),
+            source_actor_hash: Some(p_healer),
+            target_actor_hash: Some(p_dps),
+            amount: 4_400_000.0,
+            raw_skill_id: Some("20301126".to_string()),
+            reason: None,
+            sync_id: 880_462_235,
+            sync_sub_index: Some(0),
+        });
+        combat_out.number_tips.push(NumberTipEvent {
+            kind: "hp-heal-number-tip".to_string(),
+            source_actor_hash: Some(p_dps),
+            target_actor_hash: Some(p_dps),
+            amount: 300_000.0,
+            raw_skill_id: Some("20301126".to_string()),
+            reason: None,
+            sync_id: 880_462_235,
+            sync_sub_index: Some(1),
+        });
+        combat_out.number_tips.push(NumberTipEvent {
+            kind: "hp-heal-number-tip".to_string(),
+            source_actor_hash: Some(p_pure_healer),
+            target_actor_hash: Some(p_dps),
+            amount: 2_000_000.0,
+            raw_skill_id: Some("20602103".to_string()),
+            reason: None,
+            sync_id: 880_462_235,
+            sync_sub_index: Some(2),
+        });
+        combat_out
+            .statistics
+            .push(StatisticRpc::Live(LiveStatisticPayload {
+                npc_no: 157,
+                stat_type: 1,
+                time_cost_seconds: 0.0,
+                actors: vec![
+                    ActorStatisticRow {
+                        id_hash: p_healer,
+                        damage: 950_000.0,
+                        heal: 4_400_000.0,
+                        absorb_dmg: 0.0,
+                    },
+                    ActorStatisticRow {
+                        id_hash: p_dps,
+                        damage: 30_000_000.0,
+                        heal: 300_000.0,
+                        absorb_dmg: 0.0,
+                    },
+                    ActorStatisticRow {
+                        id_hash: p_pure_healer,
+                        damage: 0.0,
+                        heal: 2_000_000.0,
+                        absorb_dmg: 0.0,
+                    },
+                    ActorStatisticRow {
+                        id_hash: p_behit_healer,
+                        damage: 0.0,
+                        heal: 1_500_000.0,
+                        absorb_dmg: 0.0,
+                    },
+                ],
+            }));
+        engine.ingest_decoded(2, 20_000, "2026-12-25T10:00:20.000Z", combat_out);
+
+        assert_eq!(engine.primary_school_for(p_healer).0, "明川药典");
+        assert_eq!(engine.primary_school_for(p_dps).0, "积矩九剑");
+        assert_eq!(engine.primary_school_for(p_pure_healer).0, "千香引魂蛊");
+        assert_eq!(engine.primary_school_for(p_behit_healer).0, "千香引魂蛊");
+
+        let dps_snap = engine.snapshot_dps(20_000);
+        let cur = dps_snap.current.expect("current fight");
+        let row_healer = cur.rows.iter().find(|r| r.actor_id == Some(p_healer)).unwrap();
+        let row_dps = cur.rows.iter().find(|r| r.actor_id == Some(p_dps)).unwrap();
+        let row_pure = cur
+            .rows
+            .iter()
+            .find(|r| r.actor_id == Some(p_pure_healer))
+            .unwrap();
+        assert_eq!(row_healer.school_name, "明川药典");
+        assert_eq!(row_dps.school_name, "积矩九剑");
+        assert_eq!(row_pure.school_name, "千香引魂蛊");
+
+        // End fight -> verify battle.json coverage.encounterSchools also classifies p_healer as 明川药典!
+        let mut end = DecodedRpcOutput::default();
+        end.encounter_events.push(EncounterEvent::BossBattleState {
+            active: false,
+            initial: false,
+            previous_active: Some(true),
+            state_changed: true,
+            space_hash: space,
+            context: ctx,
+        });
+        engine.ingest_decoded(3, 25_000, "2026-12-25T10:00:25.000Z", end);
+        let _ = engine.ledger.close();
+
+        let battle_doc: Value = serde_json::from_slice(
+            &fs::read(cap_dir.join("battles/sess-hd-20261225-001/battle.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            battle_doc
+                .pointer(&format!(
+                    "/attribution/coverage/encounterSchools/{}/liupaiName",
+                    p_healer.to_hex_16()
+                ))
+                .and_then(Value::as_str),
+            Some("明川药典")
+        );
+        assert_eq!(
+            battle_doc
+                .pointer(&format!(
+                    "/attribution/coverage/encounterSchools/{}/liupaiName",
+                    p_dps.to_hex_16()
+                ))
+                .and_then(Value::as_str),
+            Some("积矩九剑")
+        );
+        assert_eq!(
+            battle_doc
+                .pointer(&format!(
+                    "/attribution/coverage/encounterSchools/{}/liupaiName",
+                    p_pure_healer.to_hex_16()
+                ))
+                .and_then(Value::as_str),
+            Some("千香引魂蛊")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -512,6 +512,102 @@ struct SchoolRawEntry {
     placeholder: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct KungfuChannelsFile {
+    #[serde(rename = "byKungfu", default)]
+    by_kungfu: FxHashMap<String, KungfuChannelBaseEntry>,
+    #[serde(rename = "bySkill", default)]
+    by_skill: FxHashMap<String, KungfuChannelSkillEntry>,
+    #[serde(rename = "byCalcpoint", default)]
+    by_calcpoint: FxHashMap<String, KungfuChannelSkillEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KungfuChannelBaseEntry {
+    #[serde(rename = "baseKungfuId")]
+    base_kungfu_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct KungfuChannelSkillEntry {
+    #[serde(rename = "kungfuIds", default)]
+    kungfu_ids: Vec<i64>,
+}
+
+const DEFAULT_SCHOOL_COLOR_RGB: u32 = 0x7c96b4;
+
+/// Distinct non-gray display colors for playable schools whose `overlay-schools.json`
+/// entry carries `"color": null` (applied at load time without modifying byte-exact resources).
+fn fallback_school_color_rgb(school_id: u32) -> Option<u32> {
+    match school_id {
+        20902 => Some(0xe5a95c), // 悬身拳法 (破竹·樽)
+        20503 => Some(0x68b8c9), // 断水双诀 (破竹·樽)
+        20304 => Some(0x7fd68a), // 明川药典 variant (matches 10301)
+        20305 => Some(0x4fbf9a), // 青山执笔 variant (matches 10302)
+        _ => None,
+    }
+}
+
+/// Verified missing weapon skills & exclusive placeholder-mapped skills observed in
+/// 2026-12-25 raid captures (only applied when not already mapped in `overlay-schools.json`).
+const VERIFIED_SKILL_REMEDIATIONS: &[(i64, i64)] = &[
+    // Missing weapon skills
+    (20101101, 10201),  // 九曲惊神枪 (alongside 20101105/06/07 -> 10201)
+    (20201108, 10102),  // 无名剑法 (alongside 20201107/10/13 -> 10102)
+    (20201109, 10102),  // 无名剑法
+    (20201111, 10102),  // 无名剑法
+    (20201112, 10102),  // 无名剑法
+    (20301123, 10301),  // 明川药典 (heal skill alongside 20301120/21/22/25/26 -> 10301)
+    (20301124, 10301),  // 明川药典
+    (20503002, 20503),  // 断水双诀 (alongside 20503006/07/101..207 -> 20503)
+    (20503003, 20503),  // 断水双诀
+    // Placeholder-mapped skills verified exclusive to one school in production captures
+    (20901005, 20901),  // 天志垂象 (cp 2090112001 / 2090100501; placeholder 20900 in overlay-schools)
+    (20901120, 20901),  // 天志垂象 (calcpoint prefix for 2090112001)
+    (209010041, 20901), // 天志垂象 (cp 2090100411/12; placeholder 20900 in overlay-schools)
+    (209020061, 20902), // 悬身拳法 (cp 2090200602; placeholder 20900; 20902006300..304 -> 20902)
+    (20601005, 20601),  // 九重春色 (cp 2060100501; placeholder 20600; 20601005300..304 -> 20601)
+];
+
+fn collect_ambiguous_display_ids(
+    display: &RdpsDisplayOverlay,
+    skills: &mut FxHashSet<i64>,
+    calcpoints: &mut FxHashSet<i64>,
+) {
+    for (&sk_id, mapping) in &display.skills {
+        if mapping.kungfu_ids.len() > 1 {
+            skills.insert(sk_id);
+        }
+    }
+    for (&cp_id, mapping) in &display.calcpoints {
+        if mapping.kungfu_ids.len() > 1 {
+            calcpoints.insert(cp_id);
+        }
+    }
+}
+
+fn unique_school_for_kungfu_ids<'a>(
+    kungfu_ids: &[i64],
+    kf_to_base: &FxHashMap<i64, i64>,
+    by_key: &'a FxHashMap<i64, SchoolPresentation>,
+) -> Option<&'a SchoolPresentation> {
+    let mut matched: Option<&'a SchoolPresentation> = None;
+    for &kf_id in kungfu_ids {
+        let Some(&base_id) = kf_to_base.get(&kf_id) else {
+            continue;
+        };
+        let Some(pres) = by_key.get(&base_id) else {
+            continue;
+        };
+        match matched {
+            None => matched = Some(pres),
+            Some(prev) if prev.id == pres.id => {}
+            Some(_) => return None,
+        }
+    }
+    matched
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchoolPresentation {
     pub id: u32,
@@ -525,11 +621,43 @@ pub struct OverlaySchoolsCatalog {
     pub colored_schools: Vec<SchoolPresentation>,
     by_key: FxHashMap<i64, SchoolPresentation>,
     by_skill: FxHashMap<i64, SchoolPresentation>,
+    by_calcpoint: FxHashMap<i64, SchoolPresentation>,
     display_20261225: Option<RdpsDisplayOverlay>,
 }
 
 impl OverlaySchoolsCatalog {
-    pub fn load(resources_dir: &Path) -> Result<Self> {
+    fn is_healer_school_id(id: i64) -> bool {
+        matches!(
+            id,
+            10301
+                | 20304
+                | 20602
+                | 103010..=103015
+                | 206020..=206025
+                | 10301010..=10301042
+                | 20602010..=20602032
+        )
+    }
+
+    /// Returns `true` when `key` identifies a healer school (`明川药典` `10301`/`20304` or
+    /// `千香引魂蛊` `20602`, including variant keys or exact Chinese school names).
+    pub fn is_healer_school_key(key: &str) -> bool {
+        let trimmed = key.trim();
+        if matches!(
+            trimmed,
+            "10301" | "20304" | "20602" | "明川药典" | "千香引魂蛊"
+        ) {
+            return true;
+        }
+        trimmed
+            .parse::<i64>()
+            .is_ok_and(Self::is_healer_school_id)
+    }
+
+    fn load_internal(
+        resources_dir: &Path,
+        display_20261225: Option<RdpsDisplayOverlay>,
+    ) -> Result<Self> {
         let path = resources_dir.join("config/overlay-schools.json");
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
@@ -542,17 +670,18 @@ impl OverlaySchoolsCatalog {
             if entry.placeholder {
                 continue;
             }
-            let rgb = entry
+            let resolved_color = entry
                 .color
                 .as_deref()
                 .and_then(parse_hex_rgb)
-                .unwrap_or(0x7c96b4);
+                .or_else(|| fallback_school_color_rgb(entry.id));
+            let rgb = resolved_color.unwrap_or(DEFAULT_SCHOOL_COLOR_RGB);
             let pres = SchoolPresentation {
                 id: entry.id,
                 name: entry.name,
                 color_rgb: rgb,
             };
-            if entry.color.is_some() {
+            if resolved_color.is_some() {
                 unique.entry(entry.id).or_insert_with(|| pres.clone());
             }
             if let Ok(key_num) = k.parse::<i64>() {
@@ -565,19 +694,109 @@ impl OverlaySchoolsCatalog {
                 by_skill.insert(sk_id, pres.clone());
             }
         }
+
+        // Collect ambiguous shared skills/calcpoints from 20261225 display overlay (e.g. shared 横刀
+        // skills like 20801010) so runtime remediation never forces them into a single school.
+        let mut ambiguous_skills: FxHashSet<i64> = FxHashSet::default();
+        let mut ambiguous_calcpoints: FxHashSet<i64> = FxHashSet::default();
+        if let Some(d) = display_20261225.as_ref() {
+            collect_ambiguous_display_ids(d, &mut ambiguous_skills, &mut ambiguous_calcpoints);
+        } else if let Ok(d) = RdpsDisplayOverlay::load(resources_dir) {
+            collect_ambiguous_display_ids(&d, &mut ambiguous_skills, &mut ambiguous_calcpoints);
+        }
+
+        // Runtime remediation from `config/kungfu-attribute-channels.json` (best-effort if absent):
+        // resolves dangling school IDs (e.g. 20201006 -> 10003 => 10102 无名剑法), exclusive
+        // placeholder-mapped skills, and unambiguous calcpoints (e.g. 2038001 -> 10101 积矩九剑).
+        let mut by_calcpoint = FxHashMap::default();
+        let channels_path = resources_dir.join("config/kungfu-attribute-channels.json");
+        if let Ok(channels_raw) = std::fs::read_to_string(&channels_path) {
+            if let Ok(channels) = serde_json::from_str::<KungfuChannelsFile>(&channels_raw) {
+                let mut kf_to_base: FxHashMap<i64, i64> = FxHashMap::default();
+                for (kf_str, entry) in channels.by_kungfu {
+                    if let Ok(kf_id) = kf_str.parse::<i64>() {
+                        kf_to_base.insert(kf_id, entry.base_kungfu_id);
+                    }
+                }
+                for (sk_str, entry) in channels.by_skill {
+                    let Ok(sk_id) = sk_str.parse::<i64>() else {
+                        continue;
+                    };
+                    if by_skill.contains_key(&sk_id) || ambiguous_skills.contains(&sk_id) {
+                        continue;
+                    }
+                    if let Some(pres) =
+                        unique_school_for_kungfu_ids(&entry.kungfu_ids, &kf_to_base, &by_key)
+                    {
+                        by_skill.insert(sk_id, pres.clone());
+                    }
+                }
+                for (cp_str, entry) in channels.by_calcpoint {
+                    let Ok(cp_id) = cp_str.parse::<i64>() else {
+                        continue;
+                    };
+                    if ambiguous_calcpoints.contains(&cp_id) {
+                        continue;
+                    }
+                    if let Some(pres) =
+                        unique_school_for_kungfu_ids(&entry.kungfu_ids, &kf_to_base, &by_key)
+                    {
+                        by_calcpoint.insert(cp_id, pres.clone());
+                    }
+                }
+            }
+        }
+
+        for &(sk_id, school_key) in VERIFIED_SKILL_REMEDIATIONS {
+            if !by_skill.contains_key(&sk_id) && !ambiguous_skills.contains(&sk_id) {
+                if let Some(pres) = by_key.get(&school_key) {
+                    by_skill.insert(sk_id, pres.clone());
+                }
+            }
+        }
+
         Ok(Self {
             total_entries,
             colored_schools: unique.into_values().collect(),
             by_key,
             by_skill,
-            display_20261225: None,
+            by_calcpoint,
+            display_20261225,
         })
     }
 
+    pub fn load(resources_dir: &Path) -> Result<Self> {
+        Self::load_internal(resources_dir, None)
+    }
+
     pub fn load_with_20261225_overlay(resources_dir: &Path) -> Result<Self> {
-        let mut catalog = Self::load(resources_dir)?;
-        catalog.display_20261225 = Some(RdpsDisplayOverlay::load(resources_dir)?);
-        Ok(catalog)
+        let display = RdpsDisplayOverlay::load(resources_dir)?;
+        Self::load_internal(resources_dir, Some(display))
+    }
+
+    /// Look up `SchoolPresentation` by numeric school key (including 2026-12-25 overlay keys)
+    /// or exact Chinese display name.
+    pub fn presentation_for_key(&self, key: &str) -> Option<SchoolPresentation> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(num) = trimmed.parse::<i64>() {
+            return self
+                .by_key
+                .get(&num)
+                .or_else(|| self.display_20261225.as_ref().and_then(|d| d.kungfu.get(&num)))
+                .cloned();
+        }
+        self.colored_schools
+            .iter()
+            .find(|s| s.name == trimmed)
+            .cloned()
+            .or_else(|| {
+                self.display_20261225
+                    .as_ref()
+                    .and_then(|d| d.kungfu.values().find(|s| s.name == trimmed).cloned())
+            })
     }
 
     pub fn lookup_skill(
@@ -591,8 +810,48 @@ impl OverlaySchoolsCatalog {
             }
         }
         if let Some(cp) = raw_calcpoint_id {
-            if let Some(p) = self.by_skill.get(&(cp / 100)) {
+            if let Some(p) = self.by_calcpoint.get(&cp) {
                 return Some(p);
+            }
+            if cp > 0 {
+                if let Some(p) = self.by_skill.get(&(cp / 100)) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a healer school (`明川药典` `10301`/`20304` or `千香引魂蛊` `20602`) from a skill
+    /// or calcpoint ID. Non-healer skills always return `None`.
+    pub fn lookup_heal_school(
+        &self,
+        raw_skill_id: Option<i64>,
+        raw_calcpoint_id: Option<i64>,
+    ) -> Option<SchoolPresentation> {
+        if let Some(pres) = self.lookup_skill(raw_skill_id, raw_calcpoint_id) {
+            return Self::is_healer_school_id(pres.id as i64).then(|| pres.clone());
+        }
+        // Verified healer-only prefix fallback for unmapped heal sub-skills (strictly excludes
+        // shared fan/umbrella attacks such as 20301001..007, 20301106, and 20602006..008).
+        let candidates = [
+            raw_skill_id,
+            raw_calcpoint_id.filter(|&cp| cp > 0).map(|cp| cp / 100),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            let school_key = match cand {
+                20301050..=20301099
+                | 20301100..=20301105
+                | 20301107..=20301199
+                | 20301200..=20301299
+                | 20304000..=20304999 => Some(10301),
+                20602050..=20602299 => Some(20602),
+                _ => None,
+            };
+            if let Some(key) = school_key {
+                if let Some(pres) = self.by_key.get(&key) {
+                    return Some(pres.clone());
+                }
             }
         }
         None
@@ -970,6 +1229,148 @@ mod tests {
                 .expect("legacy prefix fallback still works for legacy fights");
             assert_eq!(leg_prefix.id, 20801);
         }
+    }
+
+    #[test]
+    fn overlay_schools_catalog_remediation_colors_and_heal_schools() {
+        let dir = resolve_resources_dir().expect("resources dir");
+        let schools = OverlaySchoolsCatalog::load_with_20261225_overlay(&dir)
+            .expect("load overlay-schools with 20261225 overlay");
+        let hd_sha = Some(RDPS_20261225_MANIFEST_SHA256);
+
+        // 1. Dangling school ID 10003 remediated via kungfu-attribute-channels.json -> 无名剑法 (10102)
+        for sk in [20201006, 20201201, 20201202, 20201203] {
+            let p = schools
+                .lookup_skill(Some(sk), None)
+                .unwrap_or_else(|| panic!("skill {sk} should resolve to 无名剑法"));
+            assert_eq!(p.id, 10102);
+            assert_eq!(p.name, "无名剑法");
+            assert_eq!(p.color_rgb, 0x8fc7ee);
+            let p_hd = schools
+                .lookup_skill_for_game_data(hd_sha, Some(sk), None, None)
+                .expect("20201006 family should also resolve under 20261225");
+            assert_eq!(p_hd.id, 10102);
+        }
+
+        // 2. Missing weapon skills remediated
+        let spear = schools
+            .lookup_skill(Some(20101101), Some(2010110101))
+            .expect("20101101 should resolve to 九曲惊神枪");
+        assert_eq!(spear.id, 10201);
+        assert_eq!(spear.name, "九曲惊神枪");
+
+        for sk in [20201108, 20201109, 20201111, 20201112] {
+            let p = schools
+                .lookup_skill(Some(sk), None)
+                .unwrap_or_else(|| panic!("skill {sk} should resolve to 无名剑法"));
+            assert_eq!(p.id, 10102);
+            assert_eq!(p.name, "无名剑法");
+        }
+
+        for sk in [20503002, 20503003] {
+            let p = schools
+                .lookup_skill(Some(sk), None)
+                .unwrap_or_else(|| panic!("skill {sk} should resolve to 断水双诀"));
+            assert_eq!(p.id, 20503);
+            assert_eq!(p.name, "断水双诀");
+            assert_ne!(p.color_rgb, DEFAULT_SCHOOL_COLOR_RGB);
+        }
+
+        // 3. Exclusive placeholder-mapped skills remediated
+        let fist_20901 = schools
+            .lookup_skill(Some(20901005), Some(2090112001))
+            .expect("20901005 should resolve to 天志垂象");
+        assert_eq!(fist_20901.id, 20901);
+        assert_eq!(fist_20901.name, "天志垂象");
+
+        let fist_20901_b = schools
+            .lookup_skill(Some(209010041), None)
+            .expect("209010041 should resolve to 天志垂象");
+        assert_eq!(fist_20901_b.id, 20901);
+
+        let fist_20902 = schools
+            .lookup_skill(Some(209020061), Some(2090200602))
+            .expect("209020061 should resolve to 悬身拳法");
+        assert_eq!(fist_20902.id, 20902);
+        assert_eq!(fist_20902.name, "悬身拳法");
+        assert_ne!(fist_20902.color_rgb, DEFAULT_SCHOOL_COLOR_RGB);
+
+        let umbrella_20601 = schools
+            .lookup_skill(Some(20601005), Some(2060100501))
+            .expect("20601005 should resolve to 九重春色");
+        assert_eq!(umbrella_20601.id, 20601);
+        assert_eq!(umbrella_20601.name, "九重春色");
+
+        // Shared umbrella basic attack stays None unless calcpoint disambiguates
+        assert_eq!(schools.lookup_skill(Some(20601001), Some(2060100101)), None);
+        let umbrella_cp = schools
+            .lookup_skill(Some(20601001), Some(2060111201))
+            .expect("20601001 with 2060111201 calcpoint resolves via cp/100 to 九重春色");
+        assert_eq!(umbrella_cp.id, 20601);
+
+        // Unambiguous calcpoint from kungfu-attribute-channels.json resolves even when rawSkillId <= 0
+        let bleed_cp = schools
+            .lookup_skill(Some(-1), Some(2038001))
+            .expect("calcpoint 2038001 should resolve to 积矩九剑");
+        assert_eq!(bleed_cp.id, 10101);
+        assert_eq!(bleed_cp.name, "积矩九剑");
+
+        // Shared 横刀 20801010 remains None (never falsely forced to 20801)
+        assert_eq!(schools.lookup_skill(Some(20801010), None), None);
+
+        // 4. Distinct non-gray colors for 20902 (悬身拳法) & 20503 (断水双诀) and presentation_for_key
+        let p_20902 = schools
+            .presentation_for_key("20902")
+            .expect("presentation for 20902");
+        assert_eq!(p_20902.name, "悬身拳法");
+        assert_ne!(p_20902.color_rgb, DEFAULT_SCHOOL_COLOR_RGB);
+
+        let p_20503 = schools
+            .presentation_for_key("20503")
+            .expect("presentation for 20503");
+        assert_eq!(p_20503.name, "断水双诀");
+        assert_ne!(p_20503.color_rgb, DEFAULT_SCHOOL_COLOR_RGB);
+        assert_ne!(p_20902.color_rgb, p_20503.color_rgb);
+
+        let p_20802 = schools
+            .presentation_for_key("20802")
+            .expect("presentation for 20261225 overlay key 20802");
+        assert_eq!(p_20802.name, "苍江忽渺");
+
+        // 5. Healer school keys & lookup_heal_school
+        assert!(OverlaySchoolsCatalog::is_healer_school_key("10301"));
+        assert!(OverlaySchoolsCatalog::is_healer_school_key("20304"));
+        assert!(OverlaySchoolsCatalog::is_healer_school_key("20602"));
+        assert!(OverlaySchoolsCatalog::is_healer_school_key("明川药典"));
+        assert!(OverlaySchoolsCatalog::is_healer_school_key("千香引魂蛊"));
+        assert!(!OverlaySchoolsCatalog::is_healer_school_key("10101"));
+        assert!(!OverlaySchoolsCatalog::is_healer_school_key("10302"));
+        assert!(!OverlaySchoolsCatalog::is_healer_school_key("20601"));
+
+        for sk in [20301126, 20301055, 20301120, 20301101, 20301123] {
+            let heal = schools
+                .lookup_heal_school(Some(sk), None)
+                .unwrap_or_else(|| panic!("heal skill {sk} should resolve to 明川药典"));
+            assert_eq!(heal.id, 10301);
+            assert_eq!(heal.name, "明川药典");
+        }
+        // Unlisted 明川药典 heal sub-skill resolves via verified heal prefix fallback
+        let heal_prefix = schools
+            .lookup_heal_school(Some(20301129), None)
+            .expect("unlisted 20301129 heal skill should resolve to 明川药典");
+        assert_eq!(heal_prefix.id, 10301);
+
+        let heal_umbrella = schools
+            .lookup_heal_school(Some(20602103), Some(2060210301))
+            .expect("20602103 should resolve to 千香引魂蛊");
+        assert_eq!(heal_umbrella.id, 20602);
+        assert_eq!(heal_umbrella.name, "千香引魂蛊");
+
+        // Non-healer fan & DPS skills must return None from lookup_heal_school
+        assert_eq!(schools.lookup_heal_school(Some(20301001), None), None);
+        assert_eq!(schools.lookup_heal_school(Some(20301106), None), None);
+        assert_eq!(schools.lookup_heal_school(Some(20201006), None), None);
+        assert_eq!(schools.lookup_heal_school(Some(20601005), None), None);
     }
 
     #[test]

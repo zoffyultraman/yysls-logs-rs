@@ -473,7 +473,10 @@ fn main() {
                                 buff: engine.snapshot_buffs(now),
                                 boss: engine.snapshot_boss_hp(now),
                             };
-                            cd_active.store(engine.has_active_countdowns(now), Ordering::Relaxed);
+                            cd_active.store(
+                                bundle.boss.qi_weak || !bundle.buff.cards.is_empty(),
+                                Ordering::Relaxed,
+                            );
                             if let Ok(mut slot) = latest_slot.lock() {
                                 // Preserve any unconsumed DPS snapshot when coalescing a Buff-only tick
                                 let merged_dps = bundle

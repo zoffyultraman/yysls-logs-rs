@@ -15,7 +15,7 @@ mod tests {
     };
     use crate::session_store::{
         IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, normalize_windows_path,
-        scan_sessions,
+        prune_old_completed_sessions, scan_sessions,
     };
     use crate::yylogs_pack::{
         PARSED_META_FILE, PARSED_MODE, SourceReader, UploadFormatLimits, YylogsPackageBuilder,
@@ -1835,6 +1835,574 @@ mod tests {
         assert!(
             buff_sec["items"][0].get("stacks").is_none(),
             "legacy fight must not emit stacks on buffRows"
+        );
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn preparser_parses_string_damage_flags_and_ids_matching_integer_replay() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let act_cfg = ActivityLeadInsConfig::load(&res_dir).unwrap();
+
+        let hd_20261225 = "fd03a960ec1d04795e420cb9f11eb40c6d3bd5d673409edac2821660de43c78d";
+        let sid = "sess-str-flags-replay";
+        let space = "dddd000000000031";
+        let dps = "aaaa000000000031";
+        let healer = "bbbb000000000032";
+        let boss = "cccc000000000039";
+        let f1_start = "2026-12-25T11:00:00.000Z";
+        let f1_end = "2026-12-25T11:00:12.000Z";
+
+        let source_v49 = json!({
+            "sessionId": sid,
+            "mode": "live",
+            "gameData": { "manifestSha256": hd_20261225 }
+        });
+        let identity_ctx = json!({
+            "spaceHash": space,
+            "dungeonSid": 278,
+            "dungeonGameId": 620,
+            "preset": 10487,
+            "npcs": [{
+                "actorHash": boss,
+                "entityClass": "Npc",
+                "npcTemplateNo": 24800015,
+                "customValueId": Value::Null,
+                "serialId": 6,
+                "dungeonSerialId": 6
+            }]
+        });
+
+        let build_variant = |capture: &Path, as_strings: bool| {
+            fs::create_dir_all(capture.join("battles/001")).unwrap();
+            atomic_write_json(
+                &capture.join("battles/001/battle.json"),
+                &json!({
+                    "schemaVersion": 1,
+                    "id": "b-str-flags",
+                    "status": "completed",
+                    "source": source_v49,
+                    "clock": {
+                        "startObservedAt": f1_start,
+                        "endObservedAt": f1_end,
+                        "spaceHash": space,
+                        "npcNo": 155,
+                        "timingBasis": "server-boss-battle-state",
+                        "identityContext": identity_ctx
+                    },
+                    "statistics": {
+                        "observedAt": f1_end,
+                        "npcNo": 155,
+                        "timeCostSeconds": 12.0,
+                        "actors": [
+                            { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                            { "idHash": healer, "damage": 0.0, "heal": 5000.0, "absorbDmg": 0.0, "dead": 0 }
+                        ]
+                    }
+                }),
+            )
+            .unwrap();
+
+            let mut lw = LedgerWriter::new();
+            lw.append_json(
+                &capture.join("battles/index.jsonl"),
+                &json!({ "id": "b-str-flags", "path": "001", "startObservedAt": f1_start }),
+            )
+            .unwrap();
+            lw.append_json(
+                &capture.join("battles/001/statistics.jsonl"),
+                &json!({
+                    "source": source_v49,
+                    "observedAt": f1_end,
+                    "transportRecordOrdinal": 50,
+                    "npcNo": 155,
+                    "timeCostSeconds": 12.0,
+                    "actors": [
+                        { "idHash": dps, "damage": 10000.0, "heal": 0.0, "absorbDmg": 0.0, "dead": 0 },
+                        { "idHash": healer, "damage": 0.0, "heal": 5000.0, "absorbDmg": 0.0, "dead": 0 }
+                    ]
+                }),
+            )
+            .unwrap();
+            lw.append_json(
+                &capture.join("encounter-events.jsonl"),
+                &json!({
+                    "source": source_v49,
+                    "observedAt": f1_start,
+                    "transportRecordOrdinal": 1,
+                    "kind": "boss-battle-state",
+                    "active": true, "initial": false, "previousActive": false, "stateChanged": true,
+                    "spaceHash": space,
+                    "identityContext": identity_ctx
+                }),
+            )
+            .unwrap();
+            lw.append_json(
+                &capture.join("encounter-events.jsonl"),
+                &json!({
+                    "source": source_v49,
+                    "observedAt": f1_end,
+                    "transportRecordOrdinal": 51,
+                    "kind": "boss-battle-state",
+                    "active": false, "initial": false, "previousActive": true, "stateChanged": true,
+                    "spaceHash": space
+                }),
+            )
+            .unwrap();
+            // Shared v49 debuff 迷津 (21000281) requiring normal_damage_eligible via rawCalcpointId
+            lw.append_json(
+                &capture.join("buff-events.jsonl"),
+                &json!({
+                    "source": source_v49,
+                    "observedAt": "2026-12-25T11:00:01.000Z",
+                    "transportRecordOrdinal": 10,
+                    "kind": "apply_candidate",
+                    "bag": "ac_buffs",
+                    "targetActorHash": boss,
+                    "sourceActorHash": healer,
+                    "buffInstanceHash": "inst-mijin",
+                    "buffNo": 21000281,
+                    "level": 1,
+                    "charge_level": 1,
+                    "duration": 150.0,
+                    "durationSeconds": 15.0,
+                    "rawStartTimestamp": 1000.0,
+                    "startTimestampSeconds": 1576080100.0,
+                    "changes": { "start_ts": 1000.0, "duration": 150.0 }
+                }),
+            )
+            .unwrap();
+            // Personal crit-gated buff 时雨 (107070) whose component 2 checks hitResult == "crit"
+            lw.append_json(
+                &capture.join("buff-events.jsonl"),
+                &json!({
+                    "source": source_v49,
+                    "observedAt": "2026-12-25T11:00:01.500Z",
+                    "transportRecordOrdinal": 11,
+                    "kind": "apply_candidate",
+                    "bag": "ac_buffs",
+                    "targetActorHash": dps,
+                    "sourceActorHash": dps,
+                    "buffInstanceHash": "inst-shiyu",
+                    "buffNo": 107070,
+                    "level": 1,
+                    "duration": 150.0,
+                    "durationSeconds": 15.0,
+                    "rawStartTimestamp": 1005.0,
+                    "startTimestampSeconds": 1576080100.5,
+                    "changes": { "start_ts": 1005.0, "duration": 150.0 }
+                }),
+            )
+            .unwrap();
+
+            let (flags1, flags2, skill_id, calc_id, kungfu) = if as_strings {
+                (
+                    json!("67108864"),
+                    json!(" 67633152 "),
+                    json!("20101001"),
+                    json!("2037101"),
+                    json!("20802"),
+                )
+            } else {
+                (
+                    json!(67108864),
+                    json!(67633152),
+                    json!(20101001),
+                    json!(2037101),
+                    json!(20802),
+                )
+            };
+
+            lw.append_json(
+                &capture.join("damage-events.jsonl"),
+                &json!({
+                    "source": source_v49,
+                    "observedAt": "2026-12-25T11:00:04.000Z",
+                    "transportRecordOrdinal": 20,
+                    "sourceActorHash": dps,
+                    "targetActorHash": boss,
+                    "amount": 5000.0,
+                    "hurt": 5000.0,
+                    "damageFlags": flags1,
+                    "rawSkillId": skill_id,
+                    "rawCalcpointId": calc_id,
+                    "currentKungfu": kungfu,
+                    "sequence": 1
+                }),
+            )
+            .unwrap();
+            lw.append_json(
+                &capture.join("damage-events.jsonl"),
+                &json!({
+                    "source": source_v49,
+                    "observedAt": "2026-12-25T11:00:05.000Z",
+                    "transportRecordOrdinal": 22,
+                    "sourceActorHash": dps,
+                    "targetActorHash": boss,
+                    "amount": 5000.0,
+                    "hurt": 5000.0,
+                    "damageFlags": flags2,
+                    "rawSkillId": skill_id,
+                    "rawCalcpointId": calc_id,
+                    "currentKungfu": kungfu,
+                    "sequence": 2
+                }),
+            )
+            .unwrap();
+            lw.close().unwrap();
+        };
+
+        let work = temp_test_dir("str_damage_flags");
+        let cap_int = work.join("cap_int");
+        let cap_str = work.join("cap_str");
+        build_variant(&cap_int, false);
+        build_variant(&cap_str, true);
+
+        let pkg_int = work.join("int.parsed.yylogs");
+        let pkg_str = work.join("str.parsed.yylogs");
+        let reader_int = SourceReader::open(&cap_int, true, limits.clone()).unwrap();
+        let reader_str = SourceReader::open(&cap_str, true, limits.clone()).unwrap();
+        build_parsed_package_from_reader(&reader_int, &pkg_int, &domain, &act_cfg, None, |_, _, _| {})
+            .unwrap();
+        build_parsed_package_from_reader(&reader_str, &pkg_str, &domain, &act_cfg, None, |_, _, _| {})
+            .unwrap();
+
+        let read_fight_lines = |pkg: &Path| -> (Value, Vec<Value>) {
+            let pidx = open_package_index(pkg, &limits).unwrap();
+            let meta: Value = serde_json::from_slice(
+                &pidx
+                    .read_member_bytes(PARSED_META_FILE, true)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            let text = String::from_utf8(
+                pidx.read_member_bytes("parsed/fights/1.jsonl", true)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            let lines: Vec<Value> = text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            (meta, lines)
+        };
+
+        let (meta_int, lines_int) = read_fight_lines(&pkg_int);
+        let (meta_str, lines_str) = read_fight_lines(&pkg_str);
+        assert_eq!(meta_int["historicalAttribution"]["status"], "recovered");
+        assert_eq!(meta_str["historicalAttribution"]["status"], "recovered");
+
+        let hits_str = lines_str.iter().find(|l| l["section"] == "hits").unwrap();
+        let items = hits_str["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["ht"], "crit");
+        assert_eq!(items[0]["buffDmg"], false);
+        assert_eq!(items[0]["a"], 20101001);
+        assert_eq!(items[0]["cp"], 2037101);
+        assert_eq!(items[0]["currentKungfu"], 20802);
+        assert_eq!(items[1]["ht"], "crit");
+        assert_eq!(items[1]["buffDmg"], true);
+        assert_eq!(items[1]["a"], 20101001);
+        assert_eq!(items[1]["cp"], 2037101);
+        assert_eq!(items[1]["currentKungfu"], 20802);
+
+        let attr_int = &lines_int[0]["fight"]["finalAttribution"];
+        let attr_str = &lines_str[0]["fight"]["finalAttribution"];
+        assert_eq!(attr_str["status"], "estimated");
+        assert_eq!(attr_str, attr_int);
+
+        let healer_row = attr_str["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"].as_str() == Some(healer))
+            .unwrap();
+        assert!(healer_row["externalGiven"].as_f64().unwrap() > 0.0);
+
+        let reasons = attr_str["reasons"].as_array().unwrap();
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.as_str() == Some("personal_buff_hit_condition_unknown:107070")),
+            "expected crit-gated personal buff 107070 evaluation from string damageFlags, got {reasons:?}"
+        );
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn preparser_preserves_auxiliary_number_tips_heals_with_int_and_string_skill_ids() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let act_cfg = ActivityLeadInsConfig::load(&res_dir).unwrap();
+
+        let work = temp_test_dir("aux_heals");
+        let capture = work.join("capture");
+        build_synthetic_capture(&capture);
+
+        let sid = "sess-test-001";
+        let dps = "aaaa000000000001";
+        let healer = "bbbb000000000002";
+        let boss = "cccc000000000009";
+
+        let mut lw = LedgerWriter::new();
+        // 1. HP heal with integer rawSkillId
+        lw.append_json(
+            &capture.join("auxiliary-number-tips.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:02:03.000Z",
+                "resource": "hp",
+                "kind": "heal",
+                "sourceActorHash": healer,
+                "targetActorHash": dps,
+                "rawSkillId": 20301126,
+                "amount": 1234.0
+            }),
+        )
+        .unwrap();
+        // 2. HP heal with string rawSkillId
+        lw.append_json(
+            &capture.join("auxiliary-number-tips.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:02:04.000Z",
+                "resource": "hp",
+                "kind": "crit-heal",
+                "sourceActorHash": healer,
+                "targetActorHash": dps,
+                "rawSkillId": "20301055",
+                "amount": 2500.0
+            }),
+        )
+        .unwrap();
+        // 3. Non-HP resource must be filtered out
+        lw.append_json(
+            &capture.join("auxiliary-number-tips.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:02:05.000Z",
+                "resource": "qi",
+                "kind": "heal",
+                "sourceActorHash": healer,
+                "targetActorHash": dps,
+                "rawSkillId": 20301120,
+                "amount": 999.0
+            }),
+        )
+        .unwrap();
+        // 4. Non-heal kind must be filtered out
+        lw.append_json(
+            &capture.join("auxiliary-number-tips.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:02:06.000Z",
+                "resource": "hp",
+                "kind": "damage",
+                "sourceActorHash": dps,
+                "targetActorHash": boss,
+                "rawSkillId": 20201001,
+                "amount": 500.0
+            }),
+        )
+        .unwrap();
+        lw.close().unwrap();
+
+        let reader = SourceReader::open(&capture, true, limits.clone()).unwrap();
+        let parsed_pkg = work.join("heals.parsed.yylogs");
+        build_parsed_package_from_reader(
+            &reader,
+            &parsed_pkg,
+            &domain,
+            &act_cfg,
+            Some(&["002".to_string()]),
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        let pidx = open_package_index(&parsed_pkg, &limits).unwrap();
+        let fight_text = String::from_utf8(
+            pidx.read_member_bytes("parsed/fights/1.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let lines: Vec<Value> = fight_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let heals_sec = lines.iter().find(|l| l["section"] == "heals").unwrap();
+        let items = heals_sec["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["t"], 3000);
+        assert_eq!(items[0]["s"], healer);
+        assert_eq!(items[0]["d"], dps);
+        assert_eq!(items[0]["a"], 20301126);
+        assert_eq!(items[0]["amt"], 1234.0);
+        assert_eq!(items[1]["t"], 4000);
+        assert_eq!(items[1]["s"], healer);
+        assert_eq!(items[1]["d"], dps);
+        assert_eq!(items[1]["a"], 20301055);
+        assert_eq!(items[1]["amt"], 2500.0);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn preparser_closes_rdps_buff_intervals_on_unknown_operation() {
+        let res_dir = yysls_config::resolve_resources_dir().unwrap();
+        let domain = Arc::new(DomainContext::load(&res_dir).unwrap());
+        let limits = UploadFormatLimits::load(&res_dir).unwrap();
+        let act_cfg = ActivityLeadInsConfig::load(&res_dir).unwrap();
+
+        let work = temp_test_dir("unknown_op_interval");
+        let capture = work.join("capture");
+        build_synthetic_capture(&capture);
+
+        let sid = "sess-test-001";
+        let dps = "aaaa000000000001";
+
+        let mut lw = LedgerWriter::new();
+        lw.append_json(
+            &capture.join("buff-events.jsonl"),
+            &json!({
+                "source": { "sessionId": sid },
+                "observedAt": "2026-12-23T08:02:05.000Z",
+                "transportRecordOrdinal": 42,
+                "kind": "unknown_operation",
+                "targetActorHash": dps,
+                "buffNo": Value::Null
+            }),
+        )
+        .unwrap();
+        lw.close().unwrap();
+
+        let reader = SourceReader::open(&capture, true, limits.clone()).unwrap();
+        let parsed_pkg = work.join("unknown_op.parsed.yylogs");
+        build_parsed_package_from_reader(
+            &reader,
+            &parsed_pkg,
+            &domain,
+            &act_cfg,
+            Some(&["002".to_string()]),
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        let pidx = open_package_index(&parsed_pkg, &limits).unwrap();
+        let fight_text = String::from_utf8(
+            pidx.read_member_bytes("parsed/fights/1.jsonl", true)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let head: Value = serde_json::from_str(fight_text.lines().next().unwrap()).unwrap();
+        let intervals = head["fight"]["rdpsBuffIntervals"].as_array().unwrap();
+
+        let lin = intervals
+            .iter()
+            .find(|iv| iv["buffNo"] == 1058032)
+            .expect("expected 1058032 interval");
+        assert_eq!(lin["start"], 1000);
+        assert_eq!(lin["end"], 5000);
+
+        let xj = intervals
+            .iter()
+            .find(|iv| iv["buffNo"] == 1870156)
+            .expect("expected 1870156 interval");
+        assert_eq!(xj["start"], 2000);
+        assert_eq!(xj["end"], 5000);
+
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn prune_old_completed_sessions_enforces_quota_and_protections() {
+        let work = temp_test_dir("prune_sessions");
+        let logs_root = work.join("logs");
+        fs::create_dir_all(&logs_root).unwrap();
+
+        // Loose file inside logs_root must be ignored and untouched
+        let loose_file = logs_root.join("loose.txt");
+        fs::write(&loose_file, vec![b'z'; 5000]).unwrap();
+
+        let make_session = |name: &str, completed: bool, payload_bytes: usize, secs: u64| -> PathBuf {
+            let dir = logs_root.join(name);
+            let cap = dir.join("capture");
+            fs::create_dir_all(&cap).unwrap();
+            let mtime = UNIX_EPOCH + std::time::Duration::from_secs(secs);
+
+            let payload = cap.join("damage-events.jsonl");
+            fs::write(&payload, vec![b'a'; payload_bytes]).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&payload)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+
+            if completed {
+                let comp = cap.join("completion.json");
+                fs::write(&comp, b"{}").unwrap();
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&comp)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+            }
+            dir
+        };
+
+        // 5 completed (1002 bytes each) + 1 incomplete (1000 bytes) = 6010 bytes total
+        let s1_oldest = make_session("2026-12-20T01-00-00Z", true, 1000, 1_700_000_100);
+        let s2_active = make_session("2026-12-20T02-00-00Z", true, 1000, 1_700_000_200);
+        let s3_incomplete = make_session("2026-12-20T03-00-00Z", false, 1000, 1_700_000_300);
+        let s4_mid = make_session("2026-12-20T04-00-00Z", true, 1000, 1_700_000_400);
+        let s5_recent = make_session("2026-12-20T05-00-00Z", true, 1000, 1_700_000_500);
+        let s6_newest = make_session("2026-12-20T06-00-00Z", true, 1000, 1_700_000_600);
+
+        // 1. Within quota -> deletes nothing
+        assert_eq!(
+            prune_old_completed_sessions(&logs_root, 6010, 2, Some(&s2_active)),
+            (0, 0)
+        );
+        assert!(s1_oldest.exists());
+
+        // 2. Slightly over quota -> deletes only the oldest eligible session (s1_oldest)
+        assert_eq!(
+            prune_old_completed_sessions(&logs_root, 5500, 2, Some(&s2_active)),
+            (1, 1002)
+        );
+        assert!(!s1_oldest.exists());
+        assert!(s2_active.exists());
+        assert!(s3_incomplete.exists());
+        assert!(s4_mid.exists());
+        assert!(s5_recent.exists());
+        assert!(s6_newest.exists());
+
+        // 3. Aggressive quota -> deletes remaining eligible (s4_mid), protects active, incomplete, and keep_recent=2
+        assert_eq!(
+            prune_old_completed_sessions(&logs_root, 1, 2, Some(&s2_active)),
+            (1, 1002)
+        );
+        assert!(!s4_mid.exists());
+        assert!(s2_active.exists());
+        assert!(s3_incomplete.exists());
+        assert!(s5_recent.exists());
+        assert!(s6_newest.exists());
+        assert!(loose_file.exists());
+
+        // 4. Missing logs_root -> gracefully returns (0, 0)
+        assert_eq!(
+            prune_old_completed_sessions(&work.join("nonexistent"), 0, 0, None),
+            (0, 0)
         );
 
         let _ = fs::remove_dir_all(&work);

@@ -264,6 +264,134 @@ pub fn scan_sessions(roots: &[PathBuf]) -> Vec<DiscoveredSession> {
     out
 }
 
+fn dir_size_and_mtime(root: &Path) -> (u64, SystemTime) {
+    let mut total: u64 = 0;
+    let mut newest_file_mtime: Option<SystemTime> = None;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                    if let Ok(modified) = meta.modified() {
+                        newest_file_mtime = Some(match newest_file_mtime {
+                            Some(prev) if prev >= modified => prev,
+                            _ => modified,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let mtime = newest_file_mtime
+        .or_else(|| fs::metadata(root).ok().and_then(|m| m.modified().ok()))
+        .unwrap_or(UNIX_EPOCH);
+    (total, mtime)
+}
+
+fn same_session_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let na = normalize_windows_path(&fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf()));
+    let nb = normalize_windows_path(&fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf()));
+    if cfg!(windows) {
+        na.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(nb.to_string_lossy().trim_end_matches(['\\', '/']))
+    } else {
+        na == nb
+    }
+}
+
+/// Prune the oldest completed session directories under `logs_root` when total disk usage
+/// exceeds `max_total_bytes`.
+///
+/// Strictly protects:
+/// - the `keep_recent` most recently modified direct child directories,
+/// - `active_session_dir` (if provided),
+/// - any directory lacking `capture/completion.json`,
+/// - non-directories and symlinks.
+///
+/// Returns `(deleted_count, freed_bytes)`.
+pub fn prune_old_completed_sessions(
+    logs_root: &Path,
+    max_total_bytes: u64,
+    keep_recent: usize,
+    active_session_dir: Option<&Path>,
+) -> (usize, u64) {
+    let Ok(rd) = fs::read_dir(logs_root) else {
+        return (0, 0);
+    };
+
+    struct SessionEntry {
+        path: PathBuf,
+        name: String,
+        size: u64,
+        mtime: SystemTime,
+    }
+
+    let mut sessions: Vec<SessionEntry> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let (size, mtime) = dir_size_and_mtime(&path);
+        total_bytes = total_bytes.saturating_add(size);
+        sessions.push(SessionEntry {
+            path,
+            name: entry.file_name().to_string_lossy().to_string(),
+            size,
+            mtime,
+        });
+    }
+
+    if total_bytes <= max_total_bytes || sessions.len() <= keep_recent {
+        return (0, 0);
+    }
+
+    sessions.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.name.cmp(&a.name)));
+
+    let mut deleted_count: usize = 0;
+    let mut freed_bytes: u64 = 0;
+
+    for entry in sessions[keep_recent..].iter().rev() {
+        if total_bytes <= max_total_bytes {
+            break;
+        }
+        if active_session_dir.is_some_and(|active| same_session_path(active, &entry.path)) {
+            continue;
+        }
+        if !entry.path.join("capture").join("completion.json").is_file() {
+            continue;
+        }
+        if fs::remove_dir_all(&entry.path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(entry.size);
+            deleted_count += 1;
+            freed_bytes = freed_bytes.saturating_add(entry.size);
+        }
+    }
+
+    (deleted_count, freed_bytes)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentityRecord {
     #[serde(rename = "idHash")]

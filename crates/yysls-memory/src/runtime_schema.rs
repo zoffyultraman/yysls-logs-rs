@@ -587,7 +587,17 @@ fn extract_forward_array<R: MemoryReader>(
     layout: ElementLayout,
     deadline: Instant,
 ) -> Option<Vec<String>> {
-    if !is_valid_user_addr(begin_va) || Instant::now() >= deadline {
+    extract_forward_array_with_now(reader, begin_va, layout, deadline, Instant::now)
+}
+
+fn extract_forward_array_with_now<R: MemoryReader, F: FnMut() -> Instant>(
+    reader: &mut R,
+    begin_va: u64,
+    layout: ElementLayout,
+    deadline: Instant,
+    mut now: F,
+) -> Option<Vec<String>> {
+    if !is_valid_user_addr(begin_va) || now() >= deadline {
         return None;
     }
     let stride = layout.stride();
@@ -604,8 +614,8 @@ fn extract_forward_array<R: MemoryReader>(
     const BATCH_ELEMS: usize = 256;
     let mut idx = 3usize;
     while idx < MAX_SCHEMA_COUNT {
-        if Instant::now() >= deadline {
-            break;
+        if now() >= deadline {
+            return None;
         }
         let remain = MAX_SCHEMA_COUNT - idx;
         let batch_n = remain.min(BATCH_ELEMS);
@@ -615,9 +625,8 @@ fn extract_forward_array<R: MemoryReader>(
         if let Ok(chunk) = reader.read_exact(batch_va, batch_n * stride) {
             let mut ended = false;
             for j in 0..batch_n {
-                if (j & 0x3F) == 0 && Instant::now() >= deadline {
-                    ended = true;
-                    break;
+                if (j & 0x3F) == 0 && now() >= deadline {
+                    return None;
                 }
                 let raw = &chunk[j * stride..(j + 1) * stride];
                 let Some(s) = decode_element(reader, raw, layout) else {
@@ -639,8 +648,8 @@ fn extract_forward_array<R: MemoryReader>(
         } else {
             // Near a page/region boundary: step 1 element at a time so tail entries are never lost.
             while idx < MAX_SCHEMA_COUNT {
-                if (idx & 0x3F) == 0 && Instant::now() >= deadline {
-                    break;
+                if (idx & 0x3F) == 0 && now() >= deadline {
+                    return None;
                 }
                 let Some(elem_va) = begin_va.checked_add((idx * stride) as u64) else {
                     break;
@@ -677,8 +686,17 @@ fn extract_forward_cstr_pool<R: MemoryReader>(
     anchor1_va: u64,
     deadline: Instant,
 ) -> Option<Vec<String>> {
+    extract_forward_cstr_pool_with_now(reader, anchor1_va, deadline, Instant::now)
+}
+
+fn extract_forward_cstr_pool_with_now<R: MemoryReader, F: FnMut() -> Instant>(
+    reader: &mut R,
+    anchor1_va: u64,
+    deadline: Instant,
+    mut now: F,
+) -> Option<Vec<String>> {
     let pre_va = anchor1_va.checked_sub(1)?;
-    if !is_valid_user_addr(pre_va) || Instant::now() >= deadline {
+    if !is_valid_user_addr(pre_va) || now() >= deadline {
         return None;
     }
     let probe_len = 1 + ANCHOR_1_BYTES.len() + ANCHOR_2_BYTES.len();
@@ -697,8 +715,8 @@ fn extract_forward_cstr_pool<R: MemoryReader>(
     let mut done = false;
 
     while !done && names.len() < MAX_SCHEMA_COUNT {
-        if Instant::now() >= deadline {
-            break;
+        if now() >= deadline {
+            return None;
         }
         let chunk = match reader.read_exact(cur_va, STAGE2_SUBCHUNK_BYTES) {
             Ok(b) => b,
@@ -756,7 +774,16 @@ fn extract_forward_tstring_pool<R: MemoryReader>(
     anchor1_tstr_va: u64,
     deadline: Instant,
 ) -> Option<Vec<String>> {
-    if !is_valid_user_addr(anchor1_tstr_va) || Instant::now() >= deadline {
+    extract_forward_tstring_pool_with_now(reader, anchor1_tstr_va, deadline, Instant::now)
+}
+
+fn extract_forward_tstring_pool_with_now<R: MemoryReader, F: FnMut() -> Instant>(
+    reader: &mut R,
+    anchor1_tstr_va: u64,
+    deadline: Instant,
+    mut now: F,
+) -> Option<Vec<String>> {
+    if !is_valid_user_addr(anchor1_tstr_va) || now() >= deadline {
         return None;
     }
     let first = read_lua_tstring(reader, anchor1_tstr_va)?;
@@ -786,8 +813,8 @@ fn extract_forward_tstring_pool<R: MemoryReader>(
 
     let mut last_len = ANCHOR_2_STR.len();
     while names.len() < MAX_SCHEMA_COUNT {
-        if (names.len() & 0x3F) == 0 && Instant::now() >= deadline {
-            break;
+        if (names.len() & 0x3F) == 0 && now() >= deadline {
+            return None;
         }
         let Some(after) = cur_va.checked_add((32 + last_len + 1) as u64) else {
             break;
@@ -2226,6 +2253,234 @@ mod tests {
             Duration::from_secs(2),
         );
         assert!(matches!(not_ready, RuntimeSchemaOutcome::NotReady(_)));
+    }
+
+    #[test]
+    fn stage2_forward_scanners_return_none_on_expired_deadline() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ExpiringAtAddrReader<'a> {
+            inner: &'a mut SyntheticRegionMemory,
+            trigger_min_va: u64,
+            trigger_max_va: u64,
+            expired_flag: Rc<Cell<bool>>,
+        }
+
+        impl<'a> MemoryReader for ExpiringAtAddrReader<'a> {
+            fn read_exact(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
+                if !self.expired_flag.get()
+                    && addr >= self.trigger_min_va
+                    && addr < self.trigger_max_va
+                {
+                    self.expired_flag.set(true);
+                }
+                self.inner.read_exact(addr, len)
+            }
+        }
+
+        // Build >14k strictly sorted schema names so >5,000 entries (>140 KiB) remain past MIN_SCHEMA_COUNT.
+        let mut set: BTreeSet<String> = build_valid_schema_names().into_iter().skip(1).collect();
+        for i in 0..5_000usize {
+            set.insert(format!("zzz_tail_schema_entry_{i:05}"));
+        }
+        let mut names = Vec::with_capacity(set.len() + 1);
+        names.push(String::new());
+        names.extend(set);
+        assert_eq!(names[0], "");
+        assert_eq!(names[1], ANCHOR_1_STR);
+        assert_eq!(names[2], ANCHOR_2_STR);
+        assert!(names.len() >= MIN_SCHEMA_COUNT + 5_000);
+
+        let mut mem = SyntheticRegionMemory::new();
+
+        // 1. MSVC std::string array (padded for batch loop)
+        let heap_va: u64 = 0x5_0000_0000;
+        let vec_va: u64 = 0x5_1000_0000;
+        let (mut vec_buf, heap_pool) = build_msvc_string_vec_bytes(&names, heap_va);
+        vec_buf.extend_from_slice(&vec![0u8; 4096]);
+        mem.put(heap_va, heap_pool);
+        mem.put(vec_va, vec_buf);
+
+        // 1b. Tight MSVC std::string array (no trailing padding -> exercises boundary 1-by-1 tail loop)
+        let tight_names = names[..9_200].to_vec();
+        let tight_heap_va: u64 = 0x5_0800_0000;
+        let tight_va: u64 = 0x5_2000_0000;
+        let (tight_buf, tight_heap) = build_msvc_string_vec_bytes(&tight_names, tight_heap_va);
+        mem.put(tight_heap_va, tight_heap);
+        mem.put(tight_va, tight_buf);
+
+        // 2. Contiguous C-string pool
+        let pool_va: u64 = 0x5_3000_0000;
+        let mut cstr_pool = Vec::new();
+        let mut cstr_off_9050 = 0usize;
+        for (i, s) in names.iter().enumerate() {
+            if i == 9_050 {
+                cstr_off_9050 = cstr_pool.len();
+            }
+            cstr_pool.extend_from_slice(s.as_bytes());
+            cstr_pool.push(0);
+        }
+        let cstr_pool_len = cstr_pool.len() as u64;
+        cstr_pool.extend_from_slice(&[0u8; 4096]);
+        mem.put(pool_va, cstr_pool);
+
+        // 3. Contiguous Lua 5.3 TString pool (starting at names[1] = ANCHOR_1_STR)
+        let tstr_va: u64 = 0x5_4000_0000;
+        let mut tstr_pool = Vec::new();
+        let mut tstr_off_9050 = 0usize;
+        for (i, s) in names.iter().enumerate().skip(1) {
+            if i == 9_050 {
+                tstr_off_9050 = tstr_pool.len();
+            }
+            let mut entry = vec![0u8; 32 + s.len() + 1];
+            entry[8] = 0x04;
+            entry[17] = s.len() as u8;
+            entry[32..32 + s.len()].copy_from_slice(s.as_bytes());
+            tstr_pool.extend_from_slice(&entry);
+            while (tstr_pool.len() & 7) != 0 {
+                tstr_pool.push(0);
+            }
+        }
+        let tstr_pool_len = tstr_pool.len() as u64;
+        tstr_pool.extend_from_slice(&[0u8; 4096]);
+        mem.put(tstr_va, tstr_pool);
+
+        // Deterministic synthetic clock (zero wall-clock sleeps, zero CI timing flakiness).
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(1);
+
+        // Sanity check: non-expired clock extracts full un-truncated tables on all 3 scanners.
+        assert_eq!(
+            extract_forward_array_with_now(
+                &mut mem,
+                vec_va,
+                ElementLayout::MsvcStdString32,
+                deadline,
+                || base,
+            )
+            .map(|v| v.len()),
+            Some(names.len())
+        );
+        assert_eq!(
+            extract_forward_cstr_pool_with_now(&mut mem, pool_va + 1, deadline, || base)
+                .map(|v| v.len()),
+            Some(names.len())
+        );
+        assert_eq!(
+            extract_forward_tstring_pool_with_now(&mut mem, tstr_va, deadline, || base)
+                .map(|v| v.len()),
+            Some(names.len())
+        );
+
+        // Already-expired deadline MUST return None on all 3 scanners (via both real & virtual clock).
+        let expired = Instant::now();
+        assert!(
+            extract_forward_array(&mut mem, vec_va, ElementLayout::MsvcStdString32, expired)
+                .is_none()
+        );
+        assert!(extract_forward_cstr_pool(&mut mem, pool_va + 1, expired).is_none());
+        assert!(extract_forward_tstring_pool(&mut mem, tstr_va, expired).is_none());
+
+        // Mid-scan expiry past MIN_SCHEMA_COUNT MUST return None (never a truncated Some(names)).
+        {
+            let expired_flag = Rc::new(Cell::new(false));
+            let mut expiring = ExpiringAtAddrReader {
+                inner: &mut mem,
+                trigger_min_va: vec_va + (9_050 * 32) as u64,
+                trigger_max_va: vec_va + (names.len() * 32) as u64,
+                expired_flag: Rc::clone(&expired_flag),
+            };
+            let clock_flag = Rc::clone(&expired_flag);
+            let res = extract_forward_array_with_now(
+                &mut expiring,
+                vec_va,
+                ElementLayout::MsvcStdString32,
+                deadline,
+                move || if clock_flag.get() { deadline } else { base },
+            );
+            assert!(
+                expired_flag.get(),
+                "batch deadline expiry should have triggered"
+            );
+            assert!(
+                res.is_none(),
+                "expired batch scan must not return truncated names"
+            );
+        }
+        {
+            let expired_flag = Rc::new(Cell::new(false));
+            let mut expiring = ExpiringAtAddrReader {
+                inner: &mut mem,
+                trigger_min_va: tight_va + (9_050 * 32) as u64,
+                trigger_max_va: tight_va + (tight_names.len() * 32) as u64,
+                expired_flag: Rc::clone(&expired_flag),
+            };
+            let clock_flag = Rc::clone(&expired_flag);
+            let res = extract_forward_array_with_now(
+                &mut expiring,
+                tight_va,
+                ElementLayout::MsvcStdString32,
+                deadline,
+                move || if clock_flag.get() { deadline } else { base },
+            );
+            assert!(
+                expired_flag.get(),
+                "tail loop deadline expiry should have triggered"
+            );
+            assert!(
+                res.is_none(),
+                "expired tail scan must not return truncated names"
+            );
+        }
+        {
+            let expired_flag = Rc::new(Cell::new(false));
+            let mut expiring = ExpiringAtAddrReader {
+                inner: &mut mem,
+                trigger_min_va: pool_va + cstr_off_9050 as u64,
+                trigger_max_va: pool_va + cstr_pool_len,
+                expired_flag: Rc::clone(&expired_flag),
+            };
+            let clock_flag = Rc::clone(&expired_flag);
+            let res = extract_forward_cstr_pool_with_now(
+                &mut expiring,
+                pool_va + 1,
+                deadline,
+                move || if clock_flag.get() { deadline } else { base },
+            );
+            assert!(
+                expired_flag.get(),
+                "cstr pool deadline expiry should have triggered"
+            );
+            assert!(
+                res.is_none(),
+                "expired cstr pool scan must not return truncated names"
+            );
+        }
+        {
+            let expired_flag = Rc::new(Cell::new(false));
+            let mut expiring = ExpiringAtAddrReader {
+                inner: &mut mem,
+                trigger_min_va: tstr_va + tstr_off_9050 as u64,
+                trigger_max_va: tstr_va + tstr_pool_len,
+                expired_flag: Rc::clone(&expired_flag),
+            };
+            let clock_flag = Rc::clone(&expired_flag);
+            let res = extract_forward_tstring_pool_with_now(
+                &mut expiring,
+                tstr_va,
+                deadline,
+                move || if clock_flag.get() { deadline } else { base },
+            );
+            assert!(
+                expired_flag.get(),
+                "tstring pool deadline expiry should have triggered"
+            );
+            assert!(
+                res.is_none(),
+                "expired tstring pool scan must not return truncated names"
+            );
+        }
     }
 
     #[cfg(all(windows, target_pointer_width = "64"))]

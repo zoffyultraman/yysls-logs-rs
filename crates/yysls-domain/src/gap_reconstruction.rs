@@ -6,7 +6,7 @@ use crate::hit_credit::{HitCreditInput, HitCreditResult, simple_hit_credit};
 use crate::personal_baseline::{ActiveEffect, ActorAttributesSnapshot};
 use crate::policy::{DomainContext, GameDataIdentity, LiupaiInfo};
 use anyhow::Result;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use yysls_types::ActorId;
 
@@ -14,11 +14,19 @@ use yysls_types::ActorId;
 pub struct FrozenJumpSnapshot {
     pub game_data: GameDataIdentity,
     pub schema_preset: Option<usize>,
-    pub target_state_known: bool,
+    pub uncertain_targets: FxHashSet<ActorId>,
+    pub resynced: Option<FxHashSet<ActorId>>,
     pub effects: Arc<Vec<ActiveEffect>>,
     pub revisions: Arc<FxHashMap<ActorId, u64>>,
     pub attributes: Arc<FxHashMap<ActorId, ActorAttributesSnapshot>>,
     pub weak: Arc<FxHashMap<ActorId, Option<bool>>>,
+}
+
+impl FrozenJumpSnapshot {
+    pub fn is_target_state_known(&self, target: ActorId) -> bool {
+        !self.uncertain_targets.contains(&target)
+            && self.resynced.as_ref().is_none_or(|r| r.contains(&target))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +226,11 @@ pub fn reconstruct_gap_jump(
         .and_then(|t| window.jump.weak.get(&t).copied())
         .flatten();
 
+    let target_state_known = match target_actor_hash {
+        Some(t) => window.jump.is_target_state_known(t),
+        None => window.jump.resynced.is_none() && window.jump.uncertain_targets.is_empty(),
+    };
+
     let mut res = simple_hit_credit(
         domain,
         &HitCreditInput {
@@ -237,7 +250,7 @@ pub fn reconstruct_gap_jump(
             damage_flags: None,
             personal_damage_bonus: None,
             conditional_damage_eligible: None,
-            target_state_known: window.jump.target_state_known,
+            target_state_known,
         },
     )?;
 
