@@ -134,6 +134,10 @@ pub struct NpcIdentityRow {
     pub dungeon_serial_id: i64,
 }
 
+/// Alias for encounter NPC rows used in `EncounterIdentityContext.npcs` and
+/// `DecodedRpcOutput.dynamic_npc_spawns`.
+pub type EncounterNpc = NpcIdentityRow;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncounterIdentityContext {
     #[serde(rename = "spaceHash")]
@@ -193,6 +197,7 @@ pub struct DecodedRpcOutput {
     pub number_tips: Vec<NumberTipEvent>,
     pub identities: Vec<WireIdentityEvent>,
     pub encounter_events: Vec<EncounterEvent>,
+    pub dynamic_npc_spawns: Vec<EncounterNpc>,
     pub buff_events: Vec<BuffEvent>,
     pub monitor_events: Vec<MonitorControlEvent>,
     pub attribute_events: Vec<AttributeEvent>,
@@ -907,6 +912,19 @@ impl ProtoDecoderWorker {
                         }
                     }
                 }
+                let dungeon_serial_id = self
+                    .spaces
+                    .values()
+                    .find_map(|sp| sp.npc_serials.get(&actor).copied())
+                    .unwrap_or_else(|| meta.serial_id.unwrap_or(-1));
+                out.dynamic_npc_spawns.push(NpcIdentityRow {
+                    actor_hash: actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: meta.npc_template_no,
+                    custom_value_id: meta.custom_value_id,
+                    serial_id: meta.serial_id,
+                    dungeon_serial_id,
+                });
                 self.npcs.insert(actor, meta);
                 let mut emitted = false;
                 for sp in self.spaces.values() {

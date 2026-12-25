@@ -214,6 +214,7 @@ fn main() {
             qi_remaining_secs: 0.0,
             qi_extra_secs: 0.0,
             markers: Vec::new(),
+            secondary_bars: Vec::new(),
         });
 
     let theme_path = resolve_theme_path();
@@ -294,10 +295,36 @@ fn main() {
                                     CaptureServiceEvent::Decoded { .. } => false,
                                     CaptureServiceEvent::Diagnostic { .. } => false,
                                 };
+                                let (has_hp_or_buff, has_dps) = match &ev {
+                                    CaptureServiceEvent::Decoded { output, .. } => {
+                                        let in_battle = engine_opt
+                                            .as_ref()
+                                            .is_some_and(LiveOverlayEngine::is_battle_active);
+                                        let hp_or_buff = !output.dynamic_npc_spawns.is_empty()
+                                            || !output.attribute_events.is_empty()
+                                            || !output.encounter_events.is_empty()
+                                            || !output.buff_events.is_empty()
+                                            || !output.monitor_events.is_empty()
+                                            || (in_battle && !output.damage_events.is_empty());
+                                        let dps = !output.statistics.is_empty()
+                                            || !output.damage_events.is_empty()
+                                            || !output.identities.is_empty()
+                                            || !output.encounter_events.is_empty()
+                                            || !output.buff_events.is_empty()
+                                            || !output.monitor_events.is_empty();
+                                        (hp_or_buff, dps)
+                                    }
+                                    CaptureServiceEvent::Diagnostic { .. } => (false, false),
+                                    _ => (true, true),
+                                };
                                 if let Some(engine) = engine_opt.as_mut() {
                                     engine.handle_capture_event(ev);
-                                    *dirty_any = true;
-                                    *dirty_dps = true;
+                                    if has_hp_or_buff || has_dps {
+                                        *dirty_any = true;
+                                    }
+                                    if has_dps {
+                                        *dirty_dps = true;
+                                    }
                                     if is_important {
                                         *force_publish = true;
                                     }

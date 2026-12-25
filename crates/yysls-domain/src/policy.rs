@@ -1032,6 +1032,129 @@ impl DomainContext {
         }
     }
 
+    /// Presentation-only pre-pull catalog resolver mirroring upstream
+    /// `boss-hp-feed.cjs::matchPrePullCatalogCandidates`.
+    ///
+    /// Matches `(dungeon_sid, dungeon_game_id)` plus NPC 4-tuple
+    /// `(npc_template_no, custom_value_id, serial_id, dungeon_serial_id)` across BOTH
+    /// `scoped_catalog` (when `is_preset_validated(ctx.preset)`) and the manifest-matched
+    /// `display_names` profile (using the same `preset_allowed` logic as
+    /// `resolve_display_identity`, including session-admitted `RemoteSigned` /
+    /// `LocalRuntime` presets).
+    ///
+    /// Deduplicates candidate matches by `boss_actor_hash` (preferring scoped catalog
+    /// entries over display-only entries if both match the same actor). Returns `Some`
+    /// iff all unique matches resolve to a single unambiguous `boss_actor_hash`.
+    pub fn resolve_pre_pull_boss_candidates(
+        &self,
+        ctx: &EncounterIdentityContext,
+        game_data_manifest_sha256: Option<&str>,
+    ) -> Option<ResolvedBossIdentity> {
+        let mut by_actor: FxHashMap<ActorId, ResolvedBossIdentity> = FxHashMap::default();
+        let mut scoped_conflict = false;
+
+        if self.is_preset_validated(ctx.preset) {
+            for entry in &self.scoped_catalog.entries {
+                let m = &entry.matcher;
+                if ctx.dungeon_sid != Some(m.dungeon_sid)
+                    || ctx.dungeon_game_id != Some(m.dungeon_game_id)
+                {
+                    continue;
+                }
+                for npc in &ctx.npcs {
+                    if npc.npc_template_no == Some(m.npc_template_no)
+                        && npc.custom_value_id == m.custom_value_id
+                        && npc.serial_id == Some(m.serial_id)
+                        && npc.dungeon_serial_id == m.dungeon_serial_id
+                    {
+                        if let Some(prev) = by_actor.get(&npc.actor_hash) {
+                            if prev.boss_name != entry.boss_name {
+                                scoped_conflict = true;
+                            }
+                        } else {
+                            by_actor.insert(
+                                npc.actor_hash,
+                                ResolvedBossIdentity {
+                                    boss_name: entry.boss_name.clone(),
+                                    dungeon_name: entry.dungeon_name.clone(),
+                                    boss_actor_hash: npc.actor_hash,
+                                    display_only: false,
+                                    difficulty: None,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if scoped_conflict {
+            return None;
+        }
+
+        let mut display_conflict = false;
+        if let Some(sha) = game_data_manifest_sha256 {
+            if let Some(profile) = self.display_names.profiles.get(sha) {
+                let preset_allowed = profile.schema_profile_ids.iter().any(|id| {
+                    self.schema_profile_counts.get(id).copied() == Some(ctx.preset)
+                }) || (ctx.preset > 0
+                    && (self.is_verified_preset_for_game_data(sha, ctx.preset)
+                        || self.local_runtime_preset.load(Ordering::Acquire) == ctx.preset));
+                if preset_allowed {
+                    for entry in &profile.entries {
+                        let m = &entry.matcher;
+                        if ctx.dungeon_sid != Some(m.dungeon_sid)
+                            || ctx.dungeon_game_id != Some(m.dungeon_game_id)
+                        {
+                            continue;
+                        }
+                        for npc in &ctx.npcs {
+                            if npc.npc_template_no == Some(m.npc_template_no)
+                                && npc.custom_value_id == m.custom_value_id
+                                && npc.serial_id == Some(m.serial_id)
+                                && npc.dungeon_serial_id == m.dungeon_serial_id
+                            {
+                                let mode = entry
+                                    .difficulty
+                                    .as_ref()
+                                    .map(|d| d.mode.as_str())
+                                    .unwrap_or("normal");
+                                let formatted_name =
+                                    format_difficulty_name(&entry.boss_name, mode);
+                                if let Some(prev) = by_actor.get(&npc.actor_hash) {
+                                    // Prefer scoped catalog over display-only for the same actor;
+                                    // reject only if two display-only entries disagree on name.
+                                    if prev.display_only && prev.boss_name != formatted_name {
+                                        display_conflict = true;
+                                    }
+                                } else {
+                                    by_actor.insert(
+                                        npc.actor_hash,
+                                        ResolvedBossIdentity {
+                                            boss_name: formatted_name,
+                                            dungeon_name: entry.dungeon_name.clone(),
+                                            boss_actor_hash: npc.actor_hash,
+                                            display_only: true,
+                                            difficulty: entry.difficulty.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if display_conflict {
+            return None;
+        }
+
+        if by_actor.len() == 1 {
+            by_actor.into_values().next()
+        } else {
+            None
+        }
+    }
+
     /// Presentation-only display name resolver matching `encounter-display-name.cjs`
     /// plus verified supplemental entries for encounters not yet listed in upstream 0.5.7.
     pub fn resolve_display_identity(

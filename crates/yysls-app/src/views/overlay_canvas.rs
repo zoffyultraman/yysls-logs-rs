@@ -12,7 +12,7 @@
 
 use crate::live_engine::{
     ActiveBuffCard, ArchivedFightSnapshot, BossHpMarker, BossHpUiSnapshot, BuffUiSnapshot,
-    DpsCombatantRow, DpsUiSnapshot, MonitorTargetItem,
+    DpsCombatantRow, DpsUiSnapshot, MonitorTargetItem, SecondaryBarKind, SecondaryHpBar,
 };
 use crate::tray_hotkeys::{AppCommand, WidgetKind};
 use crate::updater::{CURRENT_VERSION, UpdateUiState};
@@ -3047,6 +3047,17 @@ impl OverlayCanvasView {
                                 )),
                         ),
                 )
+                // Row 2.5: Compact secondary sub-bars BELOW the game's cyan Qi bar gap
+                // (never alters Row 1 or Row 2 vertical position!)
+                .when(!self.boss_live.secondary_bars.is_empty(), |el| {
+                    el.child(render_secondary_bars_row(
+                        &self.boss_live.secondary_bars,
+                        w_px,
+                        track_h,
+                        (boss_scale * ctl_s).clamp(0.85, 1.60),
+                        hud,
+                    ))
+                })
                 // Row 3: Config-only mini strip BELOW the HP track (disappears completely in Combat
                 // Mode so the game's cyan Qi bar below stays 100% unobstructed and HP track never jumps!)
                 .when(!locked, |el| {
@@ -3410,6 +3421,111 @@ fn format_compact(val: f64) -> String {
     } else {
         format!("{:.0}", val)
     }
+}
+
+fn format_compact_hp(val: f64) -> String {
+    let clean = if val.is_finite() { val.max(0.0) } else { 0.0 };
+    if clean >= 100_000_000.0 {
+        format!("{:.2}亿", clean / 100_000_000.0)
+    } else if clean >= 1_000_000.0 {
+        format!("{:.0}万", clean / 10_000.0)
+    } else if clean >= 10_000.0 {
+        format!("{:.1}万", clean / 10_000.0)
+    } else {
+        format!("{:.0}", clean)
+    }
+}
+
+fn format_secondary_bar_text(bar: &SecondaryHpBar) -> String {
+    let pct = if bar.pct.is_finite() {
+        bar.pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    format!("{} · {:.1}% ({})", bar.label, pct, format_compact_hp(bar.hp))
+}
+
+fn render_secondary_bars_row(
+    bars: &[SecondaryHpBar],
+    w_px: f32,
+    track_h: f32,
+    scale: f32,
+    hud: HudTheme,
+) -> gpui::Div {
+    let sub_h = (16.0 * scale).clamp(14.0, 22.0);
+    let sub_font = (sub_h * 0.64).clamp(9.5, 13.0);
+    let gap_top = (track_h * 1.15).max(16.0);
+
+    div()
+        .w(px(w_px))
+        .mt(px(gap_top))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .children(bars.iter().take(4).map(|bar| {
+            let fill_rgb = match bar.kind {
+                SecondaryBarKind::Add => 0xd9534f,
+                SecondaryBarKind::HealTarget => 0x38b28b,
+                SecondaryBarKind::Mechanic => 0x9b6bd6,
+            };
+            let fill_ratio = if bar.pct.is_finite() {
+                (bar.pct / 100.0).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let shield_ratio = bar
+                .shield_pct
+                .filter(|sp| sp.is_finite() && *sp > 0.0 && bar.shield > 0.5)
+                .map(|sp| (sp / 100.0).clamp(0.0, 1.0) as f32);
+            let text = format_secondary_bar_text(bar);
+
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h(px(sub_h))
+                .rounded(px(3.0))
+                .overflow_hidden()
+                .bg(rgba(0x0E11_16C8))
+                .border_1()
+                .border_color(rgb_alpha(fill_rgb, 0.78))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(gpui::relative(fill_ratio))
+                        .bg(rgb_alpha(fill_rgb, 0.85)),
+                )
+                .when_some(shield_ratio, |d, sr| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(gpui::relative(sr))
+                            .h(px(2.0))
+                            .bg(rgba(0xFDE0_47EE)),
+                    )
+                })
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .px(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_family(MONO_FONT)
+                        .text_size(px(sub_font))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(hud.text_primary)
+                        .child(text),
+                )
+        }))
 }
 
 fn format_rate(val: f64) -> String {
@@ -4056,5 +4172,25 @@ mod tests {
         let boss_keys: Vec<&str> = boss_cards.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(self_keys, vec!["self:shuogu", "self:lin"]);
         assert_eq!(boss_keys, vec!["boss:bengjie", "boss:yishang"]);
+    }
+
+    #[test]
+    fn secondary_bar_compact_hp_and_label_format_cleanly() {
+        assert_eq!(format_compact_hp(2_020_000.0), "202万");
+        assert_eq!(format_compact_hp(109_094_778.0), "1.09亿");
+        assert_eq!(format_compact_hp(818_211.0), "81.8万");
+        assert_eq!(format_compact_hp(9_500.0), "9500");
+
+        let bar = SecondaryHpBar {
+            actor_id: yysls_types::ActorId(0xA101),
+            label: "小怪 1".to_string(),
+            hp: 2_020_000.0,
+            hp_max: 3_140_000.0,
+            pct: 64.3312,
+            shield: 0.0,
+            shield_pct: None,
+            kind: SecondaryBarKind::Add,
+        };
+        assert_eq!(format_secondary_bar_text(&bar), "小怪 1 · 64.3% (202万)");
     }
 }

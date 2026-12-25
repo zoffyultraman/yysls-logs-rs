@@ -3161,4 +3161,229 @@ mod tests {
         assert_eq!(new_peer.serial_id, 4);
         assert_eq!(new_peer.dungeon_serial_id, 4);
     }
+
+    #[test]
+    fn resolve_pre_pull_boss_candidates_locks_boss2_and_rejects_ambiguity() {
+        let domain = load_domain();
+        let space = ActorId(0x8801);
+        let yingmu_actor = ActorId(0x7111_22e3_5ece_239e);
+        let mechanic_actor = ActorId(0x3b25_2c9a_0000_0001);
+        let xuwang_actor = ActorId(0xbae5_b157_38f5_02ce);
+        let prop_actor = ActorId(0x351b_3043_0000_0001);
+        let dummy_actor = ActorId(0x1033_0000_0000_0001);
+        let dup_boss_actor = ActorId(0x7111_22e3_5ece_239f);
+
+        // 1. 婴母 (sid=280, gid=620, 24900036) + untargetable mechanic 24900037 (dser=-1) under preset=11180.
+        let ctx_yingmu = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(280),
+            dungeon_game_id: Some(620),
+            npcs: vec![
+                NpcIdentityRow {
+                    actor_hash: yingmu_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900036),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                },
+                NpcIdentityRow {
+                    actor_hash: mechanic_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900037),
+                    custom_value_id: None,
+                    serial_id: None,
+                    dungeon_serial_id: -1,
+                },
+            ],
+            preset: 11180,
+            decoder_proof: None,
+        };
+
+        // Unadmitted preset=11180 must be rejected pre-pull.
+        assert!(
+            domain
+                .resolve_pre_pull_boss_candidates(&ctx_yingmu, Some(HD_20261225_SHA))
+                .is_none()
+        );
+
+        // LocalRuntime-admitted preset=11180 locks cleanly onto 婴母 and ignores 24900037 (dser=-1).
+        domain.set_local_runtime_preset(Some(11180));
+        let ym_local = domain
+            .resolve_pre_pull_boss_candidates(&ctx_yingmu, Some(HD_20261225_SHA))
+            .expect("admitted local preset 11180 locks 婴母 pre-pull");
+        assert_eq!(ym_local.boss_actor_hash, yingmu_actor);
+        assert_eq!(ym_local.boss_name, "婴母（普通模式）");
+        assert_eq!(ym_local.dungeon_name.as_deref(), Some("人间恶相"));
+        assert!(ym_local.display_only);
+        assert_eq!(
+            ym_local.difficulty.as_ref().map(|d| d.mode.as_str()),
+            Some("normal")
+        );
+
+        // RemoteSigned-admitted preset=11180 also locks cleanly after clearing local runtime preset.
+        domain.set_local_runtime_preset(None);
+        assert!(
+            domain
+                .resolve_pre_pull_boss_candidates(&ctx_yingmu, Some(HD_20261225_SHA))
+                .is_none()
+        );
+        domain.admit_verified_remote_preset(11180, Some(HD_20261225_SHA));
+        let ym_remote = domain
+            .resolve_pre_pull_boss_candidates(&ctx_yingmu, Some(HD_20261225_SHA))
+            .expect("admitted remote preset 11180 locks 婴母 pre-pull");
+        assert_eq!(ym_remote.boss_actor_hash, yingmu_actor);
+        assert_eq!(ym_remote.boss_name, "婴母（普通模式）");
+
+        // 2. Mechanic entity 24900037 (dser=-1) alone must never match.
+        let ctx_mech_only = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(280),
+            dungeon_game_id: Some(620),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: mechanic_actor,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(24900037),
+                custom_value_id: None,
+                serial_id: None,
+                dungeon_serial_id: -1,
+            }],
+            preset: 11180,
+            decoder_proof: None,
+        };
+        assert!(
+            domain
+                .resolve_pre_pull_boss_candidates(&ctx_mech_only, Some(HD_20261225_SHA))
+                .is_none()
+        );
+
+        // 3. 虚妄身 (sid=286, gid=623, 18500041) with static props & dummies locks cleanly under preset=11180.
+        let ctx_xuwang = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(286),
+            dungeon_game_id: Some(623),
+            npcs: vec![
+                NpcIdentityRow {
+                    actor_hash: prop_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(18500049),
+                    custom_value_id: None,
+                    serial_id: Some(11),
+                    dungeon_serial_id: 11,
+                },
+                NpcIdentityRow {
+                    actor_hash: xuwang_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(18500041),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                },
+                NpcIdentityRow {
+                    actor_hash: dummy_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(103300000),
+                    custom_value_id: None,
+                    serial_id: None,
+                    dungeon_serial_id: -1,
+                },
+            ],
+            preset: 11180,
+            decoder_proof: None,
+        };
+        let xw = domain
+            .resolve_pre_pull_boss_candidates(&ctx_xuwang, Some(HD_20261225_SHA))
+            .expect("admitted preset 11180 locks 虚妄身 pre-pull");
+        assert_eq!(xw.boss_actor_hash, xuwang_actor);
+        assert_eq!(xw.boss_name, "虚妄身（普通模式）");
+        assert_eq!(xw.dungeon_name.as_deref(), Some("尔欲几时休"));
+        assert!(xw.display_only);
+
+        // 4. Ambiguous match: two distinct boss actors both matching returns None.
+        let ctx_ambiguous = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(280),
+            dungeon_game_id: Some(620),
+            npcs: vec![
+                NpcIdentityRow {
+                    actor_hash: yingmu_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900036),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                },
+                NpcIdentityRow {
+                    actor_hash: dup_boss_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900036),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                },
+            ],
+            preset: 11180,
+            decoder_proof: None,
+        };
+        assert!(
+            domain
+                .resolve_pre_pull_boss_candidates(&ctx_ambiguous, Some(HD_20261225_SHA))
+                .is_none()
+        );
+
+        // 5. Duplicate row for the SAME actor_hash deduplicates cleanly to Some(yingmu_actor).
+        let ctx_same_actor_dup = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(280),
+            dungeon_game_id: Some(620),
+            npcs: vec![
+                NpcIdentityRow {
+                    actor_hash: yingmu_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900036),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                },
+                NpcIdentityRow {
+                    actor_hash: yingmu_actor,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900036),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                },
+            ],
+            preset: 11180,
+            decoder_proof: None,
+        };
+        let dedup = domain
+            .resolve_pre_pull_boss_candidates(&ctx_same_actor_dup, Some(HD_20261225_SHA))
+            .expect("same-actor duplicate deduplicates cleanly");
+        assert_eq!(dedup.boss_actor_hash, yingmu_actor);
+
+        // 6. Scoped catalog pre-pull match works without game_data_manifest_sha256 (display_only=false).
+        let scoped_boss = ActorId(0x9999_0000_0000_0001);
+        let ctx_scoped = EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(250),
+            dungeon_game_id: Some(572),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: scoped_boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(22800004),
+                custom_value_id: Some(228000042),
+                serial_id: Some(2),
+                dungeon_serial_id: 2,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        };
+        let scoped_res = domain
+            .resolve_pre_pull_boss_candidates(&ctx_scoped, None)
+            .expect("scoped catalog resolves 愁铃客（挑战模式） pre-pull");
+        assert_eq!(scoped_res.boss_actor_hash, scoped_boss);
+        assert_eq!(scoped_res.boss_name, "愁铃客（挑战模式）");
+        assert!(!scoped_res.display_only);
+    }
 }

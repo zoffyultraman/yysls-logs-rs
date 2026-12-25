@@ -8,7 +8,7 @@ pub mod streams;
 pub mod tcp;
 
 pub use schema_dict::{DecoderProof, REQUIRED_CORE_SCHEMA_KEYS, SchemaDictionary, SchemaSource};
-pub use streams::BuffEvent;
+pub use streams::{BuffEvent, EncounterNpc, NpcIdentityRow};
 
 #[cfg(test)]
 mod tests {
@@ -1825,5 +1825,256 @@ mod tests {
         assert_eq!(out3.buff_events[0].kind, "field_patch");
         assert_eq!(out3.buff_events[0].start_ts_changed, Some(false));
         assert_eq!(out3.buff_events[0].resource_change_success, Some(true));
+    }
+
+    #[test]
+    fn streams_dynamic_npc_spawns_emits_encounter_npc_without_mutating_context() {
+        use crate::EncounterNpc;
+        use crate::msgpack_rpc::hash_actor_id;
+        use crate::streams::{EncounterEvent, ProtoDecoderWorker};
+        use prost_reflect::prost::Message as _;
+        use prost_reflect::{DynamicMessage, Kind, ReflectMessage, Value};
+        use rustc_hash::FxHashMap;
+
+        let dir = yysls_config::resolve_resources_dir().unwrap();
+        let schema = GateClientSchema::load_from_resources(&dir).unwrap();
+        let dict = SchemaDictionary::load_for_build(
+            &dir,
+            Some("3c3e754f7f228429fc0f105a4cb3e1702daf19c429191f030eeefdd97db3f319"),
+            Some("34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2"),
+        )
+        .unwrap();
+
+        let set_f = |m: &mut DynamicMessage, name: &str, v: Value| {
+            let f = m
+                .descriptor()
+                .fields()
+                .find(|fd| fd.name() == name)
+                .unwrap();
+            m.set_field(&f, v);
+        };
+        let sub_desc = |parent: &prost_reflect::MessageDescriptor, field: &str| {
+            let f = parent.fields().find(|fd| fd.name() == field).unwrap();
+            match f.kind() {
+                Kind::Message(d) => d,
+                _ => panic!("expected message field {field}"),
+            }
+        };
+
+        let aoi_prop_desc = schema.method_descriptor(10).unwrap().clone();
+        let create_desc = schema.method_descriptor(12).unwrap().clone();
+        let area_prop_desc = sub_desc(&create_desc, "props");
+        let prop_item_desc = sub_desc(&aoi_prop_desc, "props");
+        let prop_value_desc = sub_desc(&prop_item_desc, "name");
+
+        let pv_sindex = |name: &str| {
+            let idx = dict.index_of(name).unwrap();
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "sindex", Value::U32(idx));
+            Value::Message(m)
+        };
+        let pv_bytes = |b: &[u8]| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "svalue", Value::Bytes(b.to_vec().into()));
+            Value::Message(m)
+        };
+        let pv_i64 = |v: i64| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "ivalue", Value::I64(v));
+            Value::Message(m)
+        };
+        let pv_bool = |v: bool| {
+            let mut m = DynamicMessage::new(prop_value_desc.clone());
+            set_f(&mut m, "bvalue", Value::Bool(v));
+            Value::Message(m)
+        };
+        let encode_rpc = |mi: u16, msg: &DynamicMessage| {
+            let mut body = mi.to_le_bytes().to_vec();
+            body.extend_from_slice(&msg.encode_to_vec());
+            body
+        };
+
+        let mk_npc_prop = |key: &str, val: i64| {
+            let mut item = DynamicMessage::new(prop_item_desc.clone());
+            set_f(&mut item, "path", Value::List(vec![pv_sindex(key)]));
+            set_f(&mut item, "value", pv_i64(val));
+            Value::Message(item)
+        };
+
+        let mut worker = ProtoDecoderWorker::new(schema, dict.clone(), FxHashMap::default());
+
+        // 1. Create SpaceData and register ONLY `main_boss` in `dungeon.npcs`.
+        let mut create_space = DynamicMessage::new(create_desc.clone());
+        set_f(
+            &mut create_space,
+            "name",
+            Value::Bytes(b"SpaceData".to_vec().into()),
+        );
+        set_f(
+            &mut create_space,
+            "id",
+            Value::Bytes(b"boss2_space".to_vec().into()),
+        );
+        set_f(&mut create_space, "guid", Value::U64(500));
+        let out_sp = worker.decode_body(&encode_rpc(12, &create_space)).unwrap();
+        assert!(out_sp.dynamic_npc_spawns.is_empty());
+
+        let mut sid_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut sid_item, "oper", Value::U32(7));
+        set_f(&mut sid_item, "path", Value::List(vec![pv_sindex("dungeon_sid")]));
+        set_f(&mut sid_item, "value", pv_i64(280));
+        let mut gid_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut gid_item, "oper", Value::U32(7));
+        set_f(
+            &mut gid_item,
+            "path",
+            Value::List(vec![pv_sindex("dungeon"), pv_sindex("dungeon_game_id")]),
+        );
+        set_f(&mut gid_item, "value", pv_i64(620));
+        let mut npc_reg_item = DynamicMessage::new(prop_item_desc.clone());
+        set_f(&mut npc_reg_item, "oper", Value::U32(7));
+        set_f(
+            &mut npc_reg_item,
+            "path",
+            Value::List(vec![
+                pv_sindex("dungeon"),
+                pv_sindex("npcs"),
+                pv_bytes(b"main_boss"),
+            ]),
+        );
+        set_f(&mut npc_reg_item, "value", pv_i64(1));
+        let mut prop_space = DynamicMessage::new(aoi_prop_desc.clone());
+        set_f(&mut prop_space, "guid", Value::U64(500));
+        set_f(
+            &mut prop_space,
+            "props",
+            Value::List(vec![
+                Value::Message(sid_item),
+                Value::Message(gid_item),
+                Value::Message(npc_reg_item),
+            ]),
+        );
+        worker.decode_body(&encode_rpc(10, &prop_space)).unwrap();
+
+        // 2. Spawn main_boss (registered in dungeon.npcs with dser=1).
+        let mut boss_ap = DynamicMessage::new(area_prop_desc.clone());
+        set_f(
+            &mut boss_ap,
+            "props",
+            Value::List(vec![
+                mk_npc_prop("No", 24900036),
+                mk_npc_prop("serial_id", 1),
+            ]),
+        );
+        let mut create_boss = DynamicMessage::new(create_desc.clone());
+        set_f(&mut create_boss, "name", Value::Bytes(b"Npc".to_vec().into()));
+        set_f(
+            &mut create_boss,
+            "id",
+            Value::Bytes(b"main_boss".to_vec().into()),
+        );
+        set_f(&mut create_boss, "guid", Value::U64(600));
+        set_f(&mut create_boss, "props", Value::Message(boss_ap));
+        let out_boss = worker.decode_body(&encode_rpc(12, &create_boss)).unwrap();
+        let boss_actor = hash_actor_id(b"main_boss");
+        assert_eq!(out_boss.dynamic_npc_spawns.len(), 1);
+        let boss_spawn: &EncounterNpc = &out_boss.dynamic_npc_spawns[0];
+        assert_eq!(boss_spawn.actor_hash, boss_actor);
+        assert_eq!(boss_spawn.entity_class, "Npc");
+        assert_eq!(boss_spawn.npc_template_no, Some(24900036));
+        assert_eq!(boss_spawn.custom_value_id, None);
+        assert_eq!(boss_spawn.serial_id, Some(1));
+        assert_eq!(boss_spawn.dungeon_serial_id, 1);
+        let boss_ctx = out_boss
+            .encounter_events
+            .iter()
+            .find_map(|e| match e {
+                EncounterEvent::Identity(c) => Some(c),
+                _ => None,
+            })
+            .expect("registered boss emits EncounterEvent::Identity");
+        assert_eq!(boss_ctx.npcs.len(), 1);
+        assert_eq!(boss_ctx.npcs[0].actor_hash, boss_actor);
+
+        // 3. Spawn a dynamic mechanic/add NPC NOT in SpaceData.dungeon.npcs.
+        let mut add_ap = DynamicMessage::new(area_prop_desc);
+        set_f(
+            &mut add_ap,
+            "props",
+            Value::List(vec![
+                mk_npc_prop("No", 24900037),
+                mk_npc_prop("custom_value_id", 990001),
+            ]),
+        );
+        let mut create_add = DynamicMessage::new(create_desc.clone());
+        set_f(&mut create_add, "name", Value::Bytes(b"Npc".to_vec().into()));
+        set_f(
+            &mut create_add,
+            "id",
+            Value::Bytes(b"dyn_add_1".to_vec().into()),
+        );
+        set_f(&mut create_add, "guid", Value::U64(601));
+        set_f(&mut create_add, "props", Value::Message(add_ap));
+        let out_add = worker.decode_body(&encode_rpc(12, &create_add)).unwrap();
+        let add_actor = hash_actor_id(b"dyn_add_1");
+        assert_eq!(out_add.dynamic_npc_spawns.len(), 1);
+        let add_spawn: &EncounterNpc = &out_add.dynamic_npc_spawns[0];
+        assert_eq!(add_spawn.actor_hash, add_actor);
+        assert_eq!(add_spawn.entity_class, "Npc");
+        assert_eq!(add_spawn.npc_template_no, Some(24900037));
+        assert_eq!(add_spawn.custom_value_id, Some(990001));
+        assert_eq!(add_spawn.serial_id, None);
+        assert_eq!(add_spawn.dungeon_serial_id, -1);
+        // Must NOT emit or mutate EncounterIdentityContext!
+        assert!(
+            !out_add
+                .encounter_events
+                .iter()
+                .any(|e| matches!(e, EncounterEvent::Identity(_)))
+        );
+
+        // 4. Subsequent SpaceData BossBattleState context still contains ONLY `main_boss`.
+        let mut battle_item = DynamicMessage::new(prop_item_desc);
+        set_f(&mut battle_item, "oper", Value::U32(7));
+        set_f(
+            &mut battle_item,
+            "path",
+            Value::List(vec![pv_sindex("dungeon"), pv_sindex("is_in_boss_battle")]),
+        );
+        set_f(&mut battle_item, "value", pv_bool(true));
+        let mut prop_battle = DynamicMessage::new(aoi_prop_desc);
+        set_f(&mut prop_battle, "guid", Value::U64(500));
+        set_f(
+            &mut prop_battle,
+            "props",
+            Value::List(vec![Value::Message(battle_item)]),
+        );
+        let out_battle = worker.decode_body(&encode_rpc(10, &prop_battle)).unwrap();
+        let battle_ctx = out_battle
+            .encounter_events
+            .iter()
+            .find_map(|e| match e {
+                EncounterEvent::BossBattleState { context, .. } => Some(context),
+                _ => None,
+            })
+            .expect("expected BossBattleState");
+        assert_eq!(battle_ctx.npcs.len(), 1);
+        assert_eq!(battle_ctx.npcs[0].actor_hash, boss_actor);
+
+        // 5. Non-Npc entities (Avatar) must NOT populate `dynamic_npc_spawns`.
+        let mut create_avatar = DynamicMessage::new(create_desc);
+        set_f(
+            &mut create_avatar,
+            "name",
+            Value::Bytes(b"Avatar".to_vec().into()),
+        );
+        set_f(
+            &mut create_avatar,
+            "id",
+            Value::Bytes(b"player_x".to_vec().into()),
+        );
+        set_f(&mut create_avatar, "guid", Value::U64(602));
+        let out_avatar = worker.decode_body(&encode_rpc(12, &create_avatar)).unwrap();
+        assert!(out_avatar.dynamic_npc_spawns.is_empty());
     }
 }

@@ -4,7 +4,7 @@
 //! & `IdentityCache` persistence under `%APPDATA%\YyslsLogs\`.
 
 use chrono::Utc;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -26,6 +26,7 @@ use yysls_proto::msgpack_rpc::StatisticRpc;
 use yysls_proto::schema_dict::SchemaSource;
 use yysls_proto::streams::{
     BuffEvent, DecodedRpcOutput, EncounterEvent, EncounterIdentityContext, MonitorControlEvent,
+    NpcIdentityRow,
 };
 use yysls_storage::session_store::{
     IdentityCache, IdentityRecord, LedgerWriter, atomic_write_json, portable_logs_dir,
@@ -128,6 +129,27 @@ pub struct BuffUiSnapshot {
     pub identity_conflict: bool,
 }
 
+/// Classification for compact secondary HP sub-bars rendered below the main Boss Qi bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondaryBarKind {
+    Add,
+    HealTarget,
+    Mechanic,
+}
+
+/// Compact secondary target HP bar entry (killable add, heal target, or actively draining mechanic).
+#[derive(Debug, Clone)]
+pub struct SecondaryHpBar {
+    pub actor_id: ActorId,
+    pub label: String,
+    pub hp: f64,
+    pub hp_max: f64,
+    pub pct: f64,
+    pub shield: f64,
+    pub shield_pct: Option<f64>,
+    pub kind: SecondaryBarKind,
+}
+
 /// Snapshot pushed to `BossHpOverlayView`.
 #[derive(Debug, Clone)]
 pub struct BossHpUiSnapshot {
@@ -149,6 +171,7 @@ pub struct BossHpUiSnapshot {
     pub qi_remaining_secs: f32,
     pub qi_extra_secs: f32,
     pub markers: Vec<BossHpMarker>,
+    pub secondary_bars: Vec<SecondaryHpBar>,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +203,9 @@ struct CooldownEstimateState {
 struct ActorHpState {
     hp: Option<f64>,
     hp_max: Option<f64>,
+    initial_hp: Option<f64>,
+    spawn_seq: u64,
+    is_avatar: bool,
     shield_total: Option<f64>,
     shield_self: Option<f64>,
     shield_max: Option<f64>,
@@ -294,6 +320,10 @@ pub struct LiveOverlayEngine {
     // Boss HP & Qi
     boss_qi: BossQiTracker,
     actor_hp: FxHashMap<ActorId, ActorHpState>,
+    next_actor_spawn_seq: u64,
+    dynamic_npcs: FxHashMap<ActorId, NpcIdentityRow>,
+    actor_dmg_received: FxHashMap<ActorId, f64>,
+    actor_mechanic_flags: FxHashMap<ActorId, FxHashSet<(u32, String)>>,
     boss_markers: Vec<BossHpMarker>,
     custom_boss_names: FxHashMap<i64, String>,
     last_stat_npc_no: Option<i64>,
@@ -359,6 +389,10 @@ impl LiveOverlayEngine {
             archived_fights: Vec::new(),
             boss_qi: BossQiTracker::default(),
             actor_hp: FxHashMap::default(),
+            next_actor_spawn_seq: 0,
+            dynamic_npcs: FxHashMap::default(),
+            actor_dmg_received: FxHashMap::default(),
+            actor_mechanic_flags: FxHashMap::default(),
             boss_markers,
             custom_boss_names,
             last_stat_npc_no: None,
@@ -380,6 +414,33 @@ impl LiveOverlayEngine {
 
     pub fn is_current_hd(&self) -> bool {
         self.current_game_data_sha() == Some(RDPS_20261225_MANIFEST_SHA256)
+    }
+
+    pub fn is_battle_active(&self) -> bool {
+        self.battle_active
+    }
+
+    fn actor_hp_entry_mut(&mut self, actor: ActorId) -> &mut ActorHpState {
+        let next_seq = &mut self.next_actor_spawn_seq;
+        self.actor_hp.entry(actor).or_insert_with(|| {
+            *next_seq += 1;
+            ActorHpState {
+                spawn_seq: *next_seq,
+                ..ActorHpState::default()
+            }
+        })
+    }
+
+    fn actor_has_any_mechanic_flag(&self, actor: ActorId) -> bool {
+        self.actor_mechanic_flags
+            .get(&actor)
+            .is_some_and(|flags| !flags.is_empty())
+    }
+
+    fn actor_has_mechanic_flag_in(&self, actor: ActorId, ids: &[u32]) -> bool {
+        self.actor_mechanic_flags
+            .get(&actor)
+            .is_some_and(|flags| flags.iter().any(|(id, _)| ids.contains(id)))
     }
 
     fn active_overlay_buffs(&self) -> &OverlayBuffsConfig {
@@ -552,6 +613,7 @@ impl LiveOverlayEngine {
                 self.boss_qi.clear_extension_buffs();
                 self.live_buffs.clear();
                 self.cooldown_estimates.clear();
+                self.actor_mechanic_flags.clear();
             }
             CaptureServiceEvent::Decoded {
                 ordinal,
@@ -609,6 +671,10 @@ impl LiveOverlayEngine {
         self.live_buffs.clear();
         self.cooldown_estimates.clear();
         self.actor_hp.clear();
+        self.next_actor_spawn_seq = 0;
+        self.dynamic_npcs.clear();
+        self.actor_dmg_received.clear();
+        self.actor_mechanic_flags.clear();
         self.boss_qi = BossQiTracker::default();
         self.current_context = None;
         self.battle_active = false;
@@ -722,6 +788,11 @@ impl LiveOverlayEngine {
             }
         }
 
+        // 1b. Dynamic NPC spawns (`AreaCreateEntityMsg(Npc)` metadata for adds/mechanics/heal targets)
+        for npc in &out.dynamic_npc_spawns {
+            self.dynamic_npcs.insert(npc.actor_hash, npc.clone());
+        }
+
         // 2. Attributes (Boss HP + Yellow Shield + rDPS W_DEF / resistances / shields)
         for attr in &out.attribute_events {
             self.rdps.observe_attribute(attr);
@@ -732,6 +803,9 @@ impl LiveOverlayEngine {
                     });
                     if remove_actor {
                         self.actor_hp.remove(&actor);
+                        self.dynamic_npcs.remove(&actor);
+                        self.actor_mechanic_flags.remove(&actor);
+                        self.actor_dmg_received.remove(&actor);
                     } else if let Some(st) = self.actor_hp.get_mut(&actor) {
                         st.clear_shield();
                     }
@@ -744,15 +818,32 @@ impl LiveOverlayEngine {
                 (attr.target_actor_hash, attr.attribute.as_deref(), attr.value)
             {
                 if attr.status == "decoded-observation" && val.is_finite() {
+                    let is_avatar = attr.target_class.as_deref() == Some("Avatar");
                     if attr_name == "HP" {
-                        self.actor_hp.entry(actor).or_default().hp = Some(val);
+                        let st = self.actor_hp_entry_mut(actor);
+                        st.hp = Some(val);
+                        if st.initial_hp.is_none() && val > 0.0 {
+                            st.initial_hp = Some(val);
+                        }
+                        if is_avatar {
+                            st.is_avatar = true;
+                        }
                     } else if attr_name == "HP_MAX" && val > 0.0 {
-                        self.actor_hp.entry(actor).or_default().hp_max = Some(val);
+                        let st = self.actor_hp_entry_mut(actor);
+                        st.hp_max = Some(val);
+                        if is_avatar {
+                            st.is_avatar = true;
+                        }
                     } else if matches!(attr_name, "SELF_HP_SHIELD" | "TOTAL_HP_SHIELD") {
-                        self.actor_hp
-                            .entry(actor)
-                            .or_default()
-                            .observe_shield(attr_name, val);
+                        let st = self.actor_hp_entry_mut(actor);
+                        st.observe_shield(attr_name, val);
+                        if is_avatar {
+                            st.is_avatar = true;
+                        }
+                    } else if is_avatar {
+                        if let Some(st) = self.actor_hp.get_mut(&actor) {
+                            st.is_avatar = true;
+                        }
                     }
                 }
             }
@@ -813,17 +904,37 @@ impl LiveOverlayEngine {
                         (Some(a), Some(bag_name)) => {
                             self.live_buffs
                                 .retain(|(actor, _), inst| *actor != a || inst.bag != bag_name);
+                            if let Some(flags) = self.actor_mechanic_flags.get_mut(&a) {
+                                flags.retain(|(_, b)| b != bag_name);
+                                if flags.is_empty() {
+                                    self.actor_mechanic_flags.remove(&a);
+                                }
+                            }
                         }
                         (Some(a), None) => {
                             self.live_buffs.retain(|(actor, _), _| *actor != a);
                             self.cooldown_estimates.retain(|(actor, _), _| *actor != a);
+                            self.actor_mechanic_flags.remove(&a);
+                            if reason == "observed_aoi_leave"
+                                || reason.starts_with("observed_aoi_")
+                                || reason.starts_with("guid_rebound")
+                            {
+                                self.actor_hp.remove(&a);
+                                self.dynamic_npcs.remove(&a);
+                                self.actor_dmg_received.remove(&a);
+                            }
                         }
                         (None, Some(bag_name)) => {
                             self.live_buffs.retain(|_, inst| inst.bag != bag_name);
+                            self.actor_mechanic_flags.retain(|_, flags| {
+                                flags.retain(|(_, b)| b != bag_name);
+                                !flags.is_empty()
+                            });
                         }
                         (None, None) => {
                             self.live_buffs.clear();
                             self.cooldown_estimates.clear();
+                            self.actor_mechanic_flags.clear();
                         }
                     }
                 }
@@ -900,7 +1011,19 @@ impl LiveOverlayEngine {
                         self.last_boss_battle_end = None;
                         self.actor_hp.retain(|actor, _| {
                             ctx.npcs.iter().any(|npc| npc.actor_hash == *actor)
+                                || out.dynamic_npc_spawns.iter().any(|n| n.actor_hash == *actor)
                         });
+                        self.dynamic_npcs.retain(|actor, _| {
+                            out.dynamic_npc_spawns.iter().any(|n| n.actor_hash == *actor)
+                        });
+                        self.actor_mechanic_flags.retain(|actor, _| {
+                            packet_has_mechanic_buff_for(
+                                &out.monitor_events,
+                                &out.buff_events,
+                                *actor,
+                            )
+                        });
+                        self.actor_dmg_received.clear();
                     }
                     self.update_current_context(ctx.clone());
                 }
@@ -989,6 +1112,7 @@ impl LiveOverlayEngine {
                                 self.last_boss_battle_end = None;
                                 self.last_finalized_battle = None;
                                 self.actor_school_totals.clear();
+                                self.actor_dmg_received.clear();
                                 self.boss_qi = BossQiTracker::default();
                                 for st in self.actor_hp.values_mut() {
                                     st.clear_shield();
@@ -1026,7 +1150,22 @@ impl LiveOverlayEngine {
                             if space_changed {
                                 self.actor_hp.retain(|actor, _| {
                                     context.npcs.iter().any(|npc| npc.actor_hash == *actor)
+                                        || out
+                                            .dynamic_npc_spawns
+                                            .iter()
+                                            .any(|n| n.actor_hash == *actor)
                                 });
+                                self.dynamic_npcs.retain(|actor, _| {
+                                    out.dynamic_npc_spawns.iter().any(|n| n.actor_hash == *actor)
+                                });
+                                self.actor_mechanic_flags.retain(|actor, _| {
+                                    packet_has_mechanic_buff_for(
+                                        &out.monitor_events,
+                                        &out.buff_events,
+                                        *actor,
+                                    )
+                                });
+                                self.actor_dmg_received.clear();
                             }
                         }
                     } else if (!*active && !*initial) || *initial || space_changed {
@@ -1038,6 +1177,9 @@ impl LiveOverlayEngine {
                         self.freeze_open_fight(obs_ms, obs_iso, !*initial);
                         self.update_current_context(context.clone());
                         self.battle_active = *active;
+                        if !*active || *initial || space_changed {
+                            self.actor_dmg_received.clear();
+                        }
                         if *initial || space_changed {
                             // Detach previous space's clock & ledger so stale Boss 1 heartbeats on
                             // Boss 2's map never mutate Boss 1's battle or Boss 2's HP bar label!
@@ -1055,6 +1197,20 @@ impl LiveOverlayEngine {
                         if space_changed {
                             self.actor_hp.retain(|actor, _| {
                                 context.npcs.iter().any(|npc| npc.actor_hash == *actor)
+                                    || out
+                                        .dynamic_npc_spawns
+                                        .iter()
+                                        .any(|n| n.actor_hash == *actor)
+                            });
+                            self.dynamic_npcs.retain(|actor, _| {
+                                out.dynamic_npc_spawns.iter().any(|n| n.actor_hash == *actor)
+                            });
+                            self.actor_mechanic_flags.retain(|actor, _| {
+                                packet_has_mechanic_buff_for(
+                                    &out.monitor_events,
+                                    &out.buff_events,
+                                    *actor,
+                                )
                             });
                         }
                     } else {
@@ -1133,10 +1289,16 @@ impl LiveOverlayEngine {
             }
         }
 
-        // 6. Damage hits (rDPS + school display inference + ledger)
+        // 6. Damage hits (rDPS + school display inference + secondary-add damage + ledger)
         // Note: `hit.hurt` is effective HP change (including heals), NOT per-source Qi damage.
         for hit in &out.damage_events {
             self.rdps.observe_damage(hit, obs_ms, Some(ordinal));
+            if hit.amount.is_finite() && hit.amount > 0.0 {
+                *self
+                    .actor_dmg_received
+                    .entry(hit.target_actor_hash)
+                    .or_insert(0.0) += hit.amount;
+            }
             if hit.source_actor_hash != hit.target_actor_hash {
                 if hit.amount.is_finite() && hit.amount > 0.0 {
                     let gd_sha = self
@@ -1267,6 +1429,7 @@ impl LiveOverlayEngine {
                         self.finalize_active_battle_ledger();
                         self.last_finalized_battle = None;
                         self.actor_school_totals.clear();
+                        self.actor_dmg_received.clear();
                         self.boss_qi = BossQiTracker::default();
                         for st in self.actor_hp.values_mut() {
                             st.clear_shield();
@@ -1432,6 +1595,29 @@ impl LiveOverlayEngine {
             return;
         }
         if let Some(no) = b.buff_no {
+            if let Some(actor) = b.target_actor_hash {
+                if is_tracked_mechanic_buff(no) {
+                    let bag = b.bag.as_deref().unwrap_or("");
+                    if b.kind == "remove_candidate" || b.kind.contains("clear") {
+                        if let Some(flags) = self.actor_mechanic_flags.get_mut(&actor) {
+                            flags.retain(|(id, existing_bag)| {
+                                *id != no || (!bag.is_empty() && existing_bag != bag)
+                            });
+                            if flags.is_empty() {
+                                self.actor_mechanic_flags.remove(&actor);
+                            }
+                        }
+                    } else if matches!(
+                        b.kind.as_str(),
+                        "apply_candidate" | "update" | "snapshot"
+                    ) {
+                        self.actor_mechanic_flags
+                            .entry(actor)
+                            .or_default()
+                            .insert((no, bag.to_string()));
+                    }
+                }
+            }
             if self.domain.challenge_buff_ids.contains(&no)
                 && b.kind != "remove_candidate"
                 && !b.kind.contains("clear")
@@ -1732,21 +1918,32 @@ impl LiveOverlayEngine {
             if let Some(id) = self.domain.resolve_display_identity(ctx, npc_no, gd_sha) {
                 return Some((id.boss_name, id.boss_actor_hash, None, id.difficulty));
             }
+        } else if let Some(id) = self.domain.resolve_pre_pull_boss_candidates(ctx, gd_sha) {
+            return Some((id.boss_name, id.boss_actor_hash, None, id.difficulty));
         }
 
-        // Display-only fallback for pre-pull or uncatalogued dungeon bosses:
-        // select the highest HP_MAX live dungeon NPC (excluding dummy/prop templates 103300000/103300001).
-        let best_npc = ctx
+        // Hardened display-only fallback for pre-pull or uncatalogued dungeon bosses:
+        // exclude dummy templates (103300000/103300001) and untargetable/invulnerable mechanic
+        // entities (1810063/70217/1500076/70063/200012), prefer dungeon_serial_id > 0 (mirroring
+        // upstream boss-hp-feed.cjs:444), and pick highest HP_MAX within the preferred tier.
+        let candidates: Vec<(ActorId, bool, f64)> = ctx
             .npcs
             .iter()
-            .filter(|n| !matches!(n.npc_template_no, Some(103300000 | 103300001)))
+            .filter(|n| n.entity_class.is_empty() || n.entity_class == "Npc")
+            .filter(|n| !is_dummy_npc_template(n.npc_template_no))
+            .filter(|n| !self.actor_has_any_mechanic_flag(n.actor_hash))
             .filter_map(|n| {
                 let st = self.actor_hp.get(&n.actor_hash)?;
                 let max_hp = st.hp_max.filter(|&m| m > 0.0)?;
-                Some((n.actor_hash, max_hp))
+                Some((n.actor_hash, n.dungeon_serial_id > 0, max_hp))
             })
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((actor, _)) = best_npc {
+            .collect();
+        let has_positive_dser = candidates.iter().any(|(_, pos_dser, _)| *pos_dser);
+        let best_npc = candidates
+            .into_iter()
+            .filter(|(_, pos_dser, _)| !has_positive_dser || *pos_dser)
+            .max_by(|a, b| a.2.total_cmp(&b.2));
+        if let Some((actor, _, _)) = best_npc {
             let fallback_name = stat_npc
                 .and_then(|n| {
                     self.custom_boss_names
@@ -2151,16 +2348,203 @@ impl LiveOverlayEngine {
         }
     }
 
+    fn build_secondary_bars(
+        &self,
+        main_boss: Option<ActorId>,
+        fake_boss: Option<ActorId>,
+    ) -> Vec<SecondaryHpBar> {
+        if !self.battle_active {
+            return Vec::new();
+        }
+
+        struct Candidate {
+            actor_id: ActorId,
+            kind: SecondaryBarKind,
+            spawn_seq: u64,
+            hp: f64,
+            hp_max: f64,
+            pct: f64,
+            shield: f64,
+            shield_pct: Option<f64>,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for (&actor, st) in &self.actor_hp {
+            if main_boss == Some(actor) || fake_boss == Some(actor) {
+                continue;
+            }
+            // Skip players (by Avatar attribute class, name cache, active combatant roster, self identity, or Avatar spawn)
+            if st.is_avatar
+                || self.live_names.contains_key(&actor)
+                || self
+                    .combat
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.actors.contains_key(&actor))
+                || self.pinned_self_actor == Some(actor)
+                || self.self_actor_candidates.contains(&actor)
+                || self
+                    .dynamic_npcs
+                    .get(&actor)
+                    .is_some_and(|n| n.entity_class == "Avatar")
+                || self.current_context.as_ref().is_some_and(|ctx| {
+                    ctx.npcs
+                        .iter()
+                        .any(|n| n.actor_hash == actor && n.entity_class == "Avatar")
+                })
+            {
+                continue;
+            }
+
+            let (Some(hp), Some(hp_max)) = (st.hp, st.hp_max) else {
+                continue;
+            };
+            if !hp.is_finite() || !hp_max.is_finite() || hp <= 0.0 || hp_max < 500_000.0 {
+                continue;
+            }
+
+            let template_no = self
+                .dynamic_npcs
+                .get(&actor)
+                .and_then(|n| n.npc_template_no)
+                .or_else(|| {
+                    self.current_context.as_ref().and_then(|ctx| {
+                        ctx.npcs
+                            .iter()
+                            .find(|n| n.actor_hash == actor)
+                            .and_then(|n| n.npc_template_no)
+                    })
+                });
+            if is_dummy_npc_template(template_no) {
+                continue;
+            }
+
+            // Exclude permanently invulnerable / untargetable props (70063 无敌 / 200012 不可选中)
+            if self.actor_has_mechanic_flag_in(actor, &[70063, 200012]) {
+                continue;
+            }
+
+            let has_untargetable =
+                self.actor_has_mechanic_flag_in(actor, &[1810063, 70217, 1500076]);
+            let has_1810063 = self.actor_has_mechanic_flag_in(actor, &[1810063]);
+            let dmg_received = self.actor_dmg_received.get(&actor).copied().unwrap_or(0.0);
+
+            // Gate HealTarget BEFORE Add: in real logs (e.g. `婴母` 1.64M heal allies), healer
+            // ticks arrive via Behit (`damage_events`) with `hit.amount > 0`, so checking `Add`
+            // first (or falling through at >= 99.9%) would misclassify heal targets as adds.
+            let is_heal_target =
+                !has_untargetable && st.initial_hp.is_some_and(|ih| ih < hp_max * 0.5);
+            let kind = if is_heal_target {
+                if hp < hp_max * 0.999 {
+                    SecondaryBarKind::HealTarget
+                } else {
+                    continue;
+                }
+            } else if !has_untargetable && dmg_received > 0.0 {
+                SecondaryBarKind::Add
+            } else if has_1810063 && hp < hp_max * 0.999 {
+                SecondaryBarKind::Mechanic
+            } else {
+                continue;
+            };
+
+            let pct = (hp / hp_max).clamp(0.0, 1.0) * 100.0;
+            let (shield_opt, shield_max_opt) = st.active_shield();
+            let shield = shield_opt.unwrap_or(0.0);
+            let shield_pct = match (shield_opt, shield_max_opt) {
+                (Some(cur), Some(max)) if max > 0.5 => Some((cur / max).clamp(0.0, 1.0) * 100.0),
+                _ => None,
+            };
+
+            candidates.push(Candidate {
+                actor_id: actor,
+                kind,
+                spawn_seq: st.spawn_seq,
+                hp,
+                hp_max,
+                pct,
+                shield,
+                shield_pct,
+            });
+        }
+
+        candidates.sort_by(|a, b| {
+            secondary_kind_rank(a.kind)
+                .cmp(&secondary_kind_rank(b.kind))
+                .then_with(|| a.spawn_seq.cmp(&b.spawn_seq))
+                .then_with(|| a.actor_id.0.cmp(&b.actor_id.0))
+        });
+        candidates.truncate(4);
+
+        let mut add_total = 0usize;
+        let mut heal_total = 0usize;
+        let mut mech_total = 0usize;
+        for c in &candidates {
+            match c.kind {
+                SecondaryBarKind::Add => add_total += 1,
+                SecondaryBarKind::HealTarget => heal_total += 1,
+                SecondaryBarKind::Mechanic => mech_total += 1,
+            }
+        }
+
+        let mut add_idx = 0usize;
+        let mut heal_idx = 0usize;
+        let mut mech_idx = 0usize;
+        candidates
+            .into_iter()
+            .map(|c| {
+                let label = match c.kind {
+                    SecondaryBarKind::Add => {
+                        add_idx += 1;
+                        if add_total > 1 {
+                            format!("小怪 {add_idx}")
+                        } else {
+                            "小怪".to_string()
+                        }
+                    }
+                    SecondaryBarKind::HealTarget => {
+                        heal_idx += 1;
+                        if heal_total > 1 {
+                            format!("治疗目标 {heal_idx}")
+                        } else {
+                            "治疗目标".to_string()
+                        }
+                    }
+                    SecondaryBarKind::Mechanic => {
+                        mech_idx += 1;
+                        if mech_total > 1 {
+                            format!("机制体 {mech_idx}")
+                        } else {
+                            "机制体".to_string()
+                        }
+                    }
+                };
+                SecondaryHpBar {
+                    actor_id: c.actor_id,
+                    label,
+                    hp: c.hp,
+                    hp_max: c.hp_max,
+                    pct: c.pct,
+                    shield: c.shield,
+                    shield_pct: c.shield_pct,
+                    kind: c.kind,
+                }
+            })
+            .collect()
+    }
+
     pub fn snapshot_boss_hp(&self, now_ms: i64) -> BossHpUiSnapshot {
         let resolved = self.resolve_current_boss();
-        let (boss_name, real_state, fake_state, split_mode) = match resolved {
+        let (boss_name, main_boss, fake_boss, real_state, fake_state, split_mode) = match resolved {
             Some((name, main, fake_opt, _)) => {
                 let real = self.actor_hp.get(&main).cloned().unwrap_or_default();
                 let fake = fake_opt.and_then(|f| self.actor_hp.get(&f).cloned());
-                (name, real, fake, fake_opt.is_some())
+                (name, Some(main), fake_opt, real, fake, fake_opt.is_some())
             }
             None => (
                 "等待首领目标".to_string(),
+                None,
+                None,
                 ActorHpState::default(),
                 None,
                 false,
@@ -2187,6 +2571,7 @@ impl LiveOverlayEngine {
             .as_ref()
             .map(ActorHpState::active_shield)
             .unwrap_or((None, None));
+        let secondary_bars = self.build_secondary_bars(main_boss, fake_boss);
 
         BossHpUiSnapshot {
             boss_name,
@@ -2207,7 +2592,45 @@ impl LiveOverlayEngine {
             qi_remaining_secs: qi_rem,
             qi_extra_secs: qi_extra,
             markers: self.boss_markers.clone(),
+            secondary_bars,
         }
+    }
+}
+
+fn is_tracked_mechanic_buff(buff_no: u32) -> bool {
+    matches!(buff_no, 1810063 | 70217 | 1500076 | 70063 | 200012)
+}
+
+fn packet_has_mechanic_buff_for(
+    monitor_events: &[MonitorControlEvent],
+    buff_events: &[BuffEvent],
+    actor: ActorId,
+) -> bool {
+    let is_active_kind = |k: &str| matches!(k, "apply_candidate" | "update" | "snapshot");
+    monitor_events.iter().any(|m| {
+        matches!(
+            m,
+            MonitorControlEvent::Buff(b)
+                if is_active_kind(b.kind.as_str())
+                    && b.target_actor_hash == Some(actor)
+                    && b.buff_no.is_some_and(is_tracked_mechanic_buff)
+        )
+    }) || buff_events.iter().any(|b| {
+        is_active_kind(b.kind.as_str())
+            && b.target_actor_hash == Some(actor)
+            && b.buff_no.is_some_and(is_tracked_mechanic_buff)
+    })
+}
+
+fn is_dummy_npc_template(template_no: Option<i64>) -> bool {
+    matches!(template_no, Some(103300000 | 103300001))
+}
+
+fn secondary_kind_rank(kind: SecondaryBarKind) -> u8 {
+    match kind {
+        SecondaryBarKind::Add => 0,
+        SecondaryBarKind::HealTarget => 1,
+        SecondaryBarKind::Mechanic => 2,
     }
 }
 
@@ -4893,6 +5316,655 @@ mod tests {
         let kept = bl.last_stats_val.as_ref().unwrap();
         assert!((kept["timeCostSeconds"].as_f64().unwrap() - 53.39).abs() < 1e-6);
         assert_eq!(kept["observedAt"].as_str(), Some("t1"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boss_hp_lock_never_hijacked_by_higher_hp_untargetable_mechanic_entity() {
+        use yysls_proto::streams::AttributeEvent;
+
+        let (mut engine, tmp) = new_test_engine("boss_lock_hardening");
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+        engine.domain.set_local_runtime_preset(Some(11180));
+
+        let s1 = ActorId(0x2801);
+        let boss = ActorId(0x7111_22E3);
+        let mech = ActorId(0x3B25_2C9A);
+        let dummy = ActorId(0x1033_0001);
+
+        let mk_attr = |actor: ActorId, name: &str, val: f64| AttributeEvent {
+            target_actor_hash: Some(actor),
+            target_class: Some("Npc".to_string()),
+            attribute: Some(name.to_string()),
+            initial: true,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(val),
+            reason: None,
+        };
+
+        let ctx_yingmu = EncounterIdentityContext {
+            space_hash: s1,
+            dungeon_sid: Some(280),
+            dungeon_game_id: Some(620),
+            npcs: vec![
+                NpcIdentityRow {
+                    actor_hash: boss,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900036),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                },
+                NpcIdentityRow {
+                    actor_hash: mech,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900037),
+                    custom_value_id: None,
+                    serial_id: None,
+                    dungeon_serial_id: -1,
+                },
+                NpcIdentityRow {
+                    actor_hash: dummy,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(103300000),
+                    custom_value_id: None,
+                    serial_id: None,
+                    dungeon_serial_id: 9,
+                },
+            ],
+            preset: 11180,
+            decoder_proof: None,
+        };
+
+        // 1. Pre-pull (`stat_npc == None`): `resolve_pre_pull_boss_candidates` locks onto `婴母`
+        // (87.28M, dser=1) even though `24900037` has higher HP_MAX (109.09M, dser=-1, buff 1810063)
+        // and dummy 103300000 has huge HP_MAX.
+        let mut init_out = DecodedRpcOutput::default();
+        init_out
+            .encounter_events
+            .push(EncounterEvent::Identity(ctx_yingmu));
+        init_out
+            .attribute_events
+            .push(mk_attr(boss, "HP_MAX", 87_275_822.4));
+        init_out
+            .attribute_events
+            .push(mk_attr(boss, "HP", 87_275_822.4));
+        init_out
+            .attribute_events
+            .push(mk_attr(mech, "HP_MAX", 109_094_778.0));
+        init_out
+            .attribute_events
+            .push(mk_attr(mech, "HP", 109_094_778.0));
+        init_out
+            .attribute_events
+            .push(mk_attr(dummy, "HP_MAX", 999_999_999.0));
+        init_out
+            .attribute_events
+            .push(mk_attr(dummy, "HP", 999_999_999.0));
+        let mut mech_buff = mk_buff_ev(
+            "apply_candidate",
+            mech,
+            "inst_1810063",
+            1810063,
+            Some(9999.0),
+            Some(100.0),
+            None,
+        );
+        mech_buff.target_class = Some("Npc".to_string());
+        init_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(mech_buff));
+        engine.ingest_decoded(1, 10_000, "2026-12-25T15:24:00.000Z", init_out);
+
+        let snap_pre = engine.snapshot_boss_hp(10_000);
+        assert!(snap_pre.has_live_boss);
+        assert_eq!(snap_pre.boss_name, "婴母（普通模式）");
+        assert!((snap_pre.real_hp_max.unwrap() - 87_275_822.4).abs() < 1e-3);
+        assert!(engine.is_current_boss(boss));
+        assert!(!engine.is_current_boss(mech));
+        assert!(snap_pre.secondary_bars.is_empty());
+
+        // 2. Display-only fallback (uncatalogued dungeon & no game_data manifest):
+        // (a) With 1810063 AND dser=-1 on mech -> STILL locks onto boss (87.28M), never mech (109.09M).
+        engine.session_meta = None;
+        let s2 = ActorId(0x2802);
+        let ctx_uncat = EncounterIdentityContext {
+            space_hash: s2,
+            dungeon_sid: Some(999),
+            dungeon_game_id: Some(999),
+            npcs: vec![
+                NpcIdentityRow {
+                    actor_hash: boss,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900036),
+                    custom_value_id: None,
+                    serial_id: Some(1),
+                    dungeon_serial_id: 1,
+                },
+                NpcIdentityRow {
+                    actor_hash: mech,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(24900037),
+                    custom_value_id: None,
+                    serial_id: None,
+                    dungeon_serial_id: -1,
+                },
+                NpcIdentityRow {
+                    actor_hash: dummy,
+                    entity_class: "Npc".to_string(),
+                    npc_template_no: Some(103300001),
+                    custom_value_id: None,
+                    serial_id: None,
+                    dungeon_serial_id: 5,
+                },
+            ],
+            preset: 11180,
+            decoder_proof: None,
+        };
+        let mut fallback_out = DecodedRpcOutput::default();
+        fallback_out
+            .encounter_events
+            .push(EncounterEvent::Identity(ctx_uncat));
+        fallback_out
+            .attribute_events
+            .push(mk_attr(boss, "HP_MAX", 87_275_822.4));
+        fallback_out
+            .attribute_events
+            .push(mk_attr(boss, "HP", 80_000_000.0));
+        fallback_out
+            .attribute_events
+            .push(mk_attr(mech, "HP_MAX", 109_094_778.0));
+        fallback_out
+            .attribute_events
+            .push(mk_attr(mech, "HP", 109_094_778.0));
+        fallback_out
+            .attribute_events
+            .push(mk_attr(dummy, "HP_MAX", 999_999_999.0));
+        fallback_out
+            .attribute_events
+            .push(mk_attr(dummy, "HP", 999_999_999.0));
+        engine.ingest_decoded(2, 11_000, "2026-12-25T15:24:01.000Z", fallback_out);
+
+        // (b) Space transition cleared old mechanic flags: even WITHOUT 1810063 on mech,
+        // dser=1 > 0 still beats dser=-1 <= 0!
+        assert!(!engine.actor_has_any_mechanic_flag(mech));
+        let snap_fb_dser = engine.snapshot_boss_hp(11_000);
+        assert!(snap_fb_dser.has_live_boss);
+        assert!((snap_fb_dser.real_hp_max.unwrap() - 87_275_822.4).abs() < 1e-3);
+        assert!(engine.is_current_boss(boss));
+        assert!(!engine.is_current_boss(mech));
+
+        // (c) Even if both have dser > 0, applying 1810063 excludes mech while unknown_operation
+        // on boss is ignored and never excludes boss!
+        let mut ctx_both_pos = engine.current_context.clone().unwrap();
+        ctx_both_pos.npcs[1].dungeon_serial_id = 2;
+        let mut buff_out = DecodedRpcOutput::default();
+        buff_out
+            .encounter_events
+            .push(EncounterEvent::Identity(ctx_both_pos));
+        let mut mech_invul = mk_buff_ev(
+            "snapshot",
+            mech,
+            "inst_mech_flag",
+            1810063,
+            Some(9999.0),
+            Some(200.0),
+            None,
+        );
+        mech_invul.target_class = Some("Npc".to_string());
+        buff_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(mech_invul));
+        let mut boss_unk = mk_buff_ev(
+            "unknown_operation",
+            boss,
+            "inst_boss_unk",
+            1810063,
+            Some(9999.0),
+            Some(200.0),
+            None,
+        );
+        boss_unk.target_class = Some("Npc".to_string());
+        buff_out
+            .monitor_events
+            .push(MonitorControlEvent::Buff(boss_unk));
+        engine.ingest_decoded(3, 12_000, "2026-12-25T15:24:02.000Z", buff_out);
+
+        assert!(engine.actor_has_any_mechanic_flag(mech));
+        assert!(!engine.actor_has_any_mechanic_flag(boss));
+        let snap_fb_buff = engine.snapshot_boss_hp(12_000);
+        assert!(snap_fb_buff.has_live_boss);
+        assert!((snap_fb_buff.real_hp_max.unwrap() - 87_275_822.4).abs() < 1e-3);
+        assert!(engine.is_current_boss(boss));
+        assert!(!engine.is_current_boss(mech));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn secondary_bars_track_killable_adds_heal_targets_and_draining_mechanics_cleanly() {
+        use yysls_proto::msgpack_rpc::{DamageHitEvent, WireIdentityEvent};
+        use yysls_proto::streams::AttributeEvent;
+
+        let (mut engine, tmp) = new_test_engine("secondary_bars");
+        engine.session_meta = Some(mk_hd_20261225_session_meta());
+        engine.domain.set_local_runtime_preset(Some(11180));
+
+        let mk_attr = |actor: ActorId, name: &str, val: f64| AttributeEvent {
+            target_actor_hash: Some(actor),
+            target_class: Some("Npc".to_string()),
+            attribute: Some(name.to_string()),
+            initial: false,
+            salt_generation: Some(1),
+            salt_known: true,
+            status: "decoded-observation".to_string(),
+            value: Some(val),
+            reason: None,
+        };
+        let mk_hit = |src: ActorId, tgt: ActorId, amount: f64| DamageHitEvent {
+            source_actor_hash: src,
+            target_actor_hash: tgt,
+            amount,
+            hurt: amount,
+            raw_skill_id: Some(20802001),
+            raw_calcpoint_id: Some(2080200101),
+            strength: None,
+            absorbed_heal: None,
+            damage_flags: 0,
+            behit_param: String::new(),
+            sync_sub_index: None,
+            envelope_method: 0,
+        };
+        let mk_npc_spawn = |actor: ActorId, cls: &str, tmpl: Option<i64>| NpcIdentityRow {
+            actor_hash: actor,
+            entity_class: cls.to_string(),
+            npc_template_no: tmpl,
+            custom_value_id: None,
+            serial_id: None,
+            dungeon_serial_id: -1,
+        };
+
+        // =====================================================================
+        // Scenario A: `虚妄身` (sid=286, gid=623) — 2x 1.44M Wave 1 & 3x 3.14M Wave 2 adds,
+        // player & dummy 103300000 exclusion, hp=0 / observed_aoi_leave / fight-end cleanup.
+        // =====================================================================
+        let s_xws = ActorId(0x2860);
+        let boss_xws = ActorId(0xBAE5_B157);
+        let p_self = ActorId(0x1001);
+        let p_avatar = ActorId(0x1002);
+        let p_tank_attr = ActorId(0x1003);
+        let dummy = ActorId(0x1033_0000);
+        let invul_prop = ActorId(0x7006_3000);
+        let add_w1_a = ActorId(0xA101);
+        let add_w1_b = ActorId(0xA102);
+
+        let ctx_xws = EncounterIdentityContext {
+            space_hash: s_xws,
+            dungeon_sid: Some(286),
+            dungeon_game_id: Some(623),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss_xws,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(18500041),
+                custom_value_id: None,
+                serial_id: Some(1),
+                dungeon_serial_id: 1,
+            }],
+            preset: 11180,
+            decoder_proof: None,
+        };
+
+        engine.pin_self_actor(p_self);
+        let mut pull_xws = DecodedRpcOutput::default();
+        pull_xws.identities.push(WireIdentityEvent {
+            id_hash: p_self,
+            name: "测试侠客".to_string(),
+            name_source: "avatar_nickname".to_string(),
+        });
+        pull_xws
+            .encounter_events
+            .push(EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: s_xws,
+                context: ctx_xws.clone(),
+            });
+        pull_xws
+            .attribute_events
+            .push(mk_attr(boss_xws, "HP_MAX", 293_963_180.94));
+        pull_xws
+            .attribute_events
+            .push(mk_attr(boss_xws, "HP", 250_000_000.0));
+        // Excluded distractors: player, Avatar-class spawn, 103300000 dummy, 70063 invulnerable NPC
+        pull_xws
+            .dynamic_npc_spawns
+            .push(mk_npc_spawn(p_avatar, "Avatar", None));
+        pull_xws
+            .dynamic_npc_spawns
+            .push(mk_npc_spawn(dummy, "Npc", Some(103300000)));
+        pull_xws
+            .dynamic_npc_spawns
+            .push(mk_npc_spawn(invul_prop, "Npc", Some(999999)));
+        for a in [p_self, p_avatar, dummy, invul_prop] {
+            pull_xws
+                .attribute_events
+                .push(mk_attr(a, "HP_MAX", 1_000_000.0));
+            pull_xws
+                .attribute_events
+                .push(mk_attr(a, "HP", 600_000.0));
+            pull_xws.damage_events.push(mk_hit(p_self, a, 50_000.0));
+        }
+        // Unnamed high-HP player tank identified solely via AttributeEvent.target_class = "Avatar"
+        for (attr_name, val) in [("HP_MAX", 600_000.0), ("HP", 450_000.0)] {
+            let mut av_attr = mk_attr(p_tank_attr, attr_name, val);
+            av_attr.target_class = Some("Avatar".to_string());
+            pull_xws.attribute_events.push(av_attr);
+        }
+        pull_xws
+            .damage_events
+            .push(mk_hit(boss_xws, p_tank_attr, 150_000.0));
+        let mut invul_ev = mk_buff_ev(
+            "apply_candidate",
+            invul_prop,
+            "inst_70063",
+            70063,
+            Some(9999.0),
+            Some(10.0),
+            None,
+        );
+        invul_ev.target_class = Some("Npc".to_string());
+        pull_xws
+            .monitor_events
+            .push(MonitorControlEvent::Buff(invul_ev));
+        engine.ingest_decoded(1, 10_000, "2026-12-25T13:30:00.000Z", pull_xws);
+
+        let snap0 = engine.snapshot_boss_hp(10_000);
+        assert_eq!(snap0.boss_name, "虚妄身（普通模式）");
+        assert!(snap0.secondary_bars.is_empty());
+
+        // Wave 1 spawns 2x 1.44M adds and players hit them
+        let mut wave1 = DecodedRpcOutput::default();
+        wave1
+            .dynamic_npc_spawns
+            .push(mk_npc_spawn(add_w1_a, "Npc", Some(1900140)));
+        wave1
+            .dynamic_npc_spawns
+            .push(mk_npc_spawn(add_w1_b, "Npc", Some(1900140)));
+        wave1
+            .attribute_events
+            .push(mk_attr(add_w1_a, "HP_MAX", 1_440_000.0));
+        wave1
+            .attribute_events
+            .push(mk_attr(add_w1_a, "HP", 1_080_000.0));
+        wave1
+            .attribute_events
+            .push(mk_attr(add_w1_b, "HP_MAX", 1_440_000.0));
+        wave1
+            .attribute_events
+            .push(mk_attr(add_w1_b, "HP", 720_000.0));
+        wave1.damage_events.push(mk_hit(p_self, add_w1_a, 360_000.0));
+        wave1.damage_events.push(mk_hit(p_self, add_w1_b, 720_000.0));
+        engine.ingest_decoded(2, 20_000, "2026-12-25T13:30:10.000Z", wave1);
+
+        let snap_w1 = engine.snapshot_boss_hp(20_000);
+        assert_eq!(snap_w1.secondary_bars.len(), 2);
+        assert_eq!(snap_w1.secondary_bars[0].actor_id, add_w1_a);
+        assert_eq!(snap_w1.secondary_bars[0].label, "小怪 1");
+        assert_eq!(snap_w1.secondary_bars[0].kind, SecondaryBarKind::Add);
+        assert!((snap_w1.secondary_bars[0].pct - 75.0).abs() < 1e-3);
+        assert_eq!(snap_w1.secondary_bars[1].actor_id, add_w1_b);
+        assert_eq!(snap_w1.secondary_bars[1].label, "小怪 2");
+        assert!((snap_w1.secondary_bars[1].pct - 50.0).abs() < 1e-3);
+
+        // add_w1_a dies (HP=0) -> disappears immediately; remaining single add uses singular label
+        let mut kill_a = DecodedRpcOutput::default();
+        kill_a
+            .attribute_events
+            .push(mk_attr(add_w1_a, "HP", 0.0));
+        engine.ingest_decoded(3, 25_000, "2026-12-25T13:30:15.000Z", kill_a);
+        let snap_one = engine.snapshot_boss_hp(25_000);
+        assert_eq!(snap_one.secondary_bars.len(), 1);
+        assert_eq!(snap_one.secondary_bars[0].actor_id, add_w1_b);
+        assert_eq!(snap_one.secondary_bars[0].label, "小怪");
+
+        // add_w1_b leaves AOI -> cleaned up immediately from all tracking maps
+        let mut leave_b = DecodedRpcOutput::default();
+        leave_b.monitor_events.push(MonitorControlEvent::Invalidate {
+            target_actor_hash: Some(add_w1_b),
+            bag: None,
+            reason: "observed_aoi_leave".to_string(),
+        });
+        engine.ingest_decoded(4, 26_000, "2026-12-25T13:30:16.000Z", leave_b);
+        assert!(engine.snapshot_boss_hp(26_000).secondary_bars.is_empty());
+        assert!(!engine.actor_hp.contains_key(&add_w1_b));
+        assert!(!engine.dynamic_npcs.contains_key(&add_w1_b));
+        assert!(!engine.actor_dmg_received.contains_key(&add_w1_b));
+
+        // Wave 2: 3x 3.14M adds (plus 2 extra to verify deterministic cap at 4)
+        let w2_ids = [
+            ActorId(0xA201),
+            ActorId(0xA202),
+            ActorId(0xA203),
+            ActorId(0xA204),
+            ActorId(0xA205),
+        ];
+        let mut wave2 = DecodedRpcOutput::default();
+        for &aid in &w2_ids[..3] {
+            wave2
+                .dynamic_npc_spawns
+                .push(mk_npc_spawn(aid, "Npc", Some(1900119)));
+            wave2
+                .attribute_events
+                .push(mk_attr(aid, "HP_MAX", 3_140_000.0));
+            wave2
+                .attribute_events
+                .push(mk_attr(aid, "HP", 2_020_000.0));
+            wave2.damage_events.push(mk_hit(p_self, aid, 1_120_000.0));
+        }
+        engine.ingest_decoded(5, 30_000, "2026-12-25T13:30:20.000Z", wave2);
+        let snap_w2 = engine.snapshot_boss_hp(30_000);
+        assert_eq!(snap_w2.secondary_bars.len(), 3);
+        let labels_w2: Vec<&str> = snap_w2
+            .secondary_bars
+            .iter()
+            .map(|b| b.label.as_str())
+            .collect();
+        assert_eq!(labels_w2, vec!["小怪 1", "小怪 2", "小怪 3"]);
+
+        // Add 2 more -> capped strictly at 4 in spawn_seq order
+        let mut wave2_extra = DecodedRpcOutput::default();
+        for &aid in &w2_ids[3..] {
+            wave2_extra
+                .dynamic_npc_spawns
+                .push(mk_npc_spawn(aid, "Npc", Some(1900119)));
+            wave2_extra
+                .attribute_events
+                .push(mk_attr(aid, "HP_MAX", 3_140_000.0));
+            wave2_extra
+                .attribute_events
+                .push(mk_attr(aid, "HP", 2_500_000.0));
+            wave2_extra
+                .damage_events
+                .push(mk_hit(p_self, aid, 640_000.0));
+        }
+        engine.ingest_decoded(6, 31_000, "2026-12-25T13:30:21.000Z", wave2_extra);
+        let snap_cap = engine.snapshot_boss_hp(31_000);
+        assert_eq!(snap_cap.secondary_bars.len(), 4);
+        assert_eq!(snap_cap.secondary_bars[3].actor_id, w2_ids[3]);
+        assert_eq!(snap_cap.secondary_bars[3].label, "小怪 4");
+
+        // Fight end immediately hides all secondary bars
+        let mut end_xws = DecodedRpcOutput::default();
+        end_xws
+            .encounter_events
+            .push(EncounterEvent::BossBattleState {
+                active: false,
+                initial: false,
+                previous_active: Some(true),
+                state_changed: true,
+                space_hash: s_xws,
+                context: ctx_xws,
+            });
+        engine.ingest_decoded(7, 40_000, "2026-12-25T13:30:30.000Z", end_xws);
+        assert!(engine.snapshot_boss_hp(40_000).secondary_bars.is_empty());
+
+        // =====================================================================
+        // Scenario B: `婴母` (sid=280, gid=620) — 1.64M heal target (1% -> 50% -> 100% auto-hide)
+        // + static 100% vs draining 109.09M `24900037` mechanic entity.
+        // =====================================================================
+        let s_ym = ActorId(0x2809);
+        let boss_ym = ActorId(0x7111_0001);
+        let heal_ally = ActorId(0xFA45_E773);
+        let mech_static = ActorId(0xB63F_15C8);
+        let mech_drain = ActorId(0x171A_95C8);
+
+        let ctx_ym = EncounterIdentityContext {
+            space_hash: s_ym,
+            dungeon_sid: Some(280),
+            dungeon_game_id: Some(620),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss_ym,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(24900036),
+                custom_value_id: None,
+                serial_id: Some(1),
+                dungeon_serial_id: 1,
+            }],
+            preset: 11180,
+            decoder_proof: None,
+        };
+
+        let mut pull_ym = DecodedRpcOutput::default();
+        pull_ym
+            .encounter_events
+            .push(EncounterEvent::BossBattleState {
+                active: true,
+                initial: false,
+                previous_active: Some(false),
+                state_changed: true,
+                space_hash: s_ym,
+                context: ctx_ym,
+            });
+        pull_ym
+            .attribute_events
+            .push(mk_attr(boss_ym, "HP_MAX", 87_275_822.4));
+        pull_ym
+            .attribute_events
+            .push(mk_attr(boss_ym, "HP", 60_000_000.0));
+        engine.ingest_decoded(8, 50_000, "2026-12-25T15:25:00.000Z", pull_ym);
+
+        // Mid-fight dynamic spawns: heal target at 1% (with 229,171 healer shield),
+        // static 100% 24900037 (must stay HIDDEN), and actively draining 97.5% 24900037.
+        let mut ym_spawns = DecodedRpcOutput::default();
+        ym_spawns
+            .dynamic_npc_spawns
+            .push(mk_npc_spawn(heal_ally, "Npc", Some(24900099)));
+        ym_spawns
+            .attribute_events
+            .push(mk_attr(heal_ally, "HP_MAX", 1_636_421.67));
+        ym_spawns
+            .attribute_events
+            .push(mk_attr(heal_ally, "HP", 16_364.22));
+        ym_spawns
+            .attribute_events
+            .push(mk_attr(heal_ally, "TOTAL_HP_SHIELD", 229_171.0));
+        ym_spawns
+            .dynamic_npc_spawns
+            .push(mk_npc_spawn(mech_static, "Npc", Some(24900037)));
+        ym_spawns
+            .attribute_events
+            .push(mk_attr(mech_static, "HP_MAX", 109_094_778.0));
+        ym_spawns
+            .attribute_events
+            .push(mk_attr(mech_static, "HP", 109_094_778.0));
+        ym_spawns
+            .dynamic_npc_spawns
+            .push(mk_npc_spawn(mech_drain, "Npc", Some(24900037)));
+        ym_spawns
+            .attribute_events
+            .push(mk_attr(mech_drain, "HP_MAX", 109_094_778.0));
+        ym_spawns
+            .attribute_events
+            .push(mk_attr(mech_drain, "HP", 106_367_408.55));
+        for (aid, inst) in [(mech_static, "inst_ms"), (mech_drain, "inst_md")] {
+            let mut b = mk_buff_ev(
+                "apply_candidate",
+                aid,
+                inst,
+                1810063,
+                Some(9999.0),
+                Some(50.0),
+                None,
+            );
+            b.target_class = Some("Npc".to_string());
+            ym_spawns.monitor_events.push(MonitorControlEvent::Buff(b));
+        }
+        engine.ingest_decoded(9, 52_000, "2026-12-25T15:25:02.000Z", ym_spawns);
+
+        let snap_ym1 = engine.snapshot_boss_hp(52_000);
+        assert_eq!(snap_ym1.boss_name, "婴母（普通模式）");
+        assert!((snap_ym1.real_hp_max.unwrap() - 87_275_822.4).abs() < 1e-3);
+        assert_eq!(snap_ym1.secondary_bars.len(), 2);
+        // HealTarget sorts before Mechanic
+        assert_eq!(snap_ym1.secondary_bars[0].actor_id, heal_ally);
+        assert_eq!(snap_ym1.secondary_bars[0].kind, SecondaryBarKind::HealTarget);
+        assert_eq!(snap_ym1.secondary_bars[0].label, "治疗目标");
+        assert!((snap_ym1.secondary_bars[0].pct - 1.0).abs() < 0.05);
+        assert!((snap_ym1.secondary_bars[0].shield - 229_171.0).abs() < 1e-3);
+        assert_eq!(snap_ym1.secondary_bars[0].shield_pct, Some(100.0));
+        assert_eq!(snap_ym1.secondary_bars[1].actor_id, mech_drain);
+        assert_eq!(snap_ym1.secondary_bars[1].kind, SecondaryBarKind::Mechanic);
+        assert_eq!(snap_ym1.secondary_bars[1].label, "机制体");
+        assert!((snap_ym1.secondary_bars[1].pct - 97.5).abs() < 0.05);
+
+        // Heal target progresses to 50% via real Behit heal ticks (`damage_events` with amount > 0):
+        // must remain `HealTarget` ("治疗目标") and NEVER flip to `Add` ("小怪")!
+        let mut heal_50 = DecodedRpcOutput::default();
+        let mut heal_hit_50 = mk_hit(p_self, heal_ally, 801_846.62);
+        heal_hit_50.raw_skill_id = Some(20602103);
+        heal_hit_50.damage_flags = 3;
+        heal_50.damage_events.push(heal_hit_50);
+        heal_50
+            .attribute_events
+            .push(mk_attr(heal_ally, "HP", 818_210.84));
+        engine.ingest_decoded(10, 55_000, "2026-12-25T15:25:05.000Z", heal_50);
+        let snap_ym50 = engine.snapshot_boss_hp(55_000);
+        assert_eq!(snap_ym50.secondary_bars.len(), 2);
+        assert_eq!(snap_ym50.secondary_bars[0].actor_id, heal_ally);
+        assert_eq!(
+            snap_ym50.secondary_bars[0].kind,
+            SecondaryBarKind::HealTarget
+        );
+        assert_eq!(snap_ym50.secondary_bars[0].label, "治疗目标");
+        assert!((snap_ym50.secondary_bars[0].pct - 50.0).abs() < 0.05);
+
+        // Heal target reaches 100% with another Behit heal tick -> MUST auto-hide cleanly
+        // (never falling through into `Add` despite `actor_dmg_received > 0`)!
+        let mut heal_100 = DecodedRpcOutput::default();
+        let mut heal_hit_100 = mk_hit(p_self, heal_ally, 818_210.83);
+        heal_hit_100.raw_skill_id = Some(20602103);
+        heal_hit_100.damage_flags = 3;
+        heal_100.damage_events.push(heal_hit_100);
+        heal_100
+            .attribute_events
+            .push(mk_attr(heal_ally, "HP", 1_636_421.67));
+        engine.ingest_decoded(11, 60_000, "2026-12-25T15:25:10.000Z", heal_100);
+        let snap_ym100 = engine.snapshot_boss_hp(60_000);
+        assert_eq!(snap_ym100.secondary_bars.len(), 1);
+        assert_eq!(snap_ym100.secondary_bars[0].actor_id, mech_drain);
+
+        // Draining mechanic reaches 0 -> auto-hides cleanly!
+        let mut mech_done = DecodedRpcOutput::default();
+        mech_done
+            .attribute_events
+            .push(mk_attr(mech_drain, "HP", 0.0));
+        engine.ingest_decoded(12, 65_000, "2026-12-25T15:25:15.000Z", mech_done);
+        assert!(engine.snapshot_boss_hp(65_000).secondary_bars.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }
