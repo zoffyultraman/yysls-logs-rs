@@ -534,17 +534,34 @@ enum DpsTab {
     Qi,
 }
 
+const BUFF_QUICK_GROUPS: [(&str, &str, &str); 5] = [
+    ("group:shuogu", "self", "烁鼓"),
+    ("group:lin", "self", "增伤·霖"),
+    ("group:xueji", "self", "血祭"),
+    ("group:bengjie", "self", "崩解"),
+    ("10208233", "self", "四时无常调息"),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetScope {
     SelfBuff,
-    BossDebuff,
+    BossDebuffOwn,
+    BossDebuffAll,
 }
 
 impl TargetScope {
-    fn as_str(self) -> &'static str {
+    fn target_str(self) -> &'static str {
         match self {
             Self::SelfBuff => "self",
-            Self::BossDebuff => "boss",
+            Self::BossDebuffOwn | Self::BossDebuffAll => "boss",
+        }
+    }
+
+    fn own_only(self) -> Option<bool> {
+        match self {
+            Self::SelfBuff => None,
+            Self::BossDebuffOwn => Some(true),
+            Self::BossDebuffAll => Some(false),
         }
     }
 }
@@ -2279,14 +2296,8 @@ impl OverlayCanvasView {
                 })
                 // Config-mode Chinese / ID IME Editor
                 .when(editing, |el| {
-                    let quick_groups = [
-                        ("group:shuogu", "self", "烁鼓"),
-                        ("group:lin", "self", "增伤·霖"),
-                        ("group:xueji", "self", "血祭"),
-                        ("group:bengjie", "boss", "首领·崩解"),
-                        ("10208233", "self", "四时无常调息"),
-                    ];
-                    let boss_scope_active = cur_scope == TargetScope::BossDebuff;
+                    let boss_own_active = cur_scope == TargetScope::BossDebuffOwn;
+                    let boss_all_active = cur_scope == TargetScope::BossDebuffAll;
                     el.child(
                         div()
                             .flex()
@@ -2298,8 +2309,9 @@ impl OverlayCanvasView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap(sp(5.0))
+                                    .gap(sp(4.0))
                                     .child(
                                         hud_pill_scaled(
                                             "自身 Buff",
@@ -2307,6 +2319,7 @@ impl OverlayCanvasView {
                                             hud,
                                             ctl_s,
                                         )
+                                        .whitespace_nowrap()
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
@@ -2322,29 +2335,64 @@ impl OverlayCanvasView {
                                             .py(px(2.0 * ctl_s))
                                             .rounded(px(4.0 * ctl_s))
                                             .cursor_pointer()
+                                            .whitespace_nowrap()
                                             .text_size(px(10.5 * ctl_s))
-                                            .bg(if boss_scope_active {
+                                            .bg(if boss_own_active {
+                                                rgba(0xE8C4_7C38)
+                                            } else {
+                                                rgba(0xFFFF_FF10)
+                                            })
+                                            .border_1()
+                                            .border_color(if boss_own_active {
+                                                hud.accent_gold
+                                            } else {
+                                                hud.border
+                                            })
+                                            .text_color(if boss_own_active {
+                                                hud.accent_gold
+                                            } else {
+                                                hud.text_secondary
+                                            })
+                                            .child("首领 Debuff · 仅我")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.buff_scope = TargetScope::BossDebuffOwn;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.5 * ctl_s))
+                                            .py(px(2.0 * ctl_s))
+                                            .rounded(px(4.0 * ctl_s))
+                                            .cursor_pointer()
+                                            .whitespace_nowrap()
+                                            .text_size(px(10.5 * ctl_s))
+                                            .bg(if boss_all_active {
                                                 rgba(0xF973_1644)
                                             } else {
                                                 rgba(0xFFFF_FF10)
                                             })
                                             .border_1()
-                                            .border_color(if boss_scope_active {
+                                            .border_color(if boss_all_active {
                                                 rgba(0xF973_16CC)
                                             } else {
                                                 hud.border
                                             })
-                                            .text_color(if boss_scope_active {
+                                            .text_color(if boss_all_active {
                                                 rgba(0xFDBA_74FF)
                                             } else {
                                                 hud.text_secondary
                                             })
-                                            .child("首领 Debuff")
+                                            .child("首领 Debuff · 全队")
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.buff_scope = TargetScope::BossDebuff;
+                                                    this.buff_scope = TargetScope::BossDebuffAll;
                                                     cx.notify();
                                                 }),
                                             ),
@@ -2355,21 +2403,24 @@ impl OverlayCanvasView {
                                     .flex()
                                     .flex_wrap()
                                     .gap(sp(4.0))
-                                    .children(quick_groups.into_iter().map(|(k, tgt, label)| {
-                                        let tx = tx_root.clone();
-                                        let key = k.to_string();
-                                        let target = tgt.to_string();
-                                        hud_pill_scaled(format!("+ {label}"), false, hud, ctl_s)
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = tx.send_blocking(
-                                                    AppCommand::AddMonitorTarget {
-                                                        key: key.clone(),
-                                                        target: target.clone(),
-                                                    },
-                                                );
-                                            })
-                                    })),
+                                    .children(BUFF_QUICK_GROUPS.into_iter().map(
+                                        |(k, tgt, label)| {
+                                            let tx = tx_root.clone();
+                                            let key = k.to_string();
+                                            let target = tgt.to_string();
+                                            hud_pill_scaled(format!("+ {label}"), false, hud, ctl_s)
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = tx.send_blocking(
+                                                        AppCommand::AddMonitorTarget {
+                                                            key: key.clone(),
+                                                            target: target.clone(),
+                                                            own_only: None,
+                                                        },
+                                                    );
+                                                })
+                                        },
+                                    )),
                             )
                             .child(Input::new(&self.buff_search_input))
                             .child(
@@ -2379,7 +2430,8 @@ impl OverlayCanvasView {
                                     .gap(sp(2.5))
                                     .when_some(exact_id_option, |list, (exact_id, known_name)| {
                                         let tx = tx_root.clone();
-                                        let scope_str = cur_scope.as_str().to_string();
+                                        let scope_str = cur_scope.target_str().to_string();
+                                        let scope_own_only = cur_scope.own_only();
                                         let label = match known_name {
                                             Some(name) => format!("+ 精确 ID {exact_id} · {name}"),
                                             None => format!("+ 精确 ID {exact_id}（自定义）"),
@@ -2403,6 +2455,7 @@ impl OverlayCanvasView {
                                                         AppCommand::AddMonitorTarget {
                                                             key: exact_id.to_string(),
                                                             target: scope_str.clone(),
+                                                            own_only: scope_own_only,
                                                         },
                                                     );
                                                 })
@@ -2421,7 +2474,8 @@ impl OverlayCanvasView {
                                     .children(matches.into_iter().map(
                                         |(name, id, count, add_key)| {
                                             let tx = tx_root.clone();
-                                            let scope_str = cur_scope.as_str().to_string();
+                                            let scope_str = cur_scope.target_str().to_string();
+                                            let scope_own_only = cur_scope.own_only();
                                             div()
                                                 .px(sp(7.0))
                                                 .py(sp(3.5))
@@ -2438,6 +2492,7 @@ impl OverlayCanvasView {
                                                         AppCommand::AddMonitorTarget {
                                                             key: add_key.clone(),
                                                             target: scope_str.clone(),
+                                                            own_only: scope_own_only,
                                                         },
                                                     );
                                                 })
@@ -2466,45 +2521,131 @@ impl OverlayCanvasView {
                                     .pt(sp(4.0))
                                     .border_t_1()
                                     .border_color(hud.border)
-                                    .children(self.buff_live.selection.iter().map(|item| {
-                                        let tx = tx_root.clone();
-                                        let key = item.key.clone();
-                                        let tgt = item.target.clone();
-                                        let is_boss = item.target == "boss";
-                                        let label = self.display_label_for_item(item);
-                                        div()
-                                            .px(px(6.5 * ctl_s))
-                                            .py(px(2.0 * ctl_s))
-                                            .rounded(px(4.0 * ctl_s))
-                                            .cursor_pointer()
-                                            .text_size(px(10.5 * ctl_s))
-                                            .bg(if is_boss {
-                                                rgba(0xF973_1628)
+                                    .children(self.buff_live.selection.iter().enumerate().map(
+                                        |(idx, item)| {
+                                            let tx_rm = tx_root.clone();
+                                            let key = item.key.clone();
+                                            let tgt = item.target.clone();
+                                            let is_boss = item.target == "boss";
+                                            let label = self.display_label_for_item(item);
+                                            if is_boss {
+                                                let own_only = self
+                                                    .buff_live
+                                                    .selection_own_only
+                                                    .get(idx)
+                                                    .copied()
+                                                    .unwrap_or_else(|| {
+                                                        item.own_only.unwrap_or(true)
+                                                    });
+                                                let tx_toggle = tx_root.clone();
+                                                let key_toggle = key.clone();
+                                                let tgt_toggle = tgt.clone();
+                                                div()
+                                                    .pl(px(6.5 * ctl_s))
+                                                    .pr(px(3.5 * ctl_s))
+                                                    .py(px(1.5 * ctl_s))
+                                                    .rounded(px(4.0 * ctl_s))
+                                                    .text_size(px(10.5 * ctl_s))
+                                                    .bg(rgba(0xF973_1628))
+                                                    .border_1()
+                                                    .border_color(rgba(0xF973_1688))
+                                                    .text_color(rgba(0xFDBA_74FF))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0 * ctl_s))
+                                                    .child(div().whitespace_nowrap().child(label))
+                                                    .child(
+                                                        div()
+                                                            .px(px(4.5 * ctl_s))
+                                                            .py(px(0.5 * ctl_s))
+                                                            .rounded(px(3.0 * ctl_s))
+                                                            .cursor_pointer()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(9.5 * ctl_s))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .bg(if own_only {
+                                                                rgba(0xE8C4_7C38)
+                                                            } else {
+                                                                rgba(0xF973_162E)
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if own_only {
+                                                                hud.accent_gold
+                                                            } else {
+                                                                rgba(0xF973_1678)
+                                                            })
+                                                            .text_color(if own_only {
+                                                                hud.accent_gold
+                                                            } else {
+                                                                rgba(0xFDBA_74CC)
+                                                            })
+                                                            .child(if own_only {
+                                                                "仅我"
+                                                            } else {
+                                                                "全队"
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    let _ = tx_toggle.send_blocking(
+                                                                        AppCommand::ToggleMonitorTargetOwnOnly {
+                                                                            key: key_toggle.clone(),
+                                                                            target: tgt_toggle.clone(),
+                                                                        },
+                                                                    );
+                                                                },
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(3.5 * ctl_s))
+                                                            .py(px(0.5 * ctl_s))
+                                                            .rounded(px(3.0 * ctl_s))
+                                                            .cursor_pointer()
+                                                            .whitespace_nowrap()
+                                                            .text_color(rgba(0xFDBA_74DD))
+                                                            .child("×")
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    let _ = tx_rm.send_blocking(
+                                                                        AppCommand::RemoveMonitorTarget {
+                                                                            key: key.clone(),
+                                                                            target: tgt.clone(),
+                                                                        },
+                                                                    );
+                                                                },
+                                                            ),
+                                                    )
                                             } else {
-                                                rgba(0x52C4_B822)
-                                            })
-                                            .border_1()
-                                            .border_color(if is_boss {
-                                                rgba(0xF973_1688)
-                                            } else {
-                                                rgba(0x52C4_B866)
-                                            })
-                                            .text_color(if is_boss {
-                                                rgba(0xFDBA_74FF)
-                                            } else {
-                                                rgba(0x8AE6_DCFF)
-                                            })
-                                            .child(format!("{label} ×"))
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = tx.send_blocking(
-                                                    AppCommand::RemoveMonitorTarget {
-                                                        key: key.clone(),
-                                                        target: tgt.clone(),
-                                                    },
-                                                );
-                                            })
-                                    })),
+                                                div()
+                                                    .px(px(6.5 * ctl_s))
+                                                    .py(px(2.0 * ctl_s))
+                                                    .rounded(px(4.0 * ctl_s))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5 * ctl_s))
+                                                    .bg(rgba(0x52C4_B822))
+                                                    .border_1()
+                                                    .border_color(rgba(0x52C4_B866))
+                                                    .text_color(rgba(0x8AE6_DCFF))
+                                                    .child(format!("{label} ×"))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let _ = tx_rm.send_blocking(
+                                                                AppCommand::RemoveMonitorTarget {
+                                                                    key: key.clone(),
+                                                                    target: tgt.clone(),
+                                                                },
+                                                            );
+                                                        },
+                                                    )
+                                            }
+                                        },
+                                    )),
                             ),
                     )
                 }),
@@ -3886,6 +4027,23 @@ fn render_buff_card(card: &ActiveBuffCard, hud: HudTheme, scale: f32) -> gpui::D
                                 .text_color(hud.text_primary)
                                 .child(title_str),
                         )
+                        .when(card.is_boss && card.own_only, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(sp(4.0))
+                                    .py(sp(0.5))
+                                    .rounded(sp(3.0))
+                                    .bg(rgba(0xE8C4_7C33))
+                                    .border_1()
+                                    .border_color(rgba(0xE8C4_7C88))
+                                    .text_size(sp(9.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(hud.accent_gold)
+                                    .child("仅我"),
+                            )
+                        })
                         .when(!card.detail.is_empty(), |row| {
                             row.child(
                                 div()
@@ -4238,7 +4396,7 @@ mod tests {
 
     #[test]
     fn partitions_self_buffs_and_boss_debuffs_separately() {
-        let mk = |key: &str, is_boss: bool| ActiveBuffCard {
+        let mk = |key: &str, is_boss: bool, own_only: bool| ActiveBuffCard {
             key: key.to_string(),
             title: key.to_string(),
             detail: String::new(),
@@ -4248,19 +4406,39 @@ mod tests {
             stacks: None,
             accent_rgb: 0x52c4b8,
             is_boss,
+            own_only,
             estimated: false,
         };
         let cards = vec![
-            mk("boss:bengjie", true),
-            mk("self:shuogu", false),
-            mk("boss:yishang", true),
-            mk("self:lin", false),
+            mk("boss:431307", true, true),
+            mk("self:shuogu", false, false),
+            mk("boss:10245461", true, false),
+            mk("self:lin", false, false),
         ];
         let (self_cards, boss_cards) = partition_buff_cards(&cards);
         let self_keys: Vec<&str> = self_cards.iter().map(|c| c.key.as_str()).collect();
         let boss_keys: Vec<&str> = boss_cards.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(self_keys, vec!["self:shuogu", "self:lin"]);
-        assert_eq!(boss_keys, vec!["boss:bengjie", "boss:yishang"]);
+        assert_eq!(boss_keys, vec!["boss:431307", "boss:10245461"]);
+        assert!(boss_cards[0].own_only);
+        assert!(!boss_cards[1].own_only);
+    }
+
+    #[test]
+    fn buff_editor_target_scope_and_quick_group_bengjie_target_self() {
+        assert_eq!(TargetScope::SelfBuff.target_str(), "self");
+        assert_eq!(TargetScope::SelfBuff.own_only(), None);
+        assert_eq!(TargetScope::BossDebuffOwn.target_str(), "boss");
+        assert_eq!(TargetScope::BossDebuffOwn.own_only(), Some(true));
+        assert_eq!(TargetScope::BossDebuffAll.target_str(), "boss");
+        assert_eq!(TargetScope::BossDebuffAll.own_only(), Some(false));
+
+        let bengjie = BUFF_QUICK_GROUPS
+            .iter()
+            .find(|(k, _, _)| *k == "group:bengjie")
+            .expect("group:bengjie quick preset");
+        assert_eq!(bengjie.1, "self");
+        assert_eq!(bengjie.2, "崩解");
     }
 
     #[test]

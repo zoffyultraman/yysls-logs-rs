@@ -53,8 +53,19 @@ enum EngineMsg {
     Capture(CaptureServiceEvent),
     CountdownTick,
     PinSelfActor(Option<yysls_types::ActorId>),
-    AddMonitorTarget { key: String, target: String },
-    RemoveMonitorTarget { key: String, target: String },
+    AddMonitorTarget {
+        key: String,
+        target: String,
+        own_only: Option<bool>,
+    },
+    ToggleMonitorTargetOwnOnly {
+        key: String,
+        target: String,
+    },
+    RemoveMonitorTarget {
+        key: String,
+        target: String,
+    },
     AddBossMarker(f32),
     UpdateBossMarker { id: String, percent: f32 },
     RemoveBossMarker(String),
@@ -192,6 +203,7 @@ fn main() {
         .unwrap_or_else(|| crate::live_engine::BuffUiSnapshot {
             cards: Vec::new(),
             selection: Vec::new(),
+            selection_own_only: Vec::new(),
             active_self_actor: None,
             pinned_self_actor: None,
             identity_candidates: Vec::new(),
@@ -352,9 +364,21 @@ fn main() {
                             }
                             false
                         }
-                        EngineMsg::AddMonitorTarget { key, target } => {
+                        EngineMsg::AddMonitorTarget {
+                            key,
+                            target,
+                            own_only,
+                        } => {
                             if let Some(engine) = engine_opt.as_mut() {
-                                engine.add_monitor_target(key, &target);
+                                engine.add_monitor_target(key, &target, own_only);
+                                *dirty_any = true;
+                                *force_publish = true;
+                            }
+                            false
+                        }
+                        EngineMsg::ToggleMonitorTargetOwnOnly { key, target } => {
+                            if let Some(engine) = engine_opt.as_mut() {
+                                engine.toggle_monitor_target_own_only(&key, &target);
                                 *dirty_any = true;
                                 *force_publish = true;
                             }
@@ -1062,9 +1086,21 @@ fn main() {
                                 AppCommand::PinSelfActor(aid) => {
                                     let _ = engine_tx_loop.send(EngineMsg::PinSelfActor(aid));
                                 }
-                                AppCommand::AddMonitorTarget { key, target } => {
-                                    let _ = engine_tx_loop
-                                        .send(EngineMsg::AddMonitorTarget { key, target });
+                                AppCommand::AddMonitorTarget {
+                                    key,
+                                    target,
+                                    own_only,
+                                } => {
+                                    let _ = engine_tx_loop.send(EngineMsg::AddMonitorTarget {
+                                        key,
+                                        target,
+                                        own_only,
+                                    });
+                                }
+                                AppCommand::ToggleMonitorTargetOwnOnly { key, target } => {
+                                    let _ = engine_tx_loop.send(
+                                        EngineMsg::ToggleMonitorTargetOwnOnly { key, target },
+                                    );
                                 }
                                 AppCommand::RemoveMonitorTarget { key, target } => {
                                     let _ = engine_tx_loop

@@ -39,6 +39,8 @@ use yysls_types::ActorId;
 pub struct MonitorTargetItem {
     pub key: String,
     pub target: String, // "self" | "boss"
+    #[serde(rename = "ownOnly", default, skip_serializing_if = "Option::is_none")]
+    pub own_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +115,7 @@ pub struct ActiveBuffCard {
     pub stacks: Option<u32>,
     pub accent_rgb: u32,
     pub is_boss: bool,
+    pub own_only: bool,
     pub estimated: bool,
 }
 
@@ -126,6 +129,7 @@ pub struct IdentityCandidate {
 pub struct BuffUiSnapshot {
     pub cards: Vec<ActiveBuffCard>,
     pub selection: Vec<MonitorTargetItem>,
+    pub selection_own_only: Vec<bool>,
     pub active_self_actor: Option<ActorId>,
     pub pinned_self_actor: Option<ActorId>,
     pub identity_candidates: Vec<IdentityCandidate>,
@@ -661,24 +665,97 @@ impl LiveOverlayEngine {
         self.pinned_self_actor = Some(actor);
     }
 
+    fn is_team_shared_boss_debuff_id(&self, buff_no: u32) -> bool {
+        self.domain
+            .rules_by_id
+            .get(&buff_no)
+            .is_some_and(|r| r.holder == "target")
+            || self
+                .domain
+                .rdps_20261225()
+                .rules_by_id
+                .get(&buff_no)
+                .is_some_and(|r| r.holder == "target")
+            || self
+                .domain
+                .ruleset_for(self.rdps.game_data_identity())
+                .rules_by_id
+                .get(&buff_no)
+                .is_some_and(|r| r.holder == "target")
+    }
+
+    pub fn effective_boss_own_only(&self, item: &MonitorTargetItem) -> bool {
+        if item.target != "boss" {
+            return false;
+        }
+        if let Some(flag) = item.own_only {
+            return flag;
+        }
+        if let Some(slot) = item.key.strip_prefix("group:") {
+            let overlay_buffs = self.active_overlay_buffs();
+            let any_team = overlay_buffs
+                .buffs
+                .iter()
+                .filter(|(_, spec)| spec.slot == slot)
+                .filter_map(|(id_str, _)| id_str.parse::<u32>().ok())
+                .any(|id| self.is_team_shared_boss_debuff_id(id));
+            return !any_team;
+        }
+        if let Some(name) = item.key.strip_prefix("name:") {
+            if let Some(entry) = find_folded_buff_entry(&self.buff_catalog, name) {
+                let any_team = entry
+                    .ids
+                    .iter()
+                    .copied()
+                    .any(|id| self.is_team_shared_boss_debuff_id(id));
+                return !any_team;
+            }
+            return true;
+        }
+        if let Ok(id) = item.key.parse::<u32>() {
+            return !self.is_team_shared_boss_debuff_id(id);
+        }
+        true
+    }
+
     pub fn set_monitor_selection(&mut self, selection: Vec<MonitorTargetItem>) {
         self.monitor_selection = selection;
         let _ = save_monitor_selection(&self.data_dir, &self.monitor_selection);
     }
 
-    pub fn add_monitor_target(&mut self, key: String, target: &str) {
+    pub fn add_monitor_target(&mut self, key: String, target: &str, own_only: Option<bool>) {
         let tgt = if target == "boss" { "boss" } else { "self" };
-        if self
+        let normalized_own_only = if tgt == "boss" { own_only } else { None };
+        if let Some(existing) = self
             .monitor_selection
-            .iter()
-            .any(|m| m.key == key && m.target == tgt)
+            .iter_mut()
+            .find(|m| m.key == key && m.target == tgt)
         {
+            existing.own_only = normalized_own_only;
+            let _ = save_monitor_selection(&self.data_dir, &self.monitor_selection);
             return;
         }
         self.monitor_selection.push(MonitorTargetItem {
             key,
             target: tgt.to_string(),
+            own_only: normalized_own_only,
         });
+        let _ = save_monitor_selection(&self.data_dir, &self.monitor_selection);
+    }
+
+    pub fn toggle_monitor_target_own_only(&mut self, key: &str, target: &str) {
+        if target != "boss" {
+            return;
+        }
+        let Some(idx) = self
+            .monitor_selection
+            .iter()
+            .position(|m| m.key == key && m.target == "boss")
+        else {
+            return;
+        };
+        let next = !self.effective_boss_own_only(&self.monitor_selection[idx]);
+        self.monitor_selection[idx].own_only = Some(next);
         let _ = save_monitor_selection(&self.data_dir, &self.monitor_selection);
     }
 
@@ -2344,12 +2421,16 @@ impl LiveOverlayEngine {
                 .flatten()
         });
 
+        let source_actor = b
+            .source_actor_hash
+            .or_else(|| prior.as_ref().and_then(|p| p.source_actor));
+
         self.live_buffs.insert(
             key,
             TrackedBuffInstance {
                 buff_no,
                 target_actor: target,
-                source_actor: b.source_actor_hash,
+                source_actor,
                 bag,
                 stacks: b.charge_level.map(|c| c.max(1) as u32),
                 duration_secs: dur,
@@ -2989,6 +3070,14 @@ impl LiveOverlayEngine {
     }
 
     pub fn snapshot_buffs(&mut self, now_ms: i64) -> BuffUiSnapshot {
+        struct WatchedBuffEntry {
+            card_key: String,
+            title: String,
+            detail: String,
+            accent_rgb: u32,
+            own_only: bool,
+        }
+
         // Prune expired buffs & estimates
         self.live_buffs
             .retain(|_, b| b.expires_ms.is_none_or(|exp| exp > now_ms));
@@ -2996,24 +3085,32 @@ impl LiveOverlayEngine {
 
         let active_self = self.active_self_actor();
         let boss_actor = self.resolve_current_boss().map(|(_, main, _, _)| main);
+        let selection_own_only: Vec<bool> = self
+            .monitor_selection
+            .iter()
+            .map(|item| self.effective_boss_own_only(item))
+            .collect();
         let overlay_buffs = self.active_overlay_buffs();
 
-        // Build lookup map of watched (target_is_boss, buff_no) -> Vec<(monitor_key, title, detail, accent_rgb)>
-        let mut watched: FxHashMap<(bool, u32), Vec<(String, String, String, u32)>> =
-            FxHashMap::default();
-        for item in &self.monitor_selection {
+        // Build lookup map of watched (target_is_boss, buff_no) -> Vec<WatchedBuffEntry>
+        let mut watched: FxHashMap<(bool, u32), Vec<WatchedBuffEntry>> = FxHashMap::default();
+        for (item, &effective_own_only) in
+            self.monitor_selection.iter().zip(selection_own_only.iter())
+        {
             let is_boss = item.target == "boss";
+            let own_only = is_boss && effective_own_only;
             if let Some(slot) = item.key.strip_prefix("group:") {
                 let accent = slot_accent_rgb(slot);
                 for (id_str, spec) in &overlay_buffs.buffs {
                     if spec.slot == slot {
                         if let Ok(id) = id_str.parse::<u32>() {
-                            watched.entry((is_boss, id)).or_default().push((
-                                format!("{}:{}", item.target, item.key),
-                                spec.name.clone(),
-                                spec.variant.clone(),
-                                accent,
-                            ));
+                            watched.entry((is_boss, id)).or_default().push(WatchedBuffEntry {
+                                card_key: format!("{}:{}", item.target, item.key),
+                                title: spec.name.clone(),
+                                detail: spec.variant.clone(),
+                                accent_rgb: accent,
+                                own_only,
+                            });
                         }
                     }
                 }
@@ -3040,12 +3137,13 @@ impl LiveOverlayEngine {
                                     if is_boss { 0xf5a97f } else { 0x88caff },
                                 )
                             };
-                        watched.entry((is_boss, id)).or_default().push((
-                            card_key.clone(),
+                        watched.entry((is_boss, id)).or_default().push(WatchedBuffEntry {
+                            card_key: card_key.clone(),
                             title,
                             detail,
-                            accent,
-                        ));
+                            accent_rgb: accent,
+                            own_only,
+                        });
                     }
                 }
             } else if let Ok(id) = item.key.parse::<u32>() {
@@ -3064,12 +3162,13 @@ impl LiveOverlayEngine {
                             .unwrap_or_else(|| format!("Buff {id}"));
                         (name, format!("ID {id}"), if is_boss { 0xf5a97f } else { 0x88caff })
                     };
-                watched.entry((is_boss, id)).or_default().push((
-                    format!("{}:{}", item.target, item.key),
+                watched.entry((is_boss, id)).or_default().push(WatchedBuffEntry {
+                    card_key: format!("{}:{}", item.target, item.key),
                     title,
                     detail,
-                    accent,
-                ));
+                    accent_rgb: accent,
+                    own_only,
+                });
             }
         }
 
@@ -3092,24 +3191,31 @@ impl LiveOverlayEngine {
                     Some(exp) => (((exp - now_ms).max(0) as f32) / 1000.0, true),
                     None => (0.0, false),
                 };
-                for (card_key, title, detail, accent) in entries {
-                    let replace = by_card_key.get(card_key).is_none_or(|old| {
+                for entry in entries {
+                    if is_boss
+                        && entry.own_only
+                        && (active_self.is_none() || inst.source_actor != active_self)
+                    {
+                        continue;
+                    }
+                    let replace = by_card_key.get(&entry.card_key).is_none_or(|old| {
                         (remaining_known && !old.remaining_known)
                             || (remaining_known == old.remaining_known && rem > old.remaining_secs)
                     });
                     if replace {
                         by_card_key.insert(
-                            card_key.clone(),
+                            entry.card_key.clone(),
                             ActiveBuffCard {
-                                key: card_key.clone(),
-                                title: title.clone(),
-                                detail: detail.clone(),
+                                key: entry.card_key.clone(),
+                                title: entry.title.clone(),
+                                detail: entry.detail.clone(),
                                 remaining_secs: rem,
                                 remaining_known,
                                 duration_secs: inst.duration_secs.max(0.1) as f32,
                                 stacks: inst.stacks,
-                                accent_rgb: *accent,
+                                accent_rgb: entry.accent_rgb,
                                 is_boss,
+                                own_only: entry.own_only,
                                 estimated: false,
                             },
                         );
@@ -3126,16 +3232,16 @@ impl LiveOverlayEngine {
                 }
                 if let Some(entries) = watched.get(&(false, est.rule_id)) {
                     let rem = ((est.expires_ms - now_ms).max(0) as f32) / 1000.0;
-                    for (card_key, title, _, _) in entries {
+                    for entry in entries {
                         let should_insert = by_card_key
-                            .get(card_key)
+                            .get(&entry.card_key)
                             .is_none_or(|existing| !existing.remaining_known);
                         if should_insert {
                             by_card_key.insert(
-                                card_key.clone(),
+                                entry.card_key.clone(),
                                 ActiveBuffCard {
-                                    key: card_key.clone(),
-                                    title: title.clone(),
+                                    key: entry.card_key.clone(),
+                                    title: entry.title.clone(),
                                     detail: est.label.clone(),
                                     remaining_secs: rem,
                                     remaining_known: true,
@@ -3143,6 +3249,7 @@ impl LiveOverlayEngine {
                                     stacks: None,
                                     accent_rgb: 0xf5cf83,
                                     is_boss: false,
+                                    own_only: false,
                                     estimated: true,
                                 },
                             );
@@ -3164,6 +3271,7 @@ impl LiveOverlayEngine {
         BuffUiSnapshot {
             cards: by_card_key.into_values().collect(),
             selection: self.monitor_selection.clone(),
+            selection_own_only,
             active_self_actor: active_self,
             pinned_self_actor: self.pinned_self_actor,
             identity_candidates,
@@ -3643,11 +3751,11 @@ pub fn read_monitor_selection(data_dir: &Path) -> Vec<MonitorTargetItem> {
     }
     // Default helpful 4 built-in groups + 四时无常调息
     vec![
-        MonitorTargetItem { key: "group:shuogu".into(), target: "self".into() },
-        MonitorTargetItem { key: "group:lin".into(), target: "self".into() },
-        MonitorTargetItem { key: "group:xueji".into(), target: "self".into() },
-        MonitorTargetItem { key: "10208233".into(), target: "self".into() },
-        MonitorTargetItem { key: "group:bengjie".into(), target: "boss".into() },
+        MonitorTargetItem { key: "group:shuogu".into(), target: "self".into(), own_only: None },
+        MonitorTargetItem { key: "group:lin".into(), target: "self".into(), own_only: None },
+        MonitorTargetItem { key: "group:xueji".into(), target: "self".into(), own_only: None },
+        MonitorTargetItem { key: "10208233".into(), target: "self".into(), own_only: None },
+        MonitorTargetItem { key: "group:bengjie".into(), target: "self".into(), own_only: None },
     ]
 }
 
@@ -4388,6 +4496,7 @@ mod tests {
         engine.set_monitor_selection(vec![MonitorTargetItem {
             key: "1870156".to_string(),
             target: "self".to_string(),
+            own_only: None,
         }]);
 
         // Initial apply at t=10_000 for 10.0s (raw duration=100, raw_start_ts=500)
@@ -4475,6 +4584,7 @@ mod tests {
         engine.set_monitor_selection(vec![MonitorTargetItem {
             key: "name:四时无常".to_string(),
             target: "self".to_string(),
+            own_only: None,
         }]);
         engine.observe_monitor_buff(
             &mk_buff_ev(
@@ -4499,6 +4609,7 @@ mod tests {
         engine.set_monitor_selection(vec![MonitorTargetItem {
             key: "10208220".to_string(),
             target: "self".to_string(),
+            own_only: None,
         }]);
         engine.observe_monitor_buff(
             &mk_buff_ev(
@@ -4941,10 +5052,12 @@ mod tests {
             MonitorTargetItem {
                 key: "21000281".to_string(),
                 target: "self".to_string(),
+                own_only: None,
             },
             MonitorTargetItem {
                 key: "group:shuogu".to_string(),
                 target: "self".to_string(),
+                own_only: None,
             },
         ]);
 
@@ -7531,6 +7644,7 @@ mod tests {
         engine.set_monitor_selection(vec![MonitorTargetItem {
             key: "10208233".to_string(),
             target: "self".to_string(),
+            own_only: None,
         }]);
 
         // 1. Non-refresh update (start_ts_changed = Some(false)) on trigger buff 10208223
@@ -7871,6 +7985,7 @@ mod tests {
             engine.set_monitor_selection(vec![MonitorTargetItem {
                 key: "999111".to_string(),
                 target: "self".to_string(),
+                own_only: None,
             }]);
 
             let space = ActorId(0xAA01);
@@ -8606,6 +8721,7 @@ mod tests {
         engine.set_monitor_selection(vec![MonitorTargetItem {
             key: "group:shuogu".to_string(),
             target: "self".to_string(),
+            own_only: None,
         }]);
 
         // Same instance hash arrives in BOTH oc_buffs (15s) and ac_buffs (12s)
@@ -9168,10 +9284,12 @@ mod tests {
             MonitorTargetItem {
                 key: "group:shuogu".to_string(),
                 target: "self".to_string(),
+                own_only: None,
             },
             MonitorTargetItem {
                 key: "1870156".to_string(),
                 target: "self".to_string(),
+                own_only: None,
             },
         ]);
 
@@ -9565,6 +9683,7 @@ mod tests {
         engine.set_monitor_selection(vec![MonitorTargetItem {
             key: "group:shuogu".to_string(),
             target: "self".to_string(),
+            own_only: None,
         }]);
 
         // 1. Two candidates in Session 1 -> identity_conflict == true; unpinned active_self_actor MUST be None!
@@ -10003,6 +10122,522 @@ mod tests {
         }
 
         let _ = engine.ledger.close();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn setup_boss_context(engine: &mut LiveOverlayEngine, space: ActorId, boss: ActorId) {
+        use yysls_proto::streams::NpcIdentityRow;
+        engine.current_context = Some(EncounterIdentityContext {
+            space_hash: space,
+            dungeon_sid: Some(286),
+            dungeon_game_id: Some(623),
+            npcs: vec![NpcIdentityRow {
+                actor_hash: boss,
+                entity_class: "Npc".to_string(),
+                npc_template_no: Some(18500041),
+                custom_value_id: None,
+                serial_id: Some(1),
+                dungeon_serial_id: 1,
+            }],
+            preset: 10487,
+            decoder_proof: None,
+        });
+        engine.actor_hp.insert(
+            boss,
+            ActorHpState {
+                hp: Some(100_000_000.0),
+                hp_max: Some(100_000_000.0),
+                initial_hp: Some(100_000_000.0),
+                spawn_seq: 1,
+                is_avatar: false,
+                shield_total: None,
+                shield_self: None,
+                shield_max: None,
+            },
+        );
+        assert_eq!(
+            engine.resolve_current_boss().map(|(_, main, _, _)| main),
+            Some(boss)
+        );
+    }
+
+    fn mk_boss_debuff_ev(
+        kind: &str,
+        boss: ActorId,
+        source: Option<ActorId>,
+        inst: &str,
+        buff_no: u32,
+        raw_duration: Option<f64>,
+        raw_start_ts: Option<f64>,
+    ) -> BuffEvent {
+        let mut ev = mk_buff_ev(kind, boss, inst, buff_no, raw_duration, raw_start_ts, None);
+        ev.target_class = Some("Npc".to_string());
+        ev.source_actor_hash = source;
+        ev
+    }
+
+    #[test]
+    fn boss_own_debuff_smart_default_filters_to_self_and_toggle_switches_to_team() {
+        let (mut engine, tmp) = new_test_engine("boss_own_zhigu");
+        let space = ActorId(0xF100);
+        let boss = ActorId(0xF101);
+        let self_actor = ActorId(0xF102);
+        let teammate = ActorId(0xF103);
+
+        setup_boss_context(&mut engine, space, boss);
+        engine.pin_self_actor(self_actor);
+
+        // Legacy upstream entry without ownOnly -> smart default resolves 431307 (滞骨) to own_only=true
+        engine.set_monitor_selection(vec![MonitorTargetItem {
+            key: "431307".to_string(),
+            target: "boss".to_string(),
+            own_only: None,
+        }]);
+        assert!(engine.effective_boss_own_only(&engine.monitor_selection[0]));
+
+        // Both teammate (longer 20s) and self (shorter 10s) apply 431307 on the same Boss
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                Some(teammate),
+                "inst_tm_zhigu",
+                431307,
+                Some(200.0),
+                Some(100.0),
+            ),
+            10_000,
+        );
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                Some(self_actor),
+                "inst_self_zhigu",
+                431307,
+                Some(100.0),
+                Some(100.0),
+            ),
+            10_000,
+        );
+
+        // At t=12_000: must display ONLY self's 8.0s timer (NOT teammate's 18.0s!)
+        let snap1 = engine.snapshot_buffs(12_000);
+        assert_eq!(snap1.selection_own_only, vec![true]);
+        assert_eq!(snap1.cards.len(), 1);
+        assert!(snap1.cards[0].is_boss);
+        assert!(snap1.cards[0].own_only);
+        assert_eq!(snap1.cards[0].title, "滞骨");
+        assert!((snap1.cards[0].remaining_secs - 8.0).abs() < 0.05);
+
+        // Removing self's 431307 hides the card immediately even though teammate's is still active!
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "remove_candidate",
+                boss,
+                Some(self_actor),
+                "inst_self_zhigu",
+                431307,
+                None,
+                None,
+            ),
+            14_000,
+        );
+        assert!(engine.snapshot_buffs(14_000).cards.is_empty());
+
+        // Re-apply self's 431307 for 5.0s -> expires at 20_000 while teammate's runs until 30_000
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                Some(self_actor),
+                "inst_self_zhigu_2",
+                431307,
+                Some(50.0),
+                Some(150.0),
+            ),
+            15_000,
+        );
+        let snap_mid = engine.snapshot_buffs(18_000);
+        assert_eq!(snap_mid.cards.len(), 1);
+        assert!((snap_mid.cards[0].remaining_secs - 2.0).abs() < 0.05);
+        assert!(engine.snapshot_buffs(21_000).cards.is_empty());
+
+        // Toggle 431307 -> own_only: Some(false) (全队): teammate's 9.0s timer appears immediately
+        // and monitor-targets.json persists `"target": "boss"` + `"ownOnly": false`!
+        engine.toggle_monitor_target_own_only("431307", "boss");
+        assert_eq!(engine.monitor_selection[0].own_only, Some(false));
+        let snap_team = engine.snapshot_buffs(21_000);
+        assert_eq!(snap_team.selection_own_only, vec![false]);
+        assert_eq!(snap_team.cards.len(), 1);
+        assert!(snap_team.cards[0].is_boss);
+        assert!(!snap_team.cards[0].own_only);
+        assert!((snap_team.cards[0].remaining_secs - 9.0).abs() < 0.05);
+
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(tmp.join("monitor-targets.json")).unwrap())
+                .unwrap();
+        let first = &persisted["selection"][0];
+        assert_eq!(first["key"], json!("431307"));
+        assert_eq!(first["target"], json!("boss"));
+        assert_eq!(first["ownOnly"], json!(false));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn team_shared_boss_debuffs_default_to_team_before_attach_and_can_toggle_to_own_only() {
+        let (mut engine, tmp) = new_test_engine("boss_team_shared");
+        let space = ActorId(0xF200);
+        let boss = ActorId(0xF201);
+        let self_actor = ActorId(0xF202);
+        let teammate = ActorId(0xF203);
+
+        // Even BEFORE any HD session attaches (ExplicitUnknown), both v48 (10245461 疏防)
+        // and v49 (21000281 迷津, 404017 泉威, 10250136 幻鸣·固) team-shared Boss debuffs
+        // must smart-default to own_only == false!
+        assert!(!engine.is_current_hd());
+        for team_key in ["10245461", "21000281", "404017", "10250136", "name:青衣魅"] {
+            let item = MonitorTargetItem {
+                key: team_key.to_string(),
+                target: "boss".to_string(),
+                own_only: None,
+            };
+            assert!(
+                !engine.effective_boss_own_only(&item),
+                "expected {team_key} to default to team-shared (own_only=false)"
+            );
+        }
+
+        setup_boss_context(&mut engine, space, boss);
+        engine.pin_self_actor(self_actor);
+        engine.set_monitor_selection(vec![
+            MonitorTargetItem {
+                key: "10245461".to_string(),
+                target: "boss".to_string(),
+                own_only: None,
+            },
+            MonitorTargetItem {
+                key: "21000281".to_string(),
+                target: "boss".to_string(),
+                own_only: None,
+            },
+        ]);
+
+        // Teammate applies 疏防 (10245461, 12s) and 迷津 (21000281, 15s) on Boss
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                Some(teammate),
+                "inst_tm_sf",
+                10245461,
+                Some(120.0),
+                Some(100.0),
+            ),
+            10_000,
+        );
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                Some(teammate),
+                "inst_tm_mj",
+                21000281,
+                Some(150.0),
+                Some(100.0),
+            ),
+            10_000,
+        );
+
+        let snap_team = engine.snapshot_buffs(12_000);
+        assert_eq!(snap_team.selection_own_only, vec![false, false]);
+        assert_eq!(snap_team.cards.len(), 2);
+        assert!(snap_team.cards.iter().all(|c| c.is_boss && !c.own_only));
+
+        // Toggling both to Some(true) filters out teammate's debuffs immediately
+        engine.toggle_monitor_target_own_only("10245461", "boss");
+        engine.toggle_monitor_target_own_only("21000281", "boss");
+        let snap_own_empty = engine.snapshot_buffs(12_500);
+        assert_eq!(snap_own_empty.selection_own_only, vec![true, true]);
+        assert!(snap_own_empty.cards.is_empty());
+
+        // Self applies 10245461 (8s at t=13_000) -> only self's 10245461 appears with own_only=true
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                Some(self_actor),
+                "inst_self_sf",
+                10245461,
+                Some(80.0),
+                Some(130.0),
+            ),
+            13_000,
+        );
+        let snap_self_sf = engine.snapshot_buffs(14_000);
+        assert_eq!(snap_self_sf.cards.len(), 1);
+        assert_eq!(snap_self_sf.cards[0].key, "boss:10245461");
+        assert!(snap_self_sf.cards[0].own_only);
+        assert!((snap_self_sf.cards[0].remaining_secs - 7.0).abs() < 0.05);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn observe_monitor_buff_preserves_prior_source_actor_on_partial_patch() {
+        let (mut engine, tmp) = new_test_engine("boss_preserve_source");
+        let space = ActorId(0xF300);
+        let boss = ActorId(0xF301);
+        let self_actor = ActorId(0xF302);
+
+        setup_boss_context(&mut engine, space, boss);
+        engine.pin_self_actor(self_actor);
+        engine.set_monitor_selection(vec![MonitorTargetItem {
+            key: "431307".to_string(),
+            target: "boss".to_string(),
+            own_only: None,
+        }]);
+
+        // Initial apply with source_actor_hash = Some(self_actor)
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                Some(self_actor),
+                "inst_patch_src",
+                431307,
+                Some(100.0),
+                Some(100.0),
+            ),
+            10_000,
+        );
+
+        // Partial field_patch omitting source_actor_hash (None) must preserve prior source_actor!
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "field_patch",
+                boss,
+                None,
+                "inst_patch_src",
+                431307,
+                Some(100.0),
+                Some(100.0),
+            ),
+            12_000,
+        );
+        let tracked = engine
+            .live_buffs
+            .get(&(boss, "ac_buffs".to_string(), "inst_patch_src".to_string()))
+            .expect("tracked buff instance");
+        assert_eq!(tracked.source_actor, Some(self_actor));
+
+        let snap = engine.snapshot_buffs(12_000);
+        assert_eq!(snap.cards.len(), 1);
+        assert!(snap.cards[0].own_only);
+        assert!((snap.cards[0].remaining_secs - 8.0).abs() < 0.05);
+
+        // A brand-new instance with unknown source (None) must NOT match own_only=true
+        engine.live_buffs.clear();
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                None,
+                "inst_unknown_src",
+                431307,
+                Some(100.0),
+                Some(200.0),
+            ),
+            13_000,
+        );
+        assert!(engine.snapshot_buffs(13_500).cards.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unpinned_identity_conflict_hides_own_only_boss_debuffs_without_leaking_teammates() {
+        let (mut engine, tmp) = new_test_engine("boss_own_conflict");
+        let space = ActorId(0xF400);
+        let boss = ActorId(0xF401);
+        let char_a = ActorId(0xF402);
+        let char_b = ActorId(0xF403);
+
+        setup_boss_context(&mut engine, space, boss);
+        engine.set_monitor_selection(vec![
+            MonitorTargetItem {
+                key: "431307".to_string(),
+                target: "boss".to_string(),
+                own_only: None,
+            },
+            MonitorTargetItem {
+                key: "10245461".to_string(),
+                target: "boss".to_string(),
+                own_only: None,
+            },
+        ]);
+
+        // Two self candidates without a pin -> active_self == None
+        let mut id_out = DecodedRpcOutput::default();
+        id_out.monitor_events.push(MonitorControlEvent::Identity {
+            target_actor_hash: char_a,
+            identity_basis: "buffs_data.oc_buffs".to_string(),
+        });
+        id_out.monitor_events.push(MonitorControlEvent::Identity {
+            target_actor_hash: char_b,
+            identity_basis: "buffs_data.oc_buffs".to_string(),
+        });
+        engine.ingest_decoded(1, 10_000, "2026-12-25T10:00:10.000Z", id_out);
+
+        // Apply 431307 from char_a AND from unknown source (None) plus team-shared 10245461
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                Some(char_a),
+                "inst_zhigu_a",
+                431307,
+                Some(120.0),
+                Some(100.0),
+            ),
+            10_000,
+        );
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                None,
+                "inst_zhigu_none",
+                431307,
+                Some(150.0),
+                Some(100.0),
+            ),
+            10_000,
+        );
+        engine.observe_monitor_buff(
+            &mk_boss_debuff_ev(
+                "apply_candidate",
+                boss,
+                Some(char_a),
+                "inst_sf_a",
+                10245461,
+                Some(120.0),
+                Some(100.0),
+            ),
+            10_000,
+        );
+
+        // While unpinned: own_only 431307 MUST be hidden (even None != None), while team 10245461 stays visible!
+        let unpinned = engine.snapshot_buffs(11_000);
+        assert!(unpinned.identity_conflict);
+        assert_eq!(unpinned.active_self_actor, None);
+        assert_eq!(unpinned.cards.len(), 1);
+        assert_eq!(unpinned.cards[0].key, "boss:10245461");
+        assert!(!unpinned.cards[0].own_only);
+
+        // Pinning char_a immediately unlocks char_a's own 431307 (11.0s, NOT unknown's 14.0s!)
+        engine.set_pinned_self_actor(Some(char_a));
+        let pinned_a = engine.snapshot_buffs(11_000);
+        assert_eq!(pinned_a.cards.len(), 2);
+        let zhigu_a = pinned_a
+            .cards
+            .iter()
+            .find(|c| c.key == "boss:431307")
+            .expect("char_a 431307 visible");
+        assert!(zhigu_a.own_only);
+        assert!((zhigu_a.remaining_secs - 11.0).abs() < 0.05);
+
+        // Pinning char_b hides char_a's 431307 again
+        engine.set_pinned_self_actor(Some(char_b));
+        let pinned_b = engine.snapshot_buffs(11_000);
+        assert_eq!(pinned_b.cards.len(), 1);
+        assert_eq!(pinned_b.cards[0].key, "boss:10245461");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn monitor_targets_json_roundtrip_and_default_bengjie_is_self() {
+        let (mut engine, tmp) = new_test_engine("monitor_targets_json");
+
+        // 1. Fresh default selection maps group:bengjie to "self" (NOT "boss")
+        let fresh_dir = tmp.join("fresh");
+        fs::create_dir_all(&fresh_dir).unwrap();
+        let defaults = read_monitor_selection(&fresh_dir);
+        let bengjie = defaults
+            .iter()
+            .find(|m| m.key == "group:bengjie")
+            .expect("default group:bengjie entry");
+        assert_eq!(bengjie.target, "self");
+        assert_eq!(bengjie.own_only, None);
+
+        // 2. Upstream v0.5.11 JSON without ownOnly deserializes cleanly with own_only == None
+        let legacy_json = json!({
+            "schemaVersion": 3,
+            "selection": [
+                { "key": "431307", "target": "boss" },
+                { "key": "10245461", "target": "boss" },
+                { "key": "group:shuogu", "target": "self" }
+            ]
+        });
+        fs::write(
+            tmp.join("monitor-targets.json"),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let loaded_legacy = read_monitor_selection(&tmp);
+        assert_eq!(loaded_legacy.len(), 3);
+        assert!(loaded_legacy.iter().all(|m| m.own_only.is_none()));
+
+        // 3. Roundtrip with None, Some(true), Some(false): None omits "ownOnly", target stays "self"|"boss"
+        let mixed = vec![
+            MonitorTargetItem {
+                key: "431307".to_string(),
+                target: "boss".to_string(),
+                own_only: None,
+            },
+            MonitorTargetItem {
+                key: "10245461".to_string(),
+                target: "boss".to_string(),
+                own_only: Some(true),
+            },
+            MonitorTargetItem {
+                key: "21000281".to_string(),
+                target: "boss".to_string(),
+                own_only: Some(false),
+            },
+            MonitorTargetItem {
+                key: "group:bengjie".to_string(),
+                target: "self".to_string(),
+                own_only: None,
+            },
+        ];
+        save_monitor_selection(&tmp, &mixed).unwrap();
+        let raw_doc: Value =
+            serde_json::from_str(&fs::read_to_string(tmp.join("monitor-targets.json")).unwrap())
+                .unwrap();
+        let arr = raw_doc["selection"].as_array().unwrap();
+        assert_eq!(arr[0].get("ownOnly"), None);
+        assert_eq!(arr[0]["target"], json!("boss"));
+        assert_eq!(arr[1]["ownOnly"], json!(true));
+        assert_eq!(arr[1]["target"], json!("boss"));
+        assert_eq!(arr[2]["ownOnly"], json!(false));
+        assert_eq!(arr[2]["target"], json!("boss"));
+        assert_eq!(arr[3].get("ownOnly"), None);
+        assert_eq!(arr[3]["target"], json!("self"));
+        assert_eq!(read_monitor_selection(&tmp), mixed);
+
+        // 4. add_monitor_target updates existing (key, target) own_only in-place & normalizes self to None
+        engine.set_monitor_selection(Vec::new());
+        engine.add_monitor_target("431307".to_string(), "boss", Some(true));
+        engine.add_monitor_target("431307".to_string(), "boss", Some(false));
+        engine.add_monitor_target("group:bengjie".to_string(), "self", Some(true));
+        assert_eq!(engine.monitor_selection.len(), 2);
+        assert_eq!(engine.monitor_selection[0].own_only, Some(false));
+        assert_eq!(engine.monitor_selection[1].target, "self");
+        assert_eq!(engine.monitor_selection[1].own_only, None);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

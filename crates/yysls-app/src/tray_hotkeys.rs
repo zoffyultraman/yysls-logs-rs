@@ -28,8 +28,19 @@ pub enum AppCommand {
     CheckForUpdates { manual: bool },
     ApplyAvailableUpdate,
     PinSelfActor(Option<yysls_types::ActorId>),
-    AddMonitorTarget { key: String, target: String },
-    RemoveMonitorTarget { key: String, target: String },
+    AddMonitorTarget {
+        key: String,
+        target: String,
+        own_only: Option<bool>,
+    },
+    ToggleMonitorTargetOwnOnly {
+        key: String,
+        target: String,
+    },
+    RemoveMonitorTarget {
+        key: String,
+        target: String,
+    },
     AddBossMarker(f32),
     UpdateBossMarker { id: String, percent: f32 },
     RemoveBossMarker(String),
